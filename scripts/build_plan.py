@@ -30,10 +30,13 @@ Raw/Extracted (тексты вложений страниц) → встречи.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
+from contextlib import ExitStack
+from typing import BinaryIO
 
 from sources_core import SERVICE_RE  # noqa: E402
 from aurora_common import (HEAD_BLOCK_TAIL, KB_ROOT, aliases as card_aliases, card_filename,
@@ -109,37 +112,59 @@ WEB_HEAD_BYTES = 4096       # шапка страницы сайта читае�
 # Сколько знаков шапки смотрит `is_template`: раньше читался весь файл, хотя вердикт
 # берётся по началу. Окно вынесено в константу, чтобы чтение и проверка не разъезжались.
 TEMPLATE_HEAD_CHARS = 600
+MACHINE_COPY_HEAD_CHARS = 800
 
-def is_source_file(path: str) -> bool:
-    """Файл — источник знания для плана: правило вместо общего `SKIP`.
 
-    `index.md` в `Sources/Web/**` — страница сайта, её шапка `source_kind: web`; читаются
-    только первые 4 КБ, `status: incomplete` пропускается. `index.md` Confluence и прочих
+def _web_digest(stream, prefix: bytes) -> str:
+    """Тот же формат, что у file_hash: шапка уже считана, дочитываем остаток."""
+    digest = hashlib.md5(prefix)
+    if len(prefix) == WEB_HEAD_BYTES:
+        while chunk := stream.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()[:16]
+
+
+def _source_head(path: str, *, opened: ExitStack) -> tuple[str, bytes, BinaryIO | None] | None:
+    """Шапка и её исходные байты с потоком до конца проверки файла; None при отказе.
+
+    `index.md` в `Sources/Web/**` — страница сайта, её шапка `source_kind: web`; для
+    разбора берём первые 4 КБ, `status: incomplete` пропускается. `index.md` Confluence и прочих
     зеркал остаётся служебным: знание там — в файлах рядом, а не в индексе. Ссылка наружу
     не читается вовсе (SEC-05/QA-06, AC-18): читатель плана не должен выдавать источник
     или доверие файлу, который лежит вне зеркала.
     """
     name = os.path.basename(path)
     if not name.endswith(".md") or name.startswith("~"):
-        return False
+        return None
     if link_escapes(path):
-        return False                # ссылка наружу или на секрет — не источник (AC-18)
+        return None                 # ссылка наружу или на секрет — не источник (AC-18)
     if name != "index.md":
-        return name not in SKIP
+        return ("", b"", None) if name not in SKIP else None
     rel = path.replace("\\", "/")
     if not (rel == "Sources/Web" or rel.startswith("Sources/Web/") or "/Sources/Web/" in rel):
-        return False
+        return None
     if web_page_blocked(path):
-        return False
+        return None
     try:
-        with open(path, "rb") as f:
-            text = f.read(WEB_HEAD_BYTES).decode("utf-8", "ignore")
+        stream = opened.enter_context(open(path, "rb"))
+        raw = stream.read(WEB_HEAD_BYTES)
     except OSError:
-        return False
+        return None
+    text = raw.decode("utf-8", "ignore")
     fields = _head_fields(text) if text.startswith("---") else {}
     kind = (fields.get("source_kind") or "").strip().strip('"').strip("'")
     status = (fields.get("status") or "").strip().strip('"').strip("'").lower()
-    return kind == "web" and status != "incomplete" and not web_page_blocked(path)
+    if kind != "web" or status == "incomplete":
+        return None
+    if web_page_blocked(path):
+        return None
+    return text, raw, stream
+
+
+def is_source_file(path: str) -> bool:
+    """Файл — источник знания для плана: правило вместо общего `SKIP`."""
+    with ExitStack() as opened:
+        return _source_head(path, opened=opened) is not None
 
 # Раздел базы → тип карточки (тот же список, что в kb_lint и kb_fix).
 # Код документа в начале имени: «AC-3.4.2 Отправка начислений», «US-4.2.19 Поиск в поле».
@@ -341,6 +366,12 @@ def low_quality(path: str) -> bool:
 
 def sources() -> list:
     """Все файлы-источники по группам, в порядке обхода build.md."""
+    return _source_rows()
+
+
+def _source_rows(manifest: dict | None = None, failures: dict | None = None) -> list:
+    """Без манифеста — инвентарь, с ним — готовые строки плана в том же порядке."""
+    known = (manifest.get("sources") or {}) if manifest is not None else {}
     out = []
     LOW_QUALITY.clear()
     for group, root in GROUPS:
@@ -361,57 +392,44 @@ def sources() -> list:
                 if not f.endswith(".md"):
                     continue
                 path = os.path.join(dirpath, f).replace("\\", "/")
-                if not is_source_file(path):
-                    continue
-                # Правила и промпты прежних синков лежат в зеркале рядом со страницами, но
-                # говорят о выгрузке, а не о проекте: из правил перевода вики в Markdown
-                # сборка сделала девять «требований». Список служебных имён общий с выгрузкой
-                # и аудитом; в Raw/ он не действует — там документ заказчика.
                 if root.replace("\\", "/").startswith("Sources/") and SERVICE_RE.search(f):
-                    continue
-                # Документ и его машинная расшифровка — один источник, а не два.
-                # `kb:ingest-office` кладёт `X.converted.md` рядом с оригиналом, а
-                # текстовая копия `X.md` бывает уже сделана. Разбирались обе, и знание
-                # раздваивалось: «Вопросы от бизнеса» дали девять параллельных карточек и
-                # две группы двойников. Правило заказчика: есть копия — машинную не
-                # разбирать. Машинная расшифровка PDF к тому же теряет содержание: у одного
-                # документа она вышла в три с половиной раза короче копии.
-                # Копия обязана быть годным источником сама (тот же порог, что ниже):
-                # пропустив расшифровку при пустой копии, потеряли бы документ целиком.
-                # Правило машинной расшифровки спрашивается один раз на файл: `human_twin`
-                # проверяет то же самое, а соседняя строка ниже спрашивает его снова.
-                machine = is_machine_copy(path)
-                if human_twin(os.path.join(dirpath, f), machine):
-                    continue
-                # Транскрипт, где текста нет или он не читается (скан без распознавания, битая кодировка), в
-                # разбор молча не идёт: он называется в плане и в `kit:doctor`, и человек решает, что с ним делать.
-                if machine and low_quality(path):
-                    LOW_QUALITY.append(path)
-                    continue
-                if retired_page(path):
-                    continue
-                # Карточка, собранная из справочника, ложится рядом с ним — и попадала
-                # в план новым источником. План рос от собственной работы: разобрал
-                # источник — получил источник. Отличаем по `source:`: у справочника,
-                # который вели руками, его нет, у извлечённой карточки он есть.
-                if group == "Reference" and derived_card(path):
-                    continue
-                try:
-                    size = os.path.getsize(path)
-                except OSError:
-                    continue
-                if size < 200:            # пустышки и заглушки нечего разбирать
-                    continue
-                # Шаблон — форма, а не источник. Разбирать его значит каждый раз
-                # получать вердикт «пусто» и держать его в плане вечно. Его место —
-                # в базе целиком, под картой «Шаблоны» (`kb:moc`), без разбора.
-                if is_template(path):
-                    continue
-                # Закон и контракт, которые нужно цитировать, разбирает не модель, а `kb:cite`: единицы переносятся
-                # дословно. Обычным разбором такой источник превратился бы в пересказ.
-                if LS.is_cited_source(path, "", "."):
-                    continue
-                out.append((group, path, size))
+                    continue  # служебные правила зеркала; в Raw/ это документы заказчика
+                with ExitStack() as opened:
+                    source = _source_head(path, opened=opened)
+                    if source is None:
+                        continue
+                    head, raw, stream = source
+                    head = head.replace("\r\n", "\n").replace("\r", "\n")
+                    at_eof = stream is not None and len(raw) < WEB_HEAD_BYTES
+                    # Если декодированных знаков не хватило, фильтр сам дочитает своё окно.
+                    machine = is_machine_copy(path, head if at_eof or len(head) >= MACHINE_COPY_HEAD_CHARS else None)
+                    if human_twin(os.path.join(dirpath, f), machine):
+                        continue
+                    if machine and low_quality(path):
+                        LOW_QUALITY.append(path)
+                        continue
+                    if retired_page(path) or (group == "Reference" and derived_card(path)):
+                        continue
+                    try:
+                        size = os.path.getsize(path)
+                    except OSError:
+                        continue
+                    if size < 200 or is_template(path, head if at_eof or len(head) >= TEMPLATE_HEAD_CHARS else ""):
+                        continue
+                    if LS.is_cited_source(path, "", "."):
+                        continue
+                    if manifest is None:
+                        out.append((group, path, size))
+                        continue
+                    # Хвост нужен только для сверки принятого источника. Ошибка
+                    # дочитывания такого файла не должна превращаться в пустой план.
+                    digest = None
+                    if stream is not None and (known.get(path) or (
+                            failures and int((failures.get(path) or {}).get("count", 0)) >= DEFER_AFTER)):
+                        digest = _web_digest(stream, raw)
+                        if web_page_blocked(path):
+                            continue
+                    out.append((group, path, size, *state(manifest, path, size, failures, digest=digest)))
     return out
 
 
@@ -455,14 +473,17 @@ def _doc_key(name: str) -> str:
     return re.sub(r"[\s_\-]+", "", stem.lower())
 
 
-def is_machine_copy(path: str) -> bool:
+def is_machine_copy(path: str, head: str | None = None) -> bool:
     """Машинная расшифровка документа: `X.converted.md` или `converted_from:` в шапке."""
     if path.endswith(".converted.md"):
         return True
-    try:
-        return "converted_from:" in open(path, encoding="utf-8", errors="ignore").read(800)
-    except OSError:
-        return False
+    if head is None:
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                head = f.read(MACHINE_COPY_HEAD_CHARS)
+        except OSError:
+            return False
+    return "converted_from:" in head[:MACHINE_COPY_HEAD_CHARS]
 
 
 def human_twin(path: str, machine: "bool | None" = None) -> str:
@@ -508,9 +529,7 @@ def is_template(path: str, text: str = "") -> bool:
         return True
     if not text:
         try:
-            # Читается ровно то окно, которое потом смотрятся: вердикт берётся по `text[:600]`,
-            # а весь файл на web-зеркале — это четвёртое полное чтение каждой страницы
-            # за обход (замер `tests/perf/build_plan_timing.py`: 5 открытий на страницу).
+            # Без уже прочитанной шапки открываем только окно фильтра.
             text = open(path, encoding="utf-8", errors="ignore").read(TEMPLATE_HEAD_CHARS)
         except OSError:
             return False
@@ -668,20 +687,23 @@ def record_failure(path: str, note: str, critic: bool = False) -> int:
     return count
 
 
-def deferred(path: str, failures: dict) -> dict:
+def deferred(path: str, failures: dict, *, digest: str | None = None) -> dict:
     """Запись об откладывании, если она ещё про ЭТОТ текст. Файл изменился — пробуем снова."""
     rec = failures.get(path) or {}
-    if int(rec.get("count", 0)) >= DEFER_AFTER and rec.get("hash") == file_hash(path):
+    if int(rec.get("count", 0)) >= DEFER_AFTER and rec.get("hash") == (digest or file_hash(path)):
         return rec
     return {}
 
 
-def state(manifest: dict, path: str, size: int, failures: dict | None = None) -> tuple:
+def state(manifest: dict, path: str, size: int, failures: dict | None = None,
+          *, digest: str | None = None) -> tuple:
     """→ (состояние, число карточек): новый | изменён | обработан | отложен."""
     rec = (manifest.get("sources") or {}).get(path) or {}
-    if rec and rec.get("hash") == file_hash(path):
-        return "обработан", int(rec.get("cards", 0))
-    if failures and deferred(path, failures):
+    if rec:
+        digest = digest or file_hash(path)
+        if rec.get("hash") == digest:
+            return "обработан", int(rec.get("cards", 0))
+    if failures and deferred(path, failures, digest=digest):
         return "отложен", int(rec.get("cards", 0))
     if not rec:
         return "новый", 0
@@ -2173,8 +2195,7 @@ def main() -> int:
         return reopen(manifest, a.group or "", a.apply)
 
     failures = load_failures()
-    items = sources()
-    rows = [(g, p, s, *state(manifest, p, s, failures)) for g, p, s in items]
+    rows = _source_rows(manifest, failures)
     # Отложенный — не «осталось»: по нему маршрут мерит, двигается ли работа, и один
     # неразбираемый источник держал бы цикл вечно. Но и не «обработано» — он назван ниже.
     parked = [r for r in rows if r[3] == "отложен"]
