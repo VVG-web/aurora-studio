@@ -354,8 +354,16 @@ def test_the_install_blocks_do_not_blink_on_every_redraw(tmp: Path):
     body = view[view.index("export async function refresh(ctx){"):view.index("/* Надстройки движка")]
     for card in ("extrasCard(ctx)", "gitModsCard(ctx)", "harnessCard(ctx)"):
         assert card not in body, f"перерисовка раздела строит заново {card} — блок снова мигает"
-    assert "const keep = cards(ctx);" in body \
-        and "box.append(keep.extras, keep.gitmods, keep.mcp, keep.harness);" in body
+    # Порядок четырёх блоков фиксирован, но после keep.harness допустимы дополнительные
+    # аргументы keep.*: проверка требует все четыре в прежнем порядке и не ломается
+    # на новых блоках в хвосте.
+    keep_call = re.search(r"box\.append\((?P<args>keep\.extras[^)]*)\);", body)
+    assert "const keep = cards(ctx);" in body and keep_call, \
+        "перерисовка не переставляет готовые блоки как есть"
+    args = [a.strip() for a in keep_call.group("args").split(",")]
+    assert args[:4] == ["keep.extras", "keep.gitmods", "keep.mcp", "keep.harness"] \
+        and all(a.startswith("keep.") for a in args[4:]), \
+        "перерисовка переставляет не extras, gitmods, mcp, harness либо добавила чужой аргумент"
     assert "CARDS.lang !== ctx.lang" in view, "смена языка не перестроит блоки"
     ui = ui_source()
     frame = ui[ui.index("function healthChanged(p){"):ui.index("async function prefetchHealth(")]
