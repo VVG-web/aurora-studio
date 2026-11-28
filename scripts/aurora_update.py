@@ -1007,6 +1007,14 @@ def _engine_prepare(tree: ProjectTree, apply: bool, res: dict) -> dict:
     _check_engine_paths(tree, [p for p in engine_targets() if not _symlink_path(target, p)])
     res["ok"] = True
     res["ignored"] = _git_ignored(target, KIT_POINTER)
+    pointer_writable = not _ignored(KIT_POINTER, ignore) and not _symlink_path(target, KIT_POINTER)
+    mark_writable = (not _ignored(ENGINE_MARK, ignore)
+                     and not _symlink_path(target, ENGINE_MARK))
+    if apply and not (todo or gone or pointer_writable or mark_writable):
+        # Everything under `.aurora/` is owned by the project: a lock or a mark
+        # here would be a write into a path the project asked us not to touch.
+        res["applied"] = True
+        return res
     if not apply:
         res.update(created=[c.path for c, new in todo if new], refreshed=[c.path for c, new in todo if not new],
                    removed=gone)
@@ -1985,8 +1993,7 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
                   + ", ".join(map(ascii, local["remaining"])), file=sys.stderr)
             return 7
         if not local["checked"]:
-            print(f"⛔ Локальные пути не проверены: {local['detail']}; обновление не подтверждено",
-                  file=sys.stderr)
+            print(f"⛔ Локальные пути не проверены: {local['detail']}; обновление не подтверждено")
             return 7
         if local["removed"]:
             print(f"   Локальные файлы сняты с учёта git ({len(local['removed'])}; на диске сохранены)")
@@ -1996,7 +2003,8 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
         if budget is not None:
             _finish_storage_migration(tree, entries, budget)
         elif tree.has_git:
-            _warn_tracked(_tracked_fixed_paths(migration.GitFiles.read(tree, ".gitignore")))
+            git = migration.GitFiles.read(tree, ".gitignore")
+            _warn_tracked(sorted({*_tracked_fixed_paths(git), *tracked_but_ignored(target)}))
         if deferred:
             _write_if_changed(tree, f"{storage.META}/{storage.STAMP}", kv + "\n")
         else:
@@ -2024,7 +2032,11 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
 def _finish_storage_migration(tree: ProjectTree, entries: list[migration.Copy], budget: migration.Budget) -> None:
     # New names may have appeared during the engine update. Keep the original
     # admitted inventory too, so disappearing or divergent pairs do not pass.
-    latest, git = _storage_preflight(tree, activated=False)
+    # The relayout runs before this check and removes `.opencode/` after moving
+    # its contents. The bound tree remembers that directory, so walking it again
+    # would report a vanished boundary instead of "no legacy source here".
+    with ProjectTree(tree.root) as fresh:
+        latest, git = _storage_preflight(fresh, activated=False)
     if git is None:
         raise BoundaryError(tree.root, "для активации нужен тот же Git-worktree")
     before = set(entries)
@@ -2083,6 +2095,7 @@ def _apply_full_update(tree, dirs, pv, kv, engine, gone, shared, retired, rewrit
         refresh_hooks(target, tree=tree)
     backfill_kb_updated(target, tree=tree, rel=kb_shard)
     install_attributes(tree)
+    refresh_gitignore(target)
     # The launcher rule keeps its own standalone writer; install_attributes already
     # merged it, so this call finds nothing and only proves the rule is present.
     refresh_gitattributes(target)
