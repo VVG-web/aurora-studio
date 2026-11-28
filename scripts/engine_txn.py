@@ -340,8 +340,6 @@ def restore(project, snap, rels=None, *, tree=None) -> list:
             changes.append((rel, data))
         except OSError as e:
             failed.append(f"{ascii(rel)}: {e}")
-    if failed:
-        return failed
     for rel, data in changes:
         try:
             if data is None:
@@ -349,7 +347,8 @@ def restore(project, snap, rels=None, *, tree=None) -> list:
             else:
                 tree.write(rel, data)
         except OSError as e:
-            return [f"{ascii(rel)}: {e}"]   # do not continue after losing the binding
+            failed.append(f"{ascii(rel)}: {e}")   # do not continue after losing the binding
+            break
     return failed
 
 
