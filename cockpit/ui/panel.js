@@ -36,6 +36,8 @@ const el = (tag, attrs={}, ...kids)=>{
 // а тот, кто задержался над кнопкой, как раз и не понял, что она делает. Текст — в
 // каталогах строк (`<ключ>.what`, `.how`, `.result`), кнопке достаточно `data-help`.
 const HELP_DELAY = 2000;
+const STORAGE_ACTION_KEYS = {inspect: "storage.action_inspect", budget: "storage.action_budget",
+                             busy: "storage.action_busy"};
 let helpTimer = null, helpBox = null;
 function hideHelp(){
   clearTimeout(helpTimer); helpTimer = null;
@@ -3762,8 +3764,9 @@ async function updateAllProjects(){
   for (const row of res.projects || []){
     if (!row.ok && row.why){
       const m = row.migration || {};
+      const actionKey = m.action ? STORAGE_ACTION_KEYS[m.action] : "";
       const note = [m.phase === "deferred" ? t("storage.deferred") + "." : "",
-        [m.path, row.why].filter(Boolean).join(": "), m.action ? t("storage.action_" + m.action) : ""];
+        [m.path, row.why].filter(Boolean).join(": "), actionKey ? t(actionKey) : ""];
       toast(`${row.name}: ${note.filter(Boolean).join(" ")}`, "warn");
     }
     if (row.tracked?.length) toast(`${row.name}: ${t("storage.tracked")} ${row.tracked.join(", ")}`, "warn");

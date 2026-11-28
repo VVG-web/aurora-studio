@@ -1,6 +1,7 @@
 // A single selected-project status card for Version and Console. Poll only metadata;
 // reading pair contents is reserved for the explicit comparison button.
 const API = "/api/storage/migration";
+const ACTION_KEYS = {inspect: "storage.action_inspect", budget: "storage.action_budget", busy: "storage.action_busy"};
 const INCOMPATIBLE = {phase:"incompatible"};
 const UNAVAILABLE = {phase:"unavailable"};
 const state = {target:null, path:null, data:null, busy:false, checking:null, compare:false, timer:null, next:0};
@@ -26,6 +27,7 @@ function draw(ctx, box, project, data, checking){
     : phase === "unconfirmed" ? "unavailable" : phase;
   const at = data?.at ? new Date(data.at * 1000).toLocaleString(lang === "en" ? "en-GB" : "ru-RU") : "";
   const title = t("storage.title", {project:project.name});
+  const actionKey = data?.action ? ACTION_KEYS[data.action] : "";
   const card = el("div", {class:"card", style:"padding:var(--sp-4);margin:var(--sp-4) 0;overflow-wrap:anywhere"},
     el("div", {class:"row"},
       el("b", {}, title === "storage.title" ? project.name : title), el("div", {class:"spacer"}),
@@ -37,7 +39,7 @@ function draw(ctx, box, project, data, checking){
     (data?.pairs || []).some(row => row.change.endsWith("_changed"))
       ? el("p", {class:"warnbox"}, t("storage.different")) : null,
     data?.reason ? el("p", {}, data.path ? el("code", {}, data.path) : null, data.path ? ": " : "", data.reason) : null,
-    data?.action ? el("p", {class:"muted"}, t("storage.action_" + data.action)) : null);
+    data?.action && actionKey ? el("p", {class:"muted"}, t(actionKey)) : null);
   for (const row of data?.pairs || []){
     card.append(el("div", {class:"list-item"}, el("div", {},
       el("b", {}, t("storage." + row.change)),
