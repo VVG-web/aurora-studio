@@ -9,7 +9,7 @@ const SESSION_KEY = "aurora-session";
 // интерфейс, и молча отставший интерфейс — худший вид отставания: он выглядит рабочим.
 // Правило: младшая версия должна совпадать с ядром (1.11.x ↔ kit 1.11.y), иначе панель
 // честно сообщает, что новых команд и метрик в ней может не быть. Проверяется тестом.
-const UI_VERSION = "1.231.20";
+const UI_VERSION = "1.231.21";
 const S = { state:null, project:null, health:null, view:"overview", job:null, docs:[] };
 let LAST_ERROR = null;          // последняя показанная ошибка: кнопка «Лог» в шапке
 
@@ -2829,6 +2829,9 @@ function show(view, payload, opts){
   const prevView = S.view;
   S.view = view;
   if (prevView !== view) hideModule(prevView);        // уходящий раздел узнаёт об этом раньше, чем придёт новый
+  if (prevView === "console" && view !== "console"){
+    storageModule?.then(m => m.hideStorage($("#view-console")), () => {});
+  }
   $$(".view").forEach(v=>v.classList.toggle("on", v.id === "view-"+view));
   $$("nav button").forEach(b=>b.setAttribute("aria-current", String(b.dataset.view===view)));
   if (view==="overview") refreshActivity();
@@ -2845,6 +2848,7 @@ function show(view, payload, opts){
     }
   }   // журнал, задание и то, что идёт прямо сейчас
   if (MODULES.has(view)) mountModule(view, payload);
+  refreshStorage();
   location.hash = view + (S.project ? "|" + S.project.slug : "");
 }
 let ABOUT_TAPS = 0, ABOUT_TIMER = null;
@@ -3745,8 +3749,8 @@ async function updateAllProjects(){
   const dry = await api("/api/update-all", {method:"POST", body: JSON.stringify({})});
   if (!dry || dry.error) return toast((dry && dry.error) || t("overview.preview_failed"), "warn");
   const lines = (dry.projects || []).map(r => `• ${r.name} (${r.was} → ${dry.kit})`).join("\n");
-  if (!confirm(t("overview.update_ask",
-                 {kit: dry.kit, n: dry.projects.length, list: lines}))) return;
+  if (!confirm(t("overview.update_ask", {kit: dry.kit, n: dry.projects.length, list: lines})
+               + "\n\n" + t("storage.save_input"))) return;
   toast(t("overview.updating"), "ok");
   const res = await api("/api/update-all", {method:"POST", body: JSON.stringify({apply:true})});
   if (!res || res.error) return toast((res && res.error) || t("overview.update_failed"), "warn");
@@ -3755,6 +3759,16 @@ async function updateAllProjects(){
     ? t("overview.updated_partly", {n: res.updated, bad: bad.length,
                                     names: bad.map(r => r.name).join(", ")})
     : t("overview.updated", {n: res.updated}), bad.length ? "warn" : "ok");
+  for (const row of res.projects || []){
+    if (!row.ok && row.why){
+      const m = row.migration || {};
+      const note = [m.phase === "deferred" ? t("storage.deferred") + "." : "",
+        [m.path, row.why].filter(Boolean).join(": "), m.action ? t("storage.action_" + m.action) : ""];
+      toast(`${row.name}: ${note.filter(Boolean).join(" ")}`, "warn");
+    }
+    if (row.tracked?.length) toast(`${row.name}: ${t("storage.tracked")} ${row.tracked.join(", ")}`, "warn");
+  }
+  refreshStorage(true);
   S.state = await api("/api/state");
   renderOverview();
 }
@@ -3778,6 +3792,7 @@ $("#projBadge").onclick = ()=>show("overview");
 $("#runtimeBar").onclick = ()=>show("install");
 async function pick(p, go=true){
   S.project = p;
+  refreshStorage();
   // Журнал запусков тянем СРАЗУ, до тяжёлого здоровья: он читается мгновенно, а
   // здоровье зовёт несколько команд и занимает секунды. Поставить его после — значит
   // не отвязать вовсе.
@@ -4062,6 +4077,29 @@ const ARG_HINTS = {
 };
 const argHint = cmd => ARG_HINTS[cmd] ? t("arg." + ARG_HINTS[cmd]) : "";
 
+const fullStorageUpdate = (cmd, args) => cmd === "kit:update" &&
+  !args.some(a => ["--engine-only", "--structure-only", "--rollback"].includes(a));
+
+let storageModule;
+function refreshStorage(force=false){
+  const view = S.view;
+  if (view !== "console" && view !== "version") return;
+  storageModule ||= import("/modules/version/storage.js");
+  return storageModule.then(m => {
+    if (S.view !== view) return;
+    if (view === "version") return m.refreshStorage(force);
+    const root = $("#view-console");
+    return m.showStorage(moduleCtx(view, root), $("[data-storage-migration]", root), force);
+  }).catch(e => {
+    console.warn("storage migration status", e);
+    if (S.view === "console" && view === "console" && S.project){
+      const box = $("#view-console [data-storage-migration]");
+      box.hidden = false;
+      box.textContent = t("storage.unavailable");
+    }
+  });
+}
+
 let RUN = null;
 async function openRun(cmdName, preFlags=[]){
   // Реестр команд догружается после Мостика: открыли команду раньше — дождёмся его.
@@ -4075,7 +4113,7 @@ async function openRun(cmdName, preFlags=[]){
   const r = S.state.commands.find(x=>x.cmd===cmdName);
   if (!r) return toast(t("run.cmd_not_found"), "err");
   if (!r.runnable){ openDoc("skills/aurora-vault/references/"+r.impl); return; }
-  RUN = {row:r, flags:new Set(preFlags), args:"", vals:{}};
+  RUN = {row:r, project:dev ? "" : S.project.path, flags:new Set(preFlags), args:"", vals:{}};
   // Кнопка в консоли применяет ровно тот набор флагов, который был у предпросмотра.
   // Открыли другую команду — набор сменился, старой кнопке верить нельзя.
   PENDING_APPLY = null; LAST_TASKS = []; drawTaskButton();
@@ -4189,6 +4227,9 @@ function drawRun(){
       (kill ? kill + t("run.preview_first") : t("run.can_write"))
       + t("run.apply_later")));
   }
+  if (S.project && r.cmd === "kit:update"){
+    d.append(el("p", {class:"muted"}, t("storage.preview", {project:S.project.name})));
+  }
   if (outward){
     // какой токен нужен команде, знает модуль источника, а не панель
     const inst = ((S.health && S.health.sources || {}).instances || [])
@@ -4206,9 +4247,12 @@ function drawRun(){
 }
 // Флаги меняют то, что именно уйдёт (`--keep-handmade` у kb:reset), поэтому в вопросе
 // стоит вся строка запуска, а не одно имя команды.
-function applyAsk(line){
+function applyAsk(line, args=[]){
   const kill = destructive(line.split(" ")[0]);
   if (!S.project) return t("apply.ask_engine", {line});   // команда движка, не проекта
+  if (fullStorageUpdate(line.split(" ")[0], args)){
+    return t("storage.preview", {project: S.project.name}) + "\n\n" + t("apply.ask_write", {project: S.project.name, line});
+  }
   return kill
     ? t("apply.ask_delete", {project: S.project.name, line, why: kill})
     : t("apply.ask_write", {project: S.project.name, line});
@@ -4222,7 +4266,8 @@ $("#runOverlay").onclick = e => { if (e.target.id==="runOverlay") closeRun(); };
 let PENDING_APPLY = null;
 
 async function fire(apply){
-  const r = RUN.row;
+  const run = RUN, r = run.row;
+  if (run.project && run.project !== S.project?.path) return toast(t("storage.project_changed"), "warn");
   const args = [];
   const meta = r.flag_args || {};
   if (RUN.args.trim()) args.push(...RUN.args.trim().split(/\s+/));
@@ -4237,6 +4282,7 @@ async function fire(apply){
   }
   if (apply) args.push("--apply");
   if (apply && await busyElsewhere(r.cmd, r.cmd, args, "job")) return;
+  if (RUN !== run || (run.project && run.project !== S.project?.path)) return;
   closeRun(); show("console");
   PENDING_APPLY = null; LAST_TASKS = []; drawTaskButton();
   $("#consoleApply").innerHTML = "";
@@ -4251,17 +4297,18 @@ async function fire(apply){
   $("#consoleRc").textContent = t("run.running");
   $("#consoleRc").className = "chip";
   const res = await api("/api/run", {method:"POST", body: JSON.stringify(
-    {project: (isEngineCmd(r) ? "" : S.project.path), cmd:r.cmd, args})});
+    {project:run.project, cmd:r.cmd, args})});
   if (res.cancelled){      // в диалоге связи человек отказался: запуска не было, метка «идёт» не остаётся
     $("#consoleRc").textContent = t("net.cancelled");
     $("#consoleRc").className = "chip warn";
     return;
   }
   if (!res.job) return;
-  S.lastStep = {cmd:r.cmd, args, n, failed:false, job:res.job};
+  S.lastStep = {cmd:r.cmd, args, n, failed:false, job:res.job, project:run.project};
   const label = (n > 1 ? t("run.attempt", {n}) : "") + line;
   if (!apply && r.flags.includes("--apply"))
-    PENDING_APPLY = {line, job:res.job};
+    PENDING_APPLY = {line, job:res.job, run, args};
+  if (apply && fullStorageUpdate(r.cmd, args)) refreshStorage(true);
   poll(res.job, 0, label);
 }
 /* Кнопка «Попробовать снова» живёт только для настоящей ошибки команды — код 2 и выше.
@@ -4273,7 +4320,9 @@ async function fire(apply){
 async function retryStep(){
   const st = S.lastStep;
   if (!st) return;
+  if (st.project && st.project !== S.project?.path) return toast(t("storage.project_changed"), "warn");
   if (st.args.includes("--apply") && await busyElsewhere(st.cmd, st.cmd, st.args, "job")) return;
+  if (st.project && st.project !== S.project?.path) return;
   show("console");
   PENDING_APPLY = null; LAST_TASKS = []; drawTaskButton();
   $("#consoleApply").innerHTML = "";
@@ -4289,6 +4338,7 @@ async function retryStep(){
      cmd:st.cmd, args:st.args})});
   if (!res.job) return;
   st.n = n; st.failed = false; st.job = res.job;
+  if (st.args.includes("--apply") && fullStorageUpdate(st.cmd, st.args)) refreshStorage(true);
   poll(res.job, 0, label);
 }
 /* ---------------- артефакты проекта ----------------
@@ -5718,6 +5768,7 @@ async function attachJob(id){
       SHOWN = null;
       armStop(null);
       drawLiveJobs();
+      if (d.project === S.project?.path && fullStorageUpdate(d.cmd, d.args || [])) refreshStorage(true);
       return;
     }
     const queued = d.state === "queued";
@@ -6252,7 +6303,9 @@ async function poll(id, since, label, me){
     // Панель потеряла задание, но процесс движка мог пережить перезапуск и идти дальше
     // сиротой. Его выдаёт замок прогона в проекте — скажем прямо, что работа не встала.
     const pr = S.project;
-    if (pr) api("/api/activity", {quiet:true}).then(a => {
+    const step = S.lastStep;
+    if ((step?.job === id && fullStorageUpdate(step.cmd, step.args)) || /^kit:update(?:\s|$)/.test(label)) refreshStorage(true);
+    else if (pr) api("/api/activity", {quiet:true}).then(a => {
       const ag = a && a.projects && a.projects[pr.path] && a.projects[pr.path].agent;
       if (ag && ag.alive) out.append(el("div",{class:"warn"},
         t("poll.job_orphan", {task: ag.task || "?", pid: ag.pid,
@@ -6330,9 +6383,12 @@ async function poll(id, since, label, me){
   // это `kb:repair`, `kb:moc`, `kb:index`. Условие `rc===0` отбирало у них кнопку
   // «Применить», и человек шёл искать флаг руками — которого в панели и нет.
   if (rc<=1 && PENDING_APPLY && PENDING_APPLY.job===id){
-    const line = PENDING_APPLY.line;
+    const {line, run, args} = PENDING_APPLY;
     $("#consoleApply").append(el("button",{class:"btn sm gold",
-      onclick:()=>{ if (confirm(applyAsk(line))) fire(true); }},
+      onclick:()=>{
+        if (RUN !== run || (run.project && run.project !== S.project?.path)) return toast(t("storage.project_changed"), "warn");
+        if (confirm(applyAsk(line, args))) fire(true);
+      }},
       t("poll.apply", {cmd: line + " --apply"})));
   }
   // Кнопка «Попробовать снова» — только для настоящей ошибки команды: код 2 и выше.
@@ -6341,8 +6397,12 @@ async function poll(id, since, label, me){
   // запуска новым заданием, номер попытки растёт; на успехе или коде 1 кнопки нет.
   if (S.lastStep && S.lastStep.job === id){
     S.lastStep.failed = (rc >= 2);
-    if (rc >= 2) $("#consoleApply").append(el("button",{class:"btn sm gold",
+    if (rc >= 2 && !fullStorageUpdate(d.cmd, d.args || [])) $("#consoleApply").append(el("button",{class:"btn sm gold",
       onclick:retryStep}, t("poll.retry")));
+  }
+  if (d.project === S.project?.path && fullStorageUpdate(d.cmd, d.args || [])){
+    if (rc >= 2 && d.args?.includes("--apply")) out.append(el("div", {class:"muted"}, t("storage.action_inspect")));
+    refreshStorage(true);
   }
   // журнал пишет сервер — перечитываем его вместе со здоровьем, а не ведём копию в вкладке
   if (S.project) { const p = S.project;
@@ -6413,9 +6473,9 @@ function rcMark(rc){
     : rc === 1 ? {cls:"warn", what:t("run.warn")}
     : {cls:"bad", what:t("run.bad")};
 }
-/* Журнал запусков живёт в проекте (`AuroraKnowledgeDB/meta/run_log.md`) и ездит по git вместе с ним:
-   «когда последний раз обновляли зеркала» — вопрос ко всей команде, а не к одному
-   браузеру. Панель его только показывает; пишет сервер после каждого запуска. */
+/* Журнал запусков живёт локально в клоне проекта (`.aurora/state/run_log.md`):
+   панель его только показывает, сервер пишет после запуска. Общая дата обновления
+   базы хранится отдельно, в `meta/kb_updated.d/`. */
 // Журнал запусков живёт отдельно от здоровья: читается мгновенно, а здоровье зовёт
 // несколько команд и занимает секунды. Пока они ехали вместе, «Консоль» показывала
 // «выберите проект» при выбранном проекте — и это читалось как «журнал потерян».
@@ -8421,7 +8481,7 @@ function moduleCtx(id, root){
     t, el, api, toast,
     $: (sel) => $(sel, root),
     $$: (sel) => $$(sel, root),
-    token: TOKEN,                 // только чтение; в адреса его не класть — для ссылок есть `openLink`
+    get token(){ return TOKEN; }, // только чтение; в адреса его не класть — для ссылок есть `openLink`
     openLink,
     show, run: runStep, runWatched, busyElsewhere, openRun, openDoc, reloadHealth,
     // Маршрут ведёт ядро: он переживает перезагрузку вкладки, пишет в проект
@@ -8601,11 +8661,11 @@ function skillLine(text){
     el("span",{class:"muted",style:"font-size:12px"}, t("skill.to_chat")),
     el("code",{class:"tick",style:"font-size:12.5px"}, text));
 }
-function copyButton(text){
+function copyButton(text, format = ""){
   const b = el("button",{class:"btn sm",onclick:async()=>{
-    try { await navigator.clipboard.writeText(text); toast(t("copy.done", {text}), "ok"); }
+    try { await navigator.clipboard.writeText(text); toast(t("copy.done", {text: format || text}), "ok"); }
     catch(e){ toast(t("copy.manual", {text}), "warn"); }
-  }}, t("copy.btn"));
+  }}, format ? t("copy.btn") + " " + format : t("copy.btn"));
   return b;
 }
 

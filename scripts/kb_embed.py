@@ -17,7 +17,7 @@
 компонент и проекции карточек на них, точное скалярное — только по кандидатам
 (см. `search`). Старый индекс без проекций — обычный полный перебор.
 
-Индекс лежит в `AuroraKnowledgeDB/meta/embeddings.bin` и **не идёт в git**: это
+Индекс лежит в `.aurora/cache/` и **не идёт в git**: это
 производная от карточек, она пересобирается за минуты и меняется целиком при смене
 модели. Потеряли — соберите заново.
 
@@ -48,6 +48,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_core as AG  # noqa: E402
 from aurora_common import KB_ROOT, body, frontmatter, is_placeholder  # noqa: E402
+import project_storage as storage  # noqa: E402
 
 META = os.path.join(KB_ROOT, "meta")
 VECTORS = os.path.join(META, "embeddings.bin")
@@ -75,6 +76,12 @@ PF_K = 8                    # сколько осей предфильтру: г
 PF_ITERS = 12               # шагов итераций мощности на ось
 PF_SAMPLE = 512             # строк в подвыборке итераций: больше — те же оси, дольше
 PF_EPS = 1e-6               # запас на округление: связка консервативна, хиты не теряем
+
+
+def index_paths() -> tuple[str, str]:
+    if storage.active("."):
+        return storage.local_rel("embeddings.bin"), storage.local_rel("embeddings.json")
+    return VECTORS, INDEX
 
 
 def _section_at(text: str, pos: int) -> str:
@@ -195,16 +202,17 @@ def load_index() -> dict:
     Карта хранит отпечаток файла векторов, с которым записана. Обрыв между подменой двух
     файлов оставлял новые вектора при старой карте: число строк то же, порядок другой, и
     `kb:embed` доверял старым хешам. Расхождение отпечатка — индекс чужой, то есть пустой."""
-    idx = _cached(INDEX, "index", _read_index)
+    vectors, index = index_paths()
+    idx = _cached(index, "index", lambda: _read_index(index))
     want = idx.get("bin")
-    if want and _cached(VECTORS, "digest", lambda: _digest(VECTORS)) != want:
+    if want and _cached(vectors, "digest", lambda: _digest(vectors)) != want:
         return {"model": "", "dim": 0, "built": "", "cards": {}}
     return idx
 
 
-def _read_index() -> dict:
+def _read_index(index: str) -> dict:
     try:
-        with open(INDEX, encoding="utf-8") as f:
+        with open(index, encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and "cards" in data:
             return data
@@ -215,14 +223,15 @@ def _read_index() -> dict:
 
 def load_vectors(dim: int, rows: int) -> array.array:
     """Вектора по карточкам, из кеша по отпечатку файла."""
-    return _cached(VECTORS, f"vectors-{dim}-{rows}", lambda: _read_vectors(dim, rows))
+    vectors, _ = index_paths()
+    return _cached(vectors, f"vectors-{dim}-{rows}", lambda: _read_vectors(vectors, dim, rows))
 
 
-def _read_vectors(dim: int, rows: int) -> array.array:
+def _read_vectors(vectors: str, dim: int, rows: int) -> array.array:
     """Файл v2 начинается с заголовка (там же предфильтр); старый v1 — вектора сразу."""
     v = array.array("f")
     try:
-        with open(VECTORS, "rb") as f:
+        with open(vectors, "rb") as f:
             head = f.read(20)
         off = 0
         if head[:4] == BIN_MAGIC:
@@ -230,7 +239,7 @@ def _read_vectors(dim: int, rows: int) -> array.array:
             if ver != BIN_VER or d != dim or r != rows:
                 return array.array("f")
             off = 20 + k * d * 8
-        with open(VECTORS, "rb") as f:
+        with open(vectors, "rb") as f:
             f.seek(off)
             v.fromfile(f, dim * rows)
     except (OSError, EOFError, struct.error):
@@ -464,15 +473,16 @@ LAST_SEARCH = {"prefilter": False, "candidates": 0, "total": 0}
 
 def load_prefilter(dim: int, rows: int):
     """(k, оси, по_строкам) или None, из кеша по отпечатку файла."""
-    return _cached(VECTORS, f"prefilter-{dim}-{rows}", lambda: _read_prefilter(dim, rows))
+    vectors, _ = index_paths()
+    return _cached(vectors, f"prefilter-{dim}-{rows}", lambda: _read_prefilter(vectors, dim, rows))
 
 
-def _read_prefilter(dim: int, rows: int):
+def _read_prefilter(vectors: str, dim: int, rows: int):
     """(k, оси, по_строкам) или None. Предфильтр — производный слой: его отсутствие
     или рассинхрон с json — не ошибка, поиск просто делает полный перебор.
     по_строкам: для каждой строки (порядка row) k проекций на оси и норма остатка."""
     try:
-        with open(VECTORS, "rb") as f:
+        with open(vectors, "rb") as f:
             head = f.read(20)
             if head[:4] != BIN_MAGIC:
                 return None
@@ -621,10 +631,11 @@ def save_index(model: str, dim: int, cards: dict, out: "array.array", pf) -> Non
     Каждый файл пишется во временный и подменяется целиком: читатель (MCP-поиск, панель)
     в середине записи видел обрезанный файл. Сначала вектора, потом карта — карта
     называет число строк, и заголовок векторов её сверяет."""
-    os.makedirs(META, exist_ok=True)
+    vectors, index = index_paths()
+    os.makedirs(os.path.dirname(vectors), exist_ok=True)
     axes, per_row = pf if pf else ([], array.array("f"))
     flat = [x for a in axes for x in a]
-    tmp = VECTORS + ".tmp"
+    tmp = vectors + ".tmp"
     with open(tmp, "wb") as f:
         f.write(struct.pack("<4sIIII", BIN_MAGIC, BIN_VER, dim, len(axes), len(cards)))
         if flat:
@@ -632,13 +643,13 @@ def save_index(model: str, dim: int, cards: dict, out: "array.array", pf) -> Non
         out.tofile(f)
         per_row.tofile(f)
     digest = _digest(tmp)
-    replace_file(tmp, VECTORS)
-    tmp = INDEX + ".tmp"
+    replace_file(tmp, vectors)
+    tmp = index + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"model": model, "dim": dim, "built": TODAY,
                    "cards": cards, "pf": len(axes), "bin": digest},
                   f, ensure_ascii=False, indent=1, sort_keys=True)
-    replace_file(tmp, INDEX)
+    replace_file(tmp, index)
 
 
 _RERANK_MODEL: dict = {}
@@ -929,7 +940,8 @@ def main() -> int:
           f"(кусков {len(cards)}), размерность {dim}, модель {model}"
           + (f" · предфильтр {len(pf[0])} осей ({why})" if pf
              else f" · предфильтр не пригодился: {why}") + ".")
-    print(f"   Файлы: {VECTORS} и {INDEX} (в git не идут — это производная).")
+    vectors, index = index_paths()
+    print(f"   Файлы: {vectors} и {index} (в git не идут — это производная).")
     if short:
         # Код 1 с обрывом связи в выводе — маршрут переждёт сеть и повторит шаг, а повтор
         # досчитает только остаток.

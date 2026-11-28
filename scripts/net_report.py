@@ -127,7 +127,7 @@ def list_reports(projects, since: float = 0.0, limit: int = 200) -> list:
     Свежие сверху."""
     out = []
     for project in projects or []:
-        root = Path(project).expanduser().resolve().joinpath(*NO.SHARED_DIR)
+        root = NO.net_runs_path(Path(project).expanduser())
         if not root.is_dir():
             continue
         try:

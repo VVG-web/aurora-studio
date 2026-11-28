@@ -156,8 +156,14 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3]
+    env:
+      # Миграционные проверки берут снимок 1.231.20 из истории. На неглубоком
+      # клоне они уходили в SkipTest, и задание оставалось зелёным.
+      AURORA_REQUIRE_TAGS: "1"
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
@@ -311,6 +317,10 @@ jobs:
         shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Require the migration source snapshot
+        run: git cat-file -e "6b8e8669f66cf910000aa41ed5f3de7501b112db^{commit}"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -383,6 +393,10 @@ jobs:
         shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Require the migration source snapshot
+        run: git cat-file -e "6b8e8669f66cf910000aa41ed5f3de7501b112db^{commit}"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"

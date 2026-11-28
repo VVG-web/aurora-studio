@@ -12,7 +12,7 @@
 а не сочинённые под корпус. Их нет — работаем по списку из `meta/retrieval.txt`, по
 строке на запрос.
 
-Прошлый результат лежит рядом с журналами: сравнение глазами двух простыней по десять
+Прошлый результат хранится локально: сравнение глазами двух простыней по десять
 запросов не работает, это проверено на себе.
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 for _s in (sys.stdin, sys.stdout, sys.stderr):
     # Windows: консоль и труба в cp1251/cp866 падают на эмодзи и «—» (UnicodeEncodeError)
     # и портят протокол MCP; движок говорит по-русски и пишет UTF-8 везде.
@@ -31,11 +32,11 @@ for _s in (sys.stdin, sys.stdout, sys.stderr):
         pass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from project_storage import relative as storage_rel  # noqa: E402
 
 KB = "AuroraKnowledgeDB"
 ASK = os.path.join(KB, "meta", "ask")
 QUERIES = os.path.join(KB, "meta", "retrieval.txt")
-STATE = os.path.join(KB, "meta", "retrieval-last.json")
 TOP = 5
 
 
@@ -47,19 +48,12 @@ def queries(root: str, limit: int) -> list:
             own = [l.strip() for l in f if l.strip() and not l.startswith("#")]
         if own:
             return own[:limit]
+    from agent_runner import read_thread
+
     out = []
-    folder = os.path.join(root, ASK)
-    for name in sorted(os.listdir(folder), reverse=True) if os.path.isdir(folder) else []:
-        if not name.endswith(".md"):
-            continue
-        text = open(os.path.join(folder, name), encoding="utf-8", errors="ignore").read()
-        # Вопрос идёт следующей непустой строкой после заголовка «### Вопрос · дата» —
-        # так его пишет `agent:ask`. Формат прочитан из живого журнала, а не угадан.
-        lines = text.splitlines()
-        for i, line in enumerate(lines):
-            if not line.startswith("### Вопрос"):
-                continue
-            q = next((x.strip() for x in lines[i + 1:i + 4] if x.strip()), "")
+    for journal in sorted((Path(root) / ASK).glob("*.md"), reverse=True):
+        for turn in read_thread(journal):
+            q = next((line.strip() for line in turn["q"].splitlines() if line.strip()), "")
             if q and q not in out:
                 out.append(q)
         if len(out) >= limit:
@@ -113,9 +107,10 @@ def main() -> int:
         return 0
 
     was = {}
-    if os.path.isfile(os.path.join(root, STATE)):
+    state = storage_rel(root, "retrieval-last.json")
+    if os.path.isfile(os.path.join(root, state)):
         try:
-            with open(os.path.join(root, STATE), encoding="utf-8") as f:
+            with open(os.path.join(root, state), encoding="utf-8") as f:
                 was = json.load(f)
         except ValueError:
             was = {}
@@ -164,10 +159,10 @@ def main() -> int:
         print("---\n\nТочки сравнения ещё нет: запустите с `--save`, и следующий прогон "
               "покажет разницу.")
     if a.save:
-        os.makedirs(os.path.dirname(os.path.join(root, STATE)), exist_ok=True)
-        with open(os.path.join(root, STATE), "w", encoding="utf-8") as f:
+        os.makedirs(os.path.dirname(os.path.join(root, state)), exist_ok=True)
+        with open(os.path.join(root, state), "w", encoding="utf-8") as f:
             json.dump(now, f, ensure_ascii=False, indent=1)
-        print(f"\n✅ Выдача запомнена: {STATE}")
+        print(f"\n✅ Выдача запомнена: {state}")
     return 0
 
 

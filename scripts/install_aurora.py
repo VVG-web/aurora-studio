@@ -22,12 +22,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
+import stat
 import sys
 from pathlib import Path
 
 KIT_ROOT = Path(__file__).resolve().parents[1]
 from aurora_common import TODAY  # noqa: E402 — дата в UTC, одна на движок
+import project_storage as storage  # noqa: E402
+from project_tree import BoundaryError, ProjectTree, delivery_path, lexical_root  # noqa: E402
+from storage_migration import GitFiles, assert_ignored, check_destinations, legacy_inventory  # noqa: E402
 
 def manifest_pairs() -> list:
     """[(файл в kit, путь в проекте)] из engine_manifest.txt — тот же список, по которому
@@ -44,6 +47,7 @@ def manifest_pairs() -> list:
         src, dst = (x.strip() for x in line.split("=>", 1))
         if "(" in dst:            # спец-правило — не наше дело
             continue
+        delivery_path(dst)
         out.append((KIT_ROOT / src, dst))
     return out
 
@@ -73,93 +77,29 @@ ENGINE_DIRS = [
 TRUST_DIRS = _schema_dirs() + ENGINE_DIRS
 
 
-GITIGNORE_BLOCK = """
-# Aurora / local
-.DS_Store
-.env
-.env.*
-!.env.aurora.local.example
-aurora.env.local
-.env.aurora.local
-.mcp.json
-__pycache__/
-*.pyc
-.ruff_cache/
-~$*
-*.log
-# Временный файл атомарной записи: остаётся только после убитого процесса
-*.aurora-tmp
-# Повреждённое состояние движка, отложенное в сторону (aurora_fs.read_state), — для разбора, не для git
-*.corrupt
-*.corrupt-[0-9]*
+# The fallback remains available when an old project holds aurora_common in memory.
+_LITERAL_GITIGNORE_BLOCK = storage.GITIGNORE_BLOCK
 
-# Движок Авроры — копия кита: `aurora.py update` ставит её из кита, версия записана в
-# AuroraKnowledgeDB/meta/aurora_version.txt. Внутри — и состояние, прогоны, вложения, кэш.
-.aurora/
-# Папки харнессов — агентов и редакторов — у каждого свои: настройки, планы, кэш. Общие
-# у проекта только навыки: `.claude/skills/` остаётся в git.
-.cursor/
-.opencode/
-.codex/
-.gemini/
-.windsurf/
-.claude/*
-!.claude/skills/
 
-# Служебное состояние инструментов. Правило Авроры: что закрыто .gitignore,
-# то допустимо вне схемы папок — doctor такие пути не считает нарушением.
-.sisyphus/
-node_modules/
-.venv/
-# Браузерные MCP-инструменты сбрасывают логи консоли и слепки страниц в текущую
-# рабочую папку. Открыли дашборд, стоя в корне проекта, — получили блокер doctor и
-# слепок чужой страницы в истории git.
-.playwright-mcp/
-.puppeteer/
-# Семантический индекс — производная от карточек: бинарь на мегабайты, меняется
-# целиком при смене модели и пересобирается за минуты (`kb:embed --apply`).
-AuroraKnowledgeDB/meta/embeddings.bin
-AuroraKnowledgeDB/meta/embeddings.json
-# Граф базы наружу (`kb:graph-export`, `kb:code-graph`) — производная: graph.json для
-# MCP-сервера графа, страница и скрипт Neo4j от graphify на мегабайты, пересобираются
-# каждым прогоном. Заметки тем в `MOC/Сообщества/` — навигация базы, они в git.
-AuroraKnowledgeDB/meta/graphify/
-# Журнал запусков панели — по строке на команду, меняется каждым запуском: в git он давал
-# каждый восьмой коммит и вечно грязное дерево. Дата обновления базы для команды — в
-# AuroraKnowledgeDB/meta/kb_updated.d/, она в git по частям участников.
-AuroraKnowledgeDB/meta/run_log.md
-# Снимки сети за прогон (`net:report`) — локальная телеметрия этой машины, а не знание
-# проекта: панель читает их с диска. В git они не едут, иначе каждый push или pull
-# оставлял бы незакоммиченный файл, а история росла бы на файл за прогон.
-AuroraKnowledgeDB/meta/net-runs.d/
-# Последние открытые в панели файлы: личная история на этой машине, не общее состояние проекта.
-AuroraKnowledgeDB/meta/recent-files.json
-# Штамп версии движка, записанный этой машиной при update: у каждого участника свой
-# шаг обновления, а панель берёт штамп из копии движка в .aurora/ (не в git).
-AuroraKnowledgeDB/meta/aurora_version.txt
-# Пусковые файлы этой машины: движок ставит их при установке, они не исходник проекта.
-start-aurora.bat
-start-aurora.command
-# Локальная точка сравнения выдачи (`kb:retrieval --save`), не общий эталон проекта.
-AuroraKnowledgeDB/meta/retrieval-last.json
-# Производный граф карточек: пересобирается из базы командой kb:graph.
-AuroraKnowledgeDB/meta/graph.json
-# Персональное состояние Obsidian. Состав плагинов, их код и темы остаются общими.
-AuroraKnowledgeDB/.obsidian/workspace.json
-AuroraKnowledgeDB/.obsidian/workspace-mobile.json
-AuroraKnowledgeDB/.obsidian/app.json
-AuroraKnowledgeDB/.obsidian/appearance.json
-AuroraKnowledgeDB/.obsidian/graph.json
-AuroraKnowledgeDB/.obsidian/hotkeys.json
-AuroraKnowledgeDB/.obsidian/bookmarks.json
-AuroraKnowledgeDB/.obsidian/starred.json
-AuroraKnowledgeDB/.obsidian/plugins/recent-files-obsidian/data.json
-# Клоны репозиториев кода (`code:sync`): чужой код в историю проекта не едет — у каждого свой клон, состав
-# записан в aurora.config.yaml (`code_repos:`). В git остаются только описание папки и её пометка.
-Code/*
-!Code/.gitkeep
-!Code/README.md
-"""
+def _lp():
+    """Реестр локальных путей; на старом `aurora_common` его нет — None."""
+    try:
+        from aurora_common import load_local_paths
+    except ImportError:
+        return None
+    return load_local_paths()
+
+
+def __getattr__(name: str):
+    """PEP 562: `GITIGNORE_BLOCK` — из реестра; встроенный литерал запасной.
+
+    Установка и обновление должны видеть тот же блок, по которому `untrack_local`
+    снимает индекс: два источника одного списка разъезжались бы молча.
+    """
+    if name == "GITIGNORE_BLOCK":
+        lp = _lp()
+        return lp.gitignore_block() if lp is not None else _LITERAL_GITIGNORE_BLOCK
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # Правила .gitattributes, которые движок держит в проекте. Пусковой файл Windows кит пишет
@@ -195,12 +135,78 @@ def merge_gitignore(path, block: str = "") -> list:
     Сравниваем построчно и дописываем только недостающее. Чужие строки не трогаем и не
     переставляем: файл правил человек, и порядок в нём — его дело.
     """
-    from pathlib import Path
-    path = Path(path)
-    cur = path.read_text(encoding="utf-8") if path.exists() else ""
+    if not block:
+        lp = _lp()
+        if lp is not None:
+            # Один реестр на движок: блок и построчный merge живут в `local_paths.py`.
+            return lp.ensure_gitignore(path)
+        block = _LITERAL_GITIGNORE_BLOCK
+    return _merge_block(Path(path), block)
+
+
+def merge_gitignore_report(path, block: str = "") -> dict:
+    """Установить правила и сказать, установились ли. → `{added, ok, detail}`.
+
+    `merge_gitignore` возвращает `[]` и для готового файла, и для симлинка, и для
+    нечитаемого пути. Установщику нужно различать «уже стоит» и «поставить нельзя»:
+    во втором случае он обязан остановиться до `ensure_dirs`, иначе проект выглядит
+    установленным, а локальные файлы машины ничем не закрыты.
+    """
+    if not block:
+        lp = _lp()
+        if lp is not None:
+            report = getattr(lp, "ensure_gitignore_report", None)
+            if report is not None:
+                return report(path)
+        block = _LITERAL_GITIGNORE_BLOCK
+    return _merge_block_report(Path(path), block)
+
+
+def _merge_block_report(path: Path, block: str) -> dict:
+    if path.is_symlink():
+        return {"added": [], "ok": False, "detail": "на месте .gitignore симлинк"}
+    try:
+        cur = path.read_bytes().decode("utf-8", "surrogateescape")
+    except FileNotFoundError:
+        cur = ""
+    except OSError as e:
+        return {"added": [], "ok": False, "detail": f"не читается: {e}"}
+    add = _missing_lines(block, cur)
+    if add:
+        try:
+            _append_rules(path, cur, add)
+        except OSError as e:
+            return {"added": [], "ok": False, "detail": f"правила не записаны: {e}"}
+    return {"added": [ln for ln in add if not ln.strip().startswith("#")], "ok": True,
+            "detail": ""}
+
+
+def _merge_block(path: Path, block: str) -> list:
+    """Построчный merge произвольного блока: так же пишется `.gitattributes`.
+
+    Читается и пишется байтами (`surrogateescape`): `.gitignore` бывает в cp1251, и строгое
+    чтение utf-8 принимало его за пустой, затирая чужие правила. Симлинк не трогаем: за ним
+    файл вне проекта. Нечитаемый файл не переписываем — в нём может быть чужая работа.
+    """
+    if path.is_symlink():
+        return []
+    try:
+        cur = path.read_bytes().decode("utf-8", "surrogateescape")
+    except FileNotFoundError:
+        cur = ""
+    except OSError:
+        return []
+    add = _missing_lines(block, cur)
+    if add:
+        _append_rules(path, cur, add)
+    return [ln for ln in add if not ln.strip().startswith("#")]
+
+
+def _missing_lines(block: str, cur: str) -> list:
+    """Строки блока, которых нет в файле; комментарий едет вместе со своим правилом."""
     have = {ln.strip() for ln in cur.splitlines() if ln.strip()}
     add, notes = [], []
-    for ln in (block or GITIGNORE_BLOCK).splitlines():
+    for ln in block.splitlines():
         t = ln.strip()
         if not t:
             notes = []
@@ -211,19 +217,29 @@ def merge_gitignore(path, block: str = "") -> list:
             notes = []
         else:
             notes = []
-    if add:
-        head = "" if not cur else cur.rstrip() + "\n\n"
-        text = head + "# Aurora — правила движка\n" + "\n".join(add) + "\n"
+    return add
+
+
+def _append_rules(path: Path, cur: str, add: list) -> None:
+    """Записать недостающие правила одной записью — атомарно и не через симлинк."""
+    # Исходные байты сохраняются целиком: `rstrip()` съедал значимый экранированный пробел
+    # последнего правила. Добавляется только разделитель.
+    head = "" if not cur else cur + ("" if cur.endswith("\n") else "\n") + "\n"
+    text = head + "# Aurora — правила движка\n" + "\n".join(add) + "\n"
+    data = text.encode("utf-8", "surrogateescape")
+    try:
+        from aurora_fs import write_atomic
+    except ImportError:
+        # Совсем старый движок без ядра надёжности: пишем через общий хелпер `aurora_common`
+        # (он тоже атомарный). Прямая неатомарная перезапись запрещена: обрыв оставит обрезок.
+        from aurora_common import write_text_atomic
+        write_text_atomic(path, text)
+    else:
         try:
-            from aurora_common import write_text_atomic
-        except ImportError:
-            # Обновление запущено копией `update` из проекта: `aurora_common` в этом процессе —
-            # проектный, прежний, и новых имён в нём нет. Верхний импорт ронял бы здесь весь
-            # модуль, а `update` глотает сбой и не дописывает правил вовсе.
-            path.write_text(text, encoding="utf-8")
-        else:
-            write_text_atomic(path, text)
-    return [ln for ln in add if not ln.strip().startswith("#")]
+            write_atomic(path, data, follow_links=False)
+        except TypeError:
+            # Прежний `write_atomic` без параметра: симлинк отсечён в `_merge_block`.
+            write_atomic(path, data)
 
 
 def configure_merge_driver(target) -> bool:
@@ -238,10 +254,39 @@ def configure_merge_driver(target) -> bool:
     return common(target)
 
 
+def install_ignore(tree: ProjectTree) -> dict:
+    lp = _lp()
+    if lp is None:
+        raise BoundaryError(".gitignore", "реестр правил недоступен")
+    report = lp.ensure_gitignore_report(tree.root / ".gitignore", writer=lambda data: tree.write(".gitignore", data))
+    if not report["ok"]:
+        raise BoundaryError(".gitignore", report["detail"])
+    if tree.has_git:
+        assert_ignored(tree, [".aurora/"])
+    else:
+        # There is no Git index yet. Don't silently override a following user negation.
+        rules = tree.read(".gitignore").decode("utf-8", "surrogateescape").splitlines()
+        last = max(i for i, rule in enumerate(rules) if rule in (".aurora/", "/.aurora/"))
+        stock_negations = {rule for rule in lp.gitignore_block().splitlines() if rule.startswith("!")}
+        if any(rule.startswith("!") and rule not in stock_negations for rule in rules[last + 1:]):
+            raise BoundaryError(".gitignore", "до git init нельзя доказать, что отрицание не открывает .aurora/")
+    return report
+
+
+def install_attributes(tree: ProjectTree) -> list:
+    rel = ".gitattributes"
+    current = tree.read(rel).decode("utf-8", "surrogateescape") if tree.check_file(rel) else ""
+    add = _missing_lines(GITATTRIBUTES_BLOCK + GITATTRIBUTES_MERGE_BLOCK, current)
+    if add:
+        prefix = current + ("\n" if current.endswith("\n") else "\n\n") if current else ""
+        tree.write(rel, (prefix + "# Aurora — правила движка\n" + "\n".join(add) + "\n").encode("utf-8", "surrogateescape"))
+    return [ln for ln in add if not ln.startswith("#")]
+
+
 class Installer:
     def __init__(self, target: Path, name: str, slug: str | None, jira: str | None,
                  confluence: str | None, force: bool, dry_run: bool):
-        self.target = target.resolve()
+        self.target = lexical_root(target)
         self.name = name
         self.jira = jira or "PROJECT"
         self.confluence = confluence or "SPACE"
@@ -249,6 +294,10 @@ class Installer:
         self.dry_run = dry_run
         self.slug = slug or self._slug(name)
         self.actions: list[str] = []
+        self._tree = None
+        self._planning = False
+        self._fresh = False
+        self._local_reports = False
 
     @staticmethod
     def _slug(name: str) -> str:
@@ -259,32 +308,44 @@ class Installer:
         return "".join(p[:1].upper() + p[1:] for p in parts)
 
     def log(self, msg: str):
+        if self._planning:
+            return
         self.actions.append(msg)
         print(msg)
 
-    def write(self, rel: str, content: str):
-        path = self.target / rel
-        if path.exists() and not self.force:
+    def _put(self, tree, rel, data, *, overwrite: bool, mode=None):
+        exists = tree.check_file(rel) is not None
+        if self._planning:
+            return
+        if exists and not overwrite:
             self.log(f"  skip (exists): {rel}")
-            return
-        if self.dry_run:
+        elif self.dry_run:
             self.log(f"  would write: {rel}")
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        self.log(f"  wrote: {rel}")
+        else:
+            tree.ensure_root()
+            try:
+                tree.write(rel, data(), exclusive=not overwrite, mode=mode)
+            except FileExistsError:
+                if overwrite:
+                    raise
+                self.log(f"  skip (exists): {rel}")
+            else:
+                self.log(f"  wrote: {rel}")
+
+    def _file(self, rel, data, *, overwrite=None, mode=None):
+        replace = self.force if overwrite is None else overwrite
+        if self._tree is not None:
+            self._put(self._tree, rel, data, overwrite=replace, mode=mode)
+        else:
+            with ProjectTree(self.target) as tree:
+                self._put(tree, rel, data, overwrite=replace, mode=mode)
+
+    def write(self, rel: str, content: str, *, overwrite=None, mode=None):
+        self._file(rel, lambda: content.encode("utf-8"), overwrite=overwrite, mode=mode)
 
     def copy_file(self, src: Path, rel: str):
-        path = self.target / rel
-        if path.exists() and not self.force:
-            self.log(f"  skip (exists): {rel}")
-            return
-        if self.dry_run:
-            self.log(f"  would copy: {rel}")
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, path)
-        self.log(f"  copied: {rel}")
+        delivery_path(rel)
+        self._file(rel, src.read_bytes, mode=stat.S_IMODE(src.stat().st_mode))
 
     def copy_tree_files(self, src_dir: Path, dest_rel: str):
         if not src_dir.exists():
@@ -295,17 +356,17 @@ class Installer:
                 self.copy_file(src, rel)
 
     def ensure_dir(self, rel: str):
-        path = self.target / rel
-        if path.exists():
+        delivery_path(rel)
+        exists = self._tree.check_dir(rel)
+        if self._planning:
+            self._tree.check_file(f"{rel}/.gitkeep")
+        elif exists:
             self.log(f"  exists: {rel}/")
-            return
-        if self.dry_run:
+        elif self.dry_run:
             self.log(f"  would mkdir: {rel}/")
-            return
-        path.mkdir(parents=True, exist_ok=True)
-        # gitkeep only for truly empty leaf folders
-        (path / ".gitkeep").touch()
-        self.log(f"  mkdir: {rel}/")
+        else:
+            self._tree.mkdir(rel)
+            self.write(f"{rel}/.gitkeep", "", overwrite=False)
 
     def ensure_dirs(self):
         self.log("== folders ==")
@@ -440,13 +501,6 @@ _Мета-вопросы:_
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
         )
 
-        # версия-штамп движка (для aurora.py update / doctor)
-        vf = KIT_ROOT / "VERSION"
-        self.write(
-            "AuroraKnowledgeDB/meta/aurora_version.txt",
-            (vf.read_text(encoding="utf-8").strip() if vf.exists() else "1.0.0") + "\n",
-        )
-
         index = f"""# AuroraKnowledgeDB
 
 Главная точка входа в базу знаний проекта **{self.name}**.
@@ -556,6 +610,9 @@ _Мета-вопросы:_
         """
         self.log("== Card types catalogue ==")
         rel = "AuroraKnowledgeDB/meta/card_types.md"
+        if self._planning:
+            self._tree.check_file(rel)
+            return
         if (self.target / rel).exists() and not self.force:
             self.log(f"  skip (exists): {rel}")
             return
@@ -564,11 +621,16 @@ _Мета-вопросы:_
             return
         try:
             import card_types
-            done = card_types.write_catalog(str(self.target), kit_root=str(KIT_ROOT))
+            root = str(self.target)
+            reg = card_types.safe_registry(root, kit_root=str(KIT_ROOT))
+            done = card_types.write_catalog(root, reg, kit_root=str(KIT_ROOT), dry_run=True)
         except Exception as e:  # noqa: BLE001 — каталог не повод ронять установку: его соберёт `kit:update`
             self.log(f"  skip (not built: {type(e).__name__}): {rel}")
             return
-        self.log(f"  wrote: {rel}" if done else f"  skip (nothing to build): {rel}")
+        if done:
+            self.write(rel, card_types.render_catalog(reg))
+        else:
+            self.log(f"  skip (nothing to build): {rel}")
 
     def install_launchers(self):
         """Пусковые файлы в корне проекта: не всем удобно ходить в терминал.
@@ -579,24 +641,16 @@ _Мета-вопросы:_
         Путь к kit'у подставляется при установке, но launcher умеет искать его сам.
         """
         self.log("== пусковые файлы ==")
-        for name in ("start-aurora.command", "start-aurora.bat"):
+        for name in storage.LAUNCHERS:
             src = KIT_ROOT / "templates/launchers" / name
             if not src.is_file():
                 continue
             text = src.read_text(encoding="utf-8").replace("{{KIT_PATH}}", str(KIT_ROOT))
-            path = self.target / name
-            if path.exists() and not self.force:
-                self.log(f"  skip (exists): {name}")
-                continue
-            if self.dry_run:
-                self.log(f"  would write: {name}")
-                continue
             # .bat — с CRLF при любой системе: с одними LF cmd.exe промахивается мимо меток goto.
-            path.write_bytes((text.replace("\r\n", "\n").replace("\n", "\r\n") if name.endswith(".bat")
-                              else text).encode("utf-8"))
-            if name.endswith(".command"):
-                path.chmod(0o755)
-            self.log(f"  wrote: {name}")
+            if name.endswith(".bat"):
+                text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+            self.write(name, text, overwrite=self.force and self._fresh,
+                       mode=0o755 if name.endswith(".command") else None)
 
     def install_check_script(self):
         """Стенка проверок проекта `Scripts/check.sh` — из шаблона кита, с битом исполнения.
@@ -609,11 +663,7 @@ _Мета-вопросы:_
         if not src.is_file():
             self.log("  skip (нет шаблона в ките): Scripts/check.sh")
             return
-        self.copy_file(src, "Scripts/check.sh")
-        if not self.dry_run:
-            path = self.target / "Scripts/check.sh"
-            if path.is_file():
-                path.chmod(0o755)
+        self._file("Scripts/check.sh", src.read_bytes, mode=0o755)
 
     def install_docs(self):
         """Документация для людей — ссылкой, а не копией.
@@ -683,22 +733,27 @@ _Мета-вопросы:_
                             "entrypoint": "SKILL.md"}, indent=2, ensure_ascii=False) + "\n",
             )
 
-    def install_gitignore(self):
+    def install_gitignore(self) -> None:
         self.log("== .gitignore ==")
-        gi = self.target / ".gitignore"
         if self.dry_run:
             self.log("  would update: .gitignore")
             return
-        added = merge_gitignore(gi)
+        report = install_ignore(self._tree)
+        added = report["added"]
         self.log(f"  appended: .gitignore ({len(added)} правил)" if added
                  else "  skip (exists): .gitignore")
         # ".gitattributes", GITATTRIBUTES_BLOCK — правило launcher; оба блока пишутся одной записью.
-        attrs = merge_gitignore(self.target / ".gitattributes",
-                                GITATTRIBUTES_BLOCK + GITATTRIBUTES_MERGE_BLOCK)
+        attrs = install_attributes(self._tree)
         self.log(f"  appended: .gitattributes ({len(attrs)} правил)" if attrs
                  else "  skip (exists): .gitattributes")
-        if configure_merge_driver(self.target):
+        from aurora_common import configure_merge_driver as common
+        if common(self.target, tree=self._tree):
             self.log("  configured: merge driver for manifest.json")
+
+    @property
+    def report_rel(self) -> str:
+        name = TODAY + storage.REPORT_SUFFIX
+        return storage.local_rel(f"install-reports/{name}") if self._local_reports else f"{storage.LEGACY_REPORTS}/{name}"
 
     def write_report(self):
         report = f"""---
@@ -729,17 +784,9 @@ created: {TODAY}
 5. Put evidence into `Raw/`; then `/aurora-vault build` or ingest.
 6. Read HTML guides in `Artifacts/drafts/`.
 """
-        self.write(f"Artifacts/reports/{TODAY}_report_aurora-install.md", report)
+        self.write(self.report_rel, report, overwrite=False, mode=0o600)
 
-    def run(self):
-        if not self.target.exists():
-            if self.dry_run:
-                self.log(f"would create target dir: {self.target}")
-            else:
-                self.target.mkdir(parents=True, exist_ok=True)
-        print(f"Aurora install → {self.target}")
-        print(f"  name={self.name!r} slug={self.slug} jira={self.jira} confluence={self.confluence}")
-        print(f"  force={self.force} dry_run={self.dry_run}\n")
+    def _install_files(self):
         self.ensure_dirs()
         self.install_skill()
         self.install_project_config()
@@ -751,8 +798,56 @@ created: {TODAY}
         self.install_check_script()
         self.install_docs()
         self.install_connectors()
-        self.install_gitignore()
         self.write_report()
+
+    def _run(self, tree):
+        from engine_txn import check_update_lock
+
+        self._fresh = not (tree.check_dir("AuroraKnowledgeDB") or tree.check_file("aurora.config.yaml")
+                           or legacy_inventory(tree))
+        stamp = storage.local_rel(storage.STAMP)
+        self._local_reports = storage.active(tree.root) or self._fresh
+        check_update_lock(tree)
+        for rel in (".gitignore", ".gitattributes"):
+            tree.check_file(rel)
+        tree.check_git_config()
+        self._planning = True
+        try:
+            self._install_files()
+        finally:
+            self._planning = False
+        paths = [self.report_rel] if tree.check_file(self.report_rel) is None else []
+        if self._fresh:
+            paths.append(stamp)
+        if tree.has_git and paths:
+            files = GitFiles.read(tree, paths[0])
+            for rel in paths:
+                files.destination(rel)
+        if not self.dry_run:
+            tree.ensure_root()
+        self.install_gitignore()
+        if not self.dry_run and tree.has_git:
+            check_destinations(tree, paths)
+        self._install_files()
+        if self._fresh and tree.check_file(stamp) is None:
+            version = (KIT_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+            if not storage.VERSION.fullmatch(version):
+                raise BoundaryError(stamp, "версия кита не подходит для локального штампа")
+            self.write(stamp, version + "\n", overwrite=False, mode=0o600)
+
+    def run(self):
+        print(f"Aurora install → {self.target}")
+        print(f"  name={self.name!r} slug={self.slug} jira={self.jira} confluence={self.confluence}")
+        print(f"  force={self.force} dry_run={self.dry_run}\n")
+        try:
+            with ProjectTree(self.target) as tree:
+                self._tree = tree
+                self._run(tree)
+        except OSError as e:
+            print(f"\n⛔ Установка остановлена: {e}", file=sys.stderr)
+            return 2
+        finally:
+            self._tree = None
         print("\nDone." + (" (dry-run — no files written)" if self.dry_run else ""))
         return 0
 

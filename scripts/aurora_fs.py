@@ -488,6 +488,13 @@ def _replaced(fd: int, path: str) -> bool:
     return (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino)
 
 
+def require_single_link(fd: int, path) -> None:
+    info = os.fstat(fd)
+    links = getattr(info, "st_nlink", None)
+    if type(links) is not int or links != 1 or not stat.S_ISREG(getattr(info, "st_mode", 0)):
+        raise OSError(f"{ascii(os.fspath(path))}: замку нужен обычный файл с доказанной единственной жёсткой ссылкой")
+
+
 class FileLock:
     """Межпроцессный замок на файле: `with FileLock(путь): …`.
 
@@ -508,11 +515,26 @@ class FileLock:
     """
 
     def __init__(self, path, *, timeout: "float | None" = 60.0, poll: float = 0.05, info: "dict | None" = None,
-                 optional: bool = False):
+                 optional: bool = False, opener=None, validate=None, single_link: bool = False):
         self.path = os.path.abspath(os.fspath(path))
         self.timeout, self.poll, self.info, self.optional = timeout, poll, info, optional
         self.degraded = False
         self._taken: list = []            # стек взятий этим объектом: ключ файла или None (работа без замка)
+        self._opener, self._validate, self._single_link = opener, validate, single_link
+
+    def _check_fd(self, fd: int) -> None:
+        if self._single_link:
+            require_single_link(fd, self.path)
+        if self._validate is not None:
+            self._validate(fd)
+
+    def verify_held(self) -> None:
+        """Check the descriptor actually holding this lock, not a fresh opener."""
+        with _HELD_GUARD:
+            lock = _HELD.get(self._taken[-1]) if self._taken else None
+            if not lock or lock["tid"] != threading.get_ident():
+                raise OSError(f"{ascii(self.path)}: замок обновления больше не удерживается")
+            self._check_fd(lock["fd"])
 
     @property
     def held(self) -> bool:
@@ -523,11 +545,14 @@ class FileLock:
         me = threading.get_ident()
         wait = timeout if timeout is not None else self.timeout
         deadline = None if wait is None else time.monotonic() + wait
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        if self._opener is None:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
         for _ in range(8):                # файл замка могли убрать, пока мы его запирали: открываем заново
-            fd = _open_lock_file(self.path, create=True)
-            key, got, done = _file_id(fd, self.path), False, False
+            fd = self._opener() if self._opener is not None else _open_lock_file(self.path, create=True)
+            got, done = False, False
             try:
+                self._check_fd(fd)
+                key = _file_id(fd, self.path)
                 with _HELD_GUARD:
                     mine = _HELD.get(key)
                     if mine is not None and mine["tid"] == me:
@@ -552,9 +577,11 @@ class FileLock:
                     if not blocking or (deadline is not None and time.monotonic() >= deadline):
                         return False
                     time.sleep(self.poll if deadline is None else max(0.0, min(self.poll, deadline - time.monotonic())))
-                if _replaced(fd, self.path):
+                if self._validate is None and _replaced(fd, self.path):
                     continue              # замок взят на файле, которого по имени больше нет: заново
-                self._describe(fd)
+                self._check_fd(fd)
+                if not self._single_link:
+                    self._describe(fd)
                 with _HELD_GUARD:
                     _HELD[key] = {"tid": me, "n": 1, "fd": fd}
                     self._taken.append(key)
@@ -598,7 +625,8 @@ class FileLock:
             del _HELD[key]
         fd = mine["fd"]
         try:
-            os.ftruncate(fd, 0)           # пустой файл — «никто не держит»
+            if not self._single_link:
+                os.ftruncate(fd, 0)       # пустой файл — «никто не держит»
         except OSError:
             pass
         _unlock(fd)

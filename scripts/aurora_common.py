@@ -120,7 +120,37 @@ def python_executable() -> str:
         return sys.executable
 
 
-def configure_merge_driver(target, python: str = "") -> bool:
+_LOCAL_PATHS_WARNED = False
+
+
+def load_local_paths(warn: bool = True):
+    """Модуль реестра локальных путей рядом с движком; нет его — None и одно предупреждение.
+
+    Импорт внутри функции и без верхнего уровня: проект, переживший оборванное обновление
+    или откат, может прийти без `local_paths.py`. Установщик и обновление имеют собственные
+    литералы блока правил, а коммит панели, чекпойнт агента и `commit_result` без реестра
+    отказывают: без него неоткуда взять список локальных путей. Doctor говорит «правила не
+    проверены» и продолжает остальные проверки.
+
+    `warn=False` — предупреждение печатает вызывающий: doctor сам говорит «правила не
+    проверены», и второе сообщение из загрузчика было бы повтором о том же.
+    """
+    global _LOCAL_PATHS_WARNED
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import local_paths
+    except ImportError:
+        if warn and not _LOCAL_PATHS_WARNED:
+            _LOCAL_PATHS_WARNED = True
+            print("⚠️  нет local_paths.py рядом с движком — реестр локальных путей недоступен",
+                  file=sys.stderr)
+        return None
+    return local_paths
+
+
+def configure_merge_driver(target, python: str = "", *, tree=None) -> bool:
     """Настроить git merge drivers проекта на один интерпретатор подсистемы.
 
     Драйвер вызывает git, а не движок, но Python в нём должен быть тем же, что у
@@ -146,6 +176,8 @@ def configure_merge_driver(target, python: str = "") -> bool:
         ("merge.aurora-build-failures.driver", driver(".aurora/scripts/merge_failures.py",
                                                       "%O", "%A", "%B", "%L", "%P")),
     )
+    if tree is not None:
+        return _configure_bound_drivers(tree, drivers)
     try:
         for key, value in drivers:
             cp = subprocess.run(["git", "-C", str(target), "config", key, value],
@@ -155,6 +187,32 @@ def configure_merge_driver(target, python: str = "") -> bool:
         return True
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _configure_bound_drivers(tree, drivers) -> bool:
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from project_tree import BoundaryError
+
+    if not tree.check_git_config():
+        return False
+    rel = ".git/config"
+    original = tree.read(rel)
+    # Let Git edit a private copy. Only the final write touches the project and it
+    # uses the same checked directory as the rest of the installation.
+    with TemporaryDirectory(prefix="aurora-git-config-") as tmp:
+        config = Path(tmp) / "config"
+        config.write_bytes(original)
+        for key, value in drivers:
+            cp = tree.git("config", "--no-includes", "--file", str(config), key, value)
+            if cp.returncode != 0:
+                return False
+        updated = config.read_bytes()
+    if updated != original:
+        if tree.read(rel) != original:
+            raise BoundaryError(rel, "конфигурация Git изменилась во время обновления")
+        tree.write(rel, updated)
+    return True
 
 
 def require_python(vi=None, platform=None, stream=None):
@@ -2717,7 +2775,11 @@ def engine_status(project, kit_version: str, kit_api: int = 1) -> dict:
     def good(v):
         return v if v[:1].isdigit() else ""
 
-    stamp = good(small("AuroraKnowledgeDB/meta/aurora_version.txt"))
+    from project_storage import relative as storage_rel
+    try:
+        stamp = good(small(storage_rel(root, "aurora_version.txt")))
+    except OSError:
+        stamp = ""                    # повреждённый локальный штамп не означает возврат на старый путь
     lock = {}
     try:
         lock_path = os.path.join(root, eng, "engine.lock.json")

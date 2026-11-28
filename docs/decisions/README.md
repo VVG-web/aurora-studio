@@ -20,6 +20,7 @@ PRJ-A», «проект заказчика»; решения по конкрет
 | ADR-059 | [Профили развёртывания и baseline Python](ADR-059-deployment-profiles.md) | accepted |
 | ADR-060 | [Политика зависимостей](ADR-060-dependency-policy.md) | proposed |
 | ADR-066 | [Политика версий и выпусков](ADR-066-version-and-release-policy.md) | proposed |
+| ADR-069 | [Разделение локальных и общих данных Aurora Studio](ADR-069-local-and-shared-storage.md) | accepted |
 
 Номера сквозные: они взяты из предложений глобального ревью 08.10.2026, чтобы ссылки из бэклога
 не терялись. Пропуски в нумерации — это записи, которых ещё нет в каталоге.

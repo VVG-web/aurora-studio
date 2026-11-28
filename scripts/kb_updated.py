@@ -131,7 +131,7 @@ def mark(project, route: str, who: str = "", kit: str = "", run: str = "",
     return rec
 
 
-def backfill(project, runs_dir: str) -> dict | None:
+def backfill(project, runs_dir: str, *, writer=None) -> dict | None:
     """Файла нет — собрать дату из истории прогонов этой машины (`.aurora/runs/*/meta.json`):
     пройденные с записью «Обновить» и «Починить» по времени конца. Файл есть или собирать
     не из чего — None."""
@@ -157,5 +157,5 @@ def backfill(project, runs_dir: str) -> dict | None:
     for meta in sorted(rows, key=lambda m: m["finished"]):
         _apply(rec, meta["scId"], {"at": meta["finished"], "who": meta.get("who", ""),
                                    "kit": meta.get("kit", ""), "run": meta.get("id", "")})
-    _write(project, rec)
+    (writer or _write)(project, rec)
     return rec
