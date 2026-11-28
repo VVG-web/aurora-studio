@@ -132,7 +132,8 @@ def _update(kit: Path, root: Path, *, apply: bool = True, expect_rc=0) -> subpro
 
 
 def _stamp(root: Path) -> str:
-    f = root / "AuroraKnowledgeDB/meta/aurora_version.txt"
+    local = root / ".aurora/state/aurora_version.txt"
+    f = local if local.is_file() else root / "AuroraKnowledgeDB/meta/aurora_version.txt"
     return f.read_text(encoding="utf-8").strip() if f.is_file() else ""
 
 
@@ -301,6 +302,9 @@ def _aged_project(tmp: Path, name: str = "Old", old_world: bool = False) -> Path
     """
     root = _new_project(KIT, tmp / "aged", name, "old" if old_world else "")
     (root / "AuroraKnowledgeDB/meta/aurora_version.txt").write_text("1.100.0\n", encoding="utf-8")
+    local_stamp = root / ".aurora/state/aurora_version.txt"
+    if local_stamp.is_file():
+        local_stamp.write_text("1.100.0\n", encoding="utf-8")
     scripts = root / ".aurora/scripts"
     (scripts / "kb_lint.py").write_text("# старая копия\n", encoding="utf-8")
     (scripts / "aurora_doctor.py").unlink()
@@ -320,6 +324,8 @@ def _aged_project(tmp: Path, name: str = "Old", old_world: bool = False) -> Path
         shutil.rmtree(root / ".aurora" / folder, ignore_errors=True)
     shutil.rmtree(root / "Deliverables/_archive", ignore_errors=True)
     if old_world:
+        # 1.231.20 knew only the legacy stamp and kept no `.aurora/state`.
+        shutil.rmtree(root / ".aurora/state", ignore_errors=True)
         cfg = root / "aurora.config.yaml"
         text = re.sub(r"(?m)^(\s*(?:trust_statuses|trusted_sources)\s*:).*$", r"\1 []",
                       cfg.read_text(encoding="utf-8"))
@@ -351,6 +357,9 @@ def test_lifecycle_update_of_aged_project_equals_fresh_install(tmp: Path):
     assert not (root / ".aurora/scripts/kb_queue.py").exists(), "выведенный скрипт остался"
     # отчёт об установке — след самой установки, а не состояние движка
     a, b = (_tree_without_install_report(r) for r in (root, fresh))
+    # The legacy stamp is the old file RFC 0003 leaves in place after activation.
+    for tree in (a, b):
+        tree.pop("AuroraKnowledgeDB/meta/aurora_version.txt", None)
     diff = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
     assert not diff, f"обновлённый проект отличается от свежего: {diff[:8]}"
 

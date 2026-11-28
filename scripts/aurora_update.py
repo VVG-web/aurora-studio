@@ -1632,7 +1632,8 @@ def _structure_update(tree: ProjectTree, dirs: list[str], guides: list, apply: b
     marker = storage.local_rel(storage.STAMP)
     ver = kit_version()
     data = (ver + "\n").encode("utf-8")
-    previous = (tree.read(legacy, limit=128) if tree.check_file(marker) is None and tree.check_file(legacy) is not None else None)
+    active = marker if tree.check_file(marker) is not None else legacy
+    previous = tree.read(active, limit=128) if tree.check_file(active) is not None else None
     refresh = (previous is not None and storage.VERSION.fullmatch(ver) is not None and previous.strip() != data.strip())
     if not (dirs or guides or refresh):
         print("✅ Структура актуальна. Движок и штамп не тронуты.")
@@ -1649,10 +1650,11 @@ def _structure_update(tree: ProjectTree, dirs: list[str], guides: list, apply: b
 def _refresh_structure_stamp(tree: ProjectTree, dirs: list[str], marker: str, legacy: str,
                              previous: bytes, data: bytes) -> int:
     ETX.check_update_lock(tree)
+    active = marker if tree.check_file(marker) is not None else legacy
     if tree.has_git:
-        git = migration.GitFiles.read(tree, legacy)
+        git = migration.GitFiles.read(tree, active)
         migration.check_destinations(tree, [ETX.UPDATE_LOCK], git)
-        git.source(tree, legacy)
+        git.source(tree, active)
     lock = ETX.update_lock(tree.root, tree=tree)
     if not lock.acquire(timeout=0.5):
         print("⛔ Обновление этого проекта уже идёт.", file=sys.stderr)
@@ -1660,16 +1662,14 @@ def _refresh_structure_stamp(tree: ProjectTree, dirs: list[str], marker: str, le
     try:
         tree.bind_lock(lock)
         legacy_layout = tree.check_file(marker) is None
+        active = legacy if legacy_layout else marker
         if legacy_layout and (tree.check_file(legacy) is None or tree.read(legacy, limit=128) != previous):
             raise BoundaryError(legacy, "прежний штамп изменился при ожидании замка")
-        if legacy_layout and tree.has_git:
-            migration.GitFiles.read(tree, legacy).source(tree, legacy)
+        if tree.has_git:
+            migration.GitFiles.read(tree, active).source(tree, active)
         _apply_schema(tree, dirs)
-        if legacy_layout:
-            tree.write(legacy, data)
-            print(f"Прежний штамп версии → {data.decode('utf-8').strip()}. Движок не тронут.")
-        else:
-            print("Движок не тронут. Штамп не изменён.")
+        tree.write(active, data)
+        print(f"Штамп версии → {data.decode('utf-8').strip()}. Движок не тронут.")
         return 0
     finally:
         lock.release()
@@ -1832,6 +1832,10 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
     target = tree.root
     for rel in (".gitignore", ".gitattributes", CATALOG_REL, *storage.LAUNCHERS):
         tree.check_file(rel)
+    if activated and tree.has_git and tree.git("check-ignore", "--no-index", "-q", "--", ".aurora/").returncode != 0:
+        # An active project with a stale .gitignore: close local state before the
+        # destination check, otherwise the existing stamp path looks unprotected.
+        install_ignore(tree)
     try:
         entries, _ = _storage_preflight(tree, activated)
     except BoundaryError as e:
@@ -1866,7 +1870,8 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
         print(f"\nКарточки базы — каталог типов будет пересобран: {CATALOG_REL}")
     if not (changes or retired or rewrites or dirs or moving or catalog_todo):
         print("✅ Движок и структура уже актуальны — изменений нет.")
-        return 0
+        if not apply:
+            return 0
     engine = [(c.path, c.new_text) for c in changes if c.path.startswith(ENGINE + "/") and c.kind == "write"]
     gone = [r for r in retired if r.startswith(ENGINE + "/")]
     bad = check_engine_set(target, engine) if (engine or gone) else []
