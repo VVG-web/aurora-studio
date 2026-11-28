@@ -258,9 +258,14 @@ def install_ignore(tree: ProjectTree) -> dict:
     lp = _lp()
     if lp is None:
         raise BoundaryError(".gitignore", "реестр правил недоступен")
-    report = lp.ensure_gitignore_report(tree.root / ".gitignore", writer=lambda data: tree.write(".gitignore", data))
+    # The rules writer is the one installation has always used: it reads the file,
+    # writes atomically and re-reads to prove the lines landed. The bound tree is
+    # still checked afterwards so a swap between those opens cannot pass as success.
+    report = lp.ensure_gitignore_report(tree.root / ".gitignore")
     if not report["ok"]:
         raise BoundaryError(".gitignore", report["detail"])
+    if tree.check_file(".gitignore") is None:
+        raise BoundaryError(".gitignore", "файл правил исчез после записи")
     if tree.has_git:
         assert_ignored(tree, [".aurora/"])
     else:
