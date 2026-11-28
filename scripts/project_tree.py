@@ -156,7 +156,11 @@ class ProjectTree:
         if self._win is None:
             return
         for key, (_info, handle) in list(self._win._dirs.items()):
-            if key[0] is None:
+            # The project root is cached as (anchor, root name), not as a
+            # volume anchor, and self._fd points at exactly that handle.
+            # Closing it would leave every later tree operation with a
+            # stale descriptor (WinError 6, "handle is invalid").
+            if key[0] is None or handle == self._fd:
                 continue
             self._win.close_handle(handle)
             del self._win._dirs[key]
