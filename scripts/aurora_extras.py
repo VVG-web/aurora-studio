@@ -835,8 +835,11 @@ def graph_entry(vpy, project=None) -> dict:
     первой — каталог `graphify/` из репозитория перекрыл бы установленный модуль, а исполнился
     бы код из git с токенами и окружением сервера (BL-SEC-12).
     """
-    from project_storage import local_rel, path as storage_path
-    graph = storage_path(os.path.abspath(project), "graphify/graph.json") if project else local_rel("graphify/graph.json")
+    from project_storage import path as storage_path
+    if project:
+        graph = storage_path(os.path.abspath(project), "graphify/graph.json")
+    else:
+        graph = GRAPH_REL
     return {"command": str(vpy), "args": ["-I", "-m", "graphify.serve", graph],
             "env": {"GRAPHIFY_OUT": os.path.dirname(graph)},
             "about": "граф базы знаний проекта: связи карточек, темы, кратчайший путь между "
