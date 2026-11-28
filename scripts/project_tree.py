@@ -145,6 +145,22 @@ class ProjectTree:
         self._verify_lock = lock.verify_held
         self._before_mutation()
 
+    def release_cached_dirs(self) -> None:
+        """Drop pins on checked subdirectories before moving or removing them.
+
+        The Windows backend keeps every checked directory handle open until the
+        tree closes. A rename or rmdir of a pinned directory then fails, so a
+        relayout that already planned the move silently leaves the old folder
+        behind. Root and volume anchors stay pinned: the tree is still usable.
+        """
+        if self._win is None:
+            return
+        for key, (_info, handle) in list(self._win._dirs.items()):
+            if key[0] is None:
+                continue
+            self._win.close_handle(handle)
+            del self._win._dirs[key]
+
     def _before_mutation(self) -> None:
         if self._read_only:
             raise BoundaryError(self.root, "дерево открыто только для чтения метаданных")
