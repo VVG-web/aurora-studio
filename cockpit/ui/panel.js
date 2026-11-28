@@ -4307,7 +4307,8 @@ async function fire(apply){
     return;
   }
   if (!res.job) return;
-  S.lastStep = {cmd:r.cmd, args, n, failed:false, job:res.job, project:run.project};
+  S.lastStep = {cmd:r.cmd, args, n, failed:false, job:res.job};
+  S.lastStep.project = run.project;
   const label = (n > 1 ? t("run.attempt", {n}) : "") + line;
   if (!apply && r.flags.includes("--apply"))
     PENDING_APPLY = {line, job:res.job, run, args};

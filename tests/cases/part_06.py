@@ -1446,7 +1446,7 @@ def test_a_failed_command_can_be_retried_as_the_next_attempt(tmp: Path):
         "провал ставится не по коду >= 2"
     assert "if (S.lastStep && S.lastStep.job === id){" in ui, \
         "провал пишется не под защитой «это наша попытка»"
-    assert 'if (rc >= 2) $("#consoleApply").append(el("button",{class:"btn sm gold",' in ui, \
+    assert 'if (rc >= 2 && !fullStorageUpdate(d.cmd, d.args || [])) $("#consoleApply").append(' in ui, \
         "кнопка повтора появляется не ровно на коде >= 2"
     assert "Попробовать снова" in ui, "нет кнопки «Попробовать снова»"
     assert "const n = st.n + 1;" in ui, "повтор не увеличивает номер попытки"
