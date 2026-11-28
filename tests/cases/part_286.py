@@ -304,3 +304,33 @@ def test_storage_v9_baseline_observer_rejects_missing_wrong_extra_and_late_atomi
         assert events == expected, f"{mode}: {events}"
         with TestCase().assertRaisesRegex(AssertionError, "expected one atomic baseline"):
             assert_receipt(sv, project, WATCH["copies"], {RUNLOG: LEGACY_LOG})
+
+
+@test
+def test_release_cached_dirs_keeps_the_project_root_handle(tmp: Path):
+    """The project root is a cached child of the volume anchor, not an anchor.
+
+    Closing it before relayout leaves `self._fd` stale; the next check_root or
+    write fails on Windows with "handle is invalid". The fake backend reproduces
+    the cache shape without needing Windows.
+    """
+    from project_tree import ProjectTree
+
+    class Backend:
+        def __init__(self):
+            self._dirs = {
+                (None, "C:\\"): ("anchor", 1),
+                (1, "project"): ("root", 7),
+                (7, "sub"): ("sub", 9),
+            }
+            self.closed = []
+
+        def close_handle(self, handle):
+            self.closed.append(handle)
+
+    tree = object.__new__(ProjectTree)
+    tree._fd = 7
+    tree._win = Backend()
+    tree.release_cached_dirs()
+    assert tree._win.closed == [9], tree._win.closed
+    assert set(tree._win._dirs) == {(None, "C:\\"), (1, "project")}, tree._win._dirs
