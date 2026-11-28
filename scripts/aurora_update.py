@@ -1861,8 +1861,12 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
     for rel in {*(c.path for c in changes), *(r for r, _ in rewrites)}:
         tree.check_file(rel)
     _report_changes(changes, retired, entries)
-    if catalog_pending(target, ignored, []):
+    catalog_todo = catalog_pending(target, ignored, [])
+    if catalog_todo:
         print(f"\nКарточки базы — каталог типов будет пересобран: {CATALOG_REL}")
+    if not (changes or retired or rewrites or dirs or moving or catalog_todo):
+        print("✅ Движок и структура уже актуальны — изменений нет.")
+        return 0
     engine = [(c.path, c.new_text) for c in changes if c.path.startswith(ENGINE + "/") and c.kind == "write"]
     gone = [r for r in retired if r.startswith(ENGINE + "/")]
     bad = check_engine_set(target, engine) if (engine or gone) else []
@@ -2033,7 +2037,8 @@ def _apply_full_update(tree, dirs, pv, kv, engine, gone, shared, retired, rewrit
         _write_if_changed(tree, "aurora.config.yaml", cfg_text)
     if not _ignored(KIT_POINTER, ignored):
         _write_if_changed(tree, KIT_POINTER, str(KIT) + "\n")
-    rebuild_catalog(target, ignored, tree=tree)
+    if rebuild_catalog(target, ignored, tree=tree):
+        print("   каталог типов карточек пересобран")
     if hook:
         refresh_hooks(target, tree=tree)
     backfill_kb_updated(target, tree=tree, rel=kb_shard)
