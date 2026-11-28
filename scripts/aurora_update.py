@@ -1918,12 +1918,17 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
     engine = [(c.path, c.new_text) for c in changes if c.path.startswith(ENGINE + "/") and c.kind == "write"]
     gone = [r for r in retired if r.startswith(ENGINE + "/")]
     bad = check_engine_set(target, engine) if (engine or gone) else []
-    if bad:
-        print("⛔ Проверка набора движка не пройдена:\n" + "\n".join(f"   - {line}" for line in bad[:20]), file=sys.stderr)
     if not apply:
+        if bad:
+            print("\n⚠️  Новый набор файлов движка не пройдёт проверку до записи — `--apply` откажет (код 5):")
+            print("\n".join(f"   - {line}" for line in bad[:20]))
         print("(dry-run) Ничего не записано.")
         return 0
     if bad:
+        print("\n⛔ Движок проекта не обновлён (проверка до записи): проект не тронут.",
+              file=sys.stderr)
+        for line in bad[:20]:
+            print(f"   - {line}", file=sys.stderr)
         return 5
     if (engine or gone or entries) and (busy := agent_running(target)):
         print(f"⛔ В проекте идёт прогон агента: {busy}. Обновление после него.", file=sys.stderr)
