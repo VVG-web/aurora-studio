@@ -6242,7 +6242,13 @@ def who(project: str) -> str:
             return p.stdout.strip()
     except Exception:
         pass
-    return getpass.getuser()
+    try:
+        return getpass.getuser()
+    except (OSError, ImportError):
+        # Windows без переменных LOGNAME/USER/USERNAME: getpass не находит
+        # пользователя и падает. Журнал запусков не должен из-за этого терять
+        # запись целиком.
+        return os.environ.get("USERNAME") or os.environ.get("USER") or "user"
 
 
 def write_runlog(project: str, cmd: str, rc: int, line: str, secs: int = 0,

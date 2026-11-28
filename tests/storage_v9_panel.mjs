@@ -110,7 +110,9 @@ globalThis.fetch = async (path, opts = {}) => {
   return {status: reply.code, ok: reply.code < 400, json: async () => reply.data};
 };
 
-const shell = readFileSync(join(front, 'cockpit/ui/panel.js'), 'utf8');
+// Git for Windows checks the file out with CRLF; the slices below search
+// for LF-only boundaries and must see the same text on every runner.
+const shell = readFileSync(join(front, 'cockpit/ui/panel.js'), 'utf8').replaceAll('\r\n', '\n');
 function topLevel(head, end = '\n}') {
   const start = shell.indexOf(head), last = shell.indexOf(end + '\n', start);
   assert.ok(start >= 0 && last > start, `shell adapter missing ${head}`);

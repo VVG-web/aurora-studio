@@ -2326,3 +2326,28 @@ def test_paragraph_numbers_of_the_planner_match_the_raw_file_under_a_template(tm
     assert "Алгоритм 3 | ежедневно | 3:00" in text, text
     assert "ОБЯЗАТЕЛЬНО писать комментарий" not in text and "регламентные запуски" not in text, \
         f"в карточку попал чужой абзац:\n{text}"
+
+
+@test
+def test_cockpit_runlog_survives_a_missing_os_username(tmp: Path):
+    """Windows без LOGNAME/USER/USERNAME не должен терять запись журнала.
+
+    getpass.getuser() на Windows падает с OSError, если не нашёл ни одной
+    переменной и не смог импортировать pwd. Журнал запусков обязан остаться
+    записью, а не исключением.
+    """
+    sys.path.insert(0, str(KIT / "cockpit"))
+    import aurora_cockpit as ck
+
+    real = ck.getpass.getuser
+    old = os.environ.get("USERNAME")
+    ck.getpass.getuser = lambda: (_ for _ in ()).throw(OSError("No username set in the environment"))
+    os.environ["USERNAME"] = "fallback-user"
+    try:
+        assert ck.who(str(tmp / "no-project")) == "fallback-user"
+    finally:
+        ck.getpass.getuser = real
+        if old is None:
+            os.environ.pop("USERNAME", None)
+        else:
+            os.environ["USERNAME"] = old
