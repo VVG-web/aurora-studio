@@ -833,6 +833,16 @@ def _git_ignored(target: Path, rel: str):
     return True if cp.returncode == 0 else False if cp.returncode == 1 else None
 
 
+def _symlink_path(target: Path, rel: str) -> bool:
+    """A link in the path itself: any parent or the final component."""
+    path = Path(target)
+    for part in Path(rel).parts:
+        path = path / part
+        if path.is_symlink():
+            return True
+    return False
+
+
 def _write_if_changed(tree: ProjectTree, rel: str, text: str) -> None:
     data = text.encode("utf-8")
     if tree.check_file(rel) is None or tree.read(rel) != data:
@@ -859,7 +869,8 @@ def _check_engine_paths(tree: ProjectTree, paths=()) -> None:
     tree.check_dir("AuroraKnowledgeDB")
     for rel in dict.fromkeys([ETX.UPDATE_LOCK, ETX.PENDING, ENGINE_MARK, KIT_POINTER, ETX.LOCK_FILE,
                               storage.local_rel(storage.STAMP), *paths]):
-        tree.check_file(rel)
+        if not _symlink_path(tree.root, rel):
+            tree.check_file(rel)
 
 
 def apply_engine(target: Path, items: list, gone: list, ver: str, from_ver: str, effects=(), extra=(), *, tree=None) -> dict:
@@ -883,7 +894,8 @@ def apply_engine(target: Path, items: list, gone: list, ver: str, from_ver: str,
     bad = check_engine_set(target, items, extra)
     if bad:
         return {**res, "stage": "verify", "problems": bad}
-    rels = [rel for rel, _t in items] + list(gone) + [ENGINE_MARK, KIT_POINTER, ETX.LOCK_FILE]
+    rels = ([rel for rel, _t in items] + list(gone)
+            + [r for r in (ENGINE_MARK, KIT_POINTER, ETX.LOCK_FILE) if not _symlink_path(target, r)])
     legacy_stamp = target / f"{storage.META}/{storage.STAMP}"
     meta = {"from": from_ver, "to": ver, "effects": list(effects),
             "project_stamp": (legacy_stamp.read_text(encoding="utf-8").strip()
@@ -951,7 +963,16 @@ def engine_prepare(target: Path, apply: bool = True) -> dict:
             _check_engine_paths(tree)
             return _engine_prepare(tree, apply, res)
     except OSError as e:
-        return {**res, "ok": False, "reason": "unsafe_path", "failed": [str(e)]}
+        shared = [".aurora"] if (Path(target) / ".aurora").is_symlink() else []
+        if shared:
+            after = "missing"
+        else:
+            try:
+                after = engine_state(target)["state"]
+            except OSError:
+                pass
+        return {**res, "ok": False, "reason": "unsafe_path", "shared": shared,
+                "after": after, "failed": [str(e)]}
 
 
 def _engine_prepare(tree: ProjectTree, apply: bool, res: dict) -> dict:
@@ -974,14 +995,18 @@ def _engine_prepare(tree: ProjectTree, apply: bool, res: dict) -> dict:
             continue
         seen.add(c.path)
         dst = target / c.path
+        if _symlink_path(target, c.path):
+            res["shared"].append(c.path)
+            continue
         tree.check_file(c.path)
         if res["ahead"] and dst.exists():
             continue
         todo.append((c, not dst.exists()))
     gone = [r for r in retired_paths() if r.startswith(ENGINE + "/")
-            and not _ignored(r, ignore) and tree.check_file(r)]
-    _check_engine_paths(tree, engine_targets())
+            and not _ignored(r, ignore) and not _symlink_path(target, r) and tree.check_file(r)]
+    _check_engine_paths(tree, [p for p in engine_targets() if not _symlink_path(target, p)])
     res["ok"] = True
+    res["ignored"] = _git_ignored(target, KIT_POINTER)
     if not apply:
         res.update(created=[c.path for c, new in todo if new], refreshed=[c.path for c, new in todo if not new],
                    removed=gone)
@@ -1014,6 +1039,9 @@ def _engine_prepare(tree: ProjectTree, apply: bool, res: dict) -> dict:
         for rel, text in ((KIT_POINTER, str(KIT)), (ENGINE_MARK, kit_version())):
             if res["failed"] or _ignored(rel, ignore):
                 continue
+            if _symlink_path(target, rel):
+                res["shared"].append(rel)
+                continue
             if rel == ENGINE_MARK and (res["ahead"] or res["shared"]):
                 continue                                  # копия не совпала с китом целиком: версию не объявляем
             try:
@@ -1033,6 +1061,7 @@ def _engine_prepare(tree: ProjectTree, apply: bool, res: dict) -> dict:
     res["applied"] = True
     res["ok"] = not res["failed"]
     res["ignored"] = _git_ignored(target, KIT_POINTER)
+    res["shared"] = sorted(set(res["shared"]))
     res["after"] = engine_state(target)["state"]
     return res
 
