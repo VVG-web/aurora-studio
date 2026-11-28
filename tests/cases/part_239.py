@@ -93,7 +93,7 @@ def test_observation_is_per_user_and_machine(tmp: Path):
             second = NO.shared_path(str(project), "r1")
         with _with_env(_env(tmp, AURORA_MACHINE="m2")):
             third = NO.shared_path(str(project), "r1")
-    assert first and second and third
+    assert first and second and third, (first, second, third)
     assert len({str(first), str(second), str(third)}) == 3, (first, second, third)
     assert "Алиса" not in str(first) and "m1" not in str(first)
 

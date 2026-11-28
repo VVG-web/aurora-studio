@@ -133,6 +133,10 @@ class Sandbox:
         self.env.update(
             PYTHONPATH=str(probe), PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONUTF8="1",
             TMPDIR=str(self.tmp), TEMP=str(self.tmp), TMP=str(self.tmp), AURORA_TESTS_ISOLATED="1",
+            # The archived 1.231.20 panel calls getpass.getuser(); on Windows its
+            # pwd fallback fails when none of these names is present. Keep the
+            # fixture identity explicit instead of depending on the runner.
+            USER="acceptance", LOGNAME="acceptance", USERNAME="acceptance",
             AURORA_SHARED_DIR=str(self.home / "machine-shared"), AURORA_MACHINE="acceptance",
             GIT_ALLOW_PROTOCOL="file", GIT_NO_LAZY_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
             GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_AUTHOR_NAME="Acceptance fixture",
