@@ -4965,14 +4965,22 @@ def clone_target(payload: dict, roots: list) -> tuple:
     folder = str(payload.get("folder") or "").strip()
     if not folder:
         raw = str(payload.get("path") or "").strip()
-        return (os.fspath(lexical_root(raw)), "") if raw else ("", "укажите название папки, в которую клонировать проект")
+        return (_lexical_target(raw), "") if raw else ("", "укажите название папки, в которую клонировать проект")
     bad = folder_name_problem(folder)
     if bad:
         return "", bad
     parent = str(payload.get("parent") or "").strip() or (roots[0] if roots else "")
     if not parent:
         return "", "нужна папка проектов: добавьте корень поиска в «Настройке кита»"
-    return os.fspath(lexical_root(parent) / folder), ""
+    return _lexical_target(parent, folder), ""
+
+
+def _lexical_target(*parts) -> str:
+    """Собрать путь так, как его назвал человек: без разрешения символьных префиксов."""
+    path = os.path.join(*(os.path.expanduser(os.fspath(part)) for part in parts))
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+    return os.path.normpath(path)
 
 
 def writable_target(target: str) -> str:
