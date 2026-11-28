@@ -30,6 +30,8 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import aurora_fs as AFS  # noqa: E402
+from project_storage import protected_engine_path  # noqa: E402
+from project_tree import ProjectTree  # noqa: E402
 
 ENGINE = ".aurora"
 LOCK_FILE = f"{ENGINE}/engine.lock.json"
@@ -220,7 +222,7 @@ def list_snapshots(project) -> list:
     return out
 
 
-def snapshot(project, rels, meta: dict) -> Path:
+def snapshot(project, rels, meta: dict, *, tree=None) -> Path:
     """Снять копию файлов движка `rels` (пути от корня проекта) перед обновлением. → папка снимка.
 
     Файла нет — в манифест снимка идёт `existed: false` (откат такой файл удалит). Хранятся три последних снимка проекта."""
@@ -231,7 +233,7 @@ def snapshot(project, rels, meta: dict) -> Path:
     snap = base / (stamp + "-" + was)
     for d in (backups_root(), base, snap, snap / "files"):
         os.makedirs(d, mode=0o700, exist_ok=True)          # снимок несёт путь проекта: чужим пользователям он не нужен
-    files = {rel: _record(project, snap, rel) for rel in rels}
+    files = {rel: _record(project, snap, rel, tree=tree) for rel in rels if _engine_rel(rel)}
     AFS.write_json(snap / "manifest.json", {**meta, "project": os.path.realpath(str(project)), "files": files,
                                             "created": AFS.utc_stamp()}, mode=0o600)
     try:
@@ -243,15 +245,16 @@ def snapshot(project, rels, meta: dict) -> Path:
     return snap
 
 
-def _record(project: Path, snap: Path, rel: str) -> dict:
+def _record(project: Path, snap: Path, rel: str, *, tree=None) -> dict:
     """Запись о файле в манифесте снимка; существующий файл копируется в снимок (права 0600)."""
     src = project / rel
-    if src.is_symlink():
+    if tree is None and src.is_symlink():
         return {"existed": False, "sha256": "", "skipped": "ссылка"}      # общий файл: не наш, откат его не тронет
-    if src.is_file():
+    present = tree.check_file(rel) is not None if tree is not None else src.is_file()
+    if present:
         dst = snap / "files" / rel
         os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
-        data = src.read_bytes()
+        data = tree.read(rel) if tree is not None else src.read_bytes()
         AFS.write_atomic(dst, data, fsync=False, mode=0o600)
         return {"existed": True, "sha256": sha256_bytes(data)}
     return {"existed": False, "sha256": ""}
@@ -268,16 +271,16 @@ def own_snapshot(project, path) -> "Path | None":
     return real if real.parent == base and (real / "manifest.json").is_file() else None
 
 
-def extend_snapshot(project, snap, rels) -> None:
+def extend_snapshot(project, snap, rels, *, tree=None) -> None:
     """Дополнить снимок файлами, которых в нём ещё нет: повторный запуск после обрыва продолжает ту же операцию, и откат
     ведёт к состоянию до ПЕРВОЙ попытки, а не к полусобранному."""
     project, snap = Path(project), Path(snap)
     man = AFS.read_state(snap / "manifest.json", None, kind=dict, quarantine=False)
     if not isinstance(man, dict) or not isinstance(man.get("files"), dict):
         return
-    new = [rel for rel in rels if rel not in man["files"]]
+    new = [rel for rel in rels if rel not in man["files"] and _engine_rel(rel)]
     for rel in new:
-        man["files"][rel] = _record(project, snap, rel)
+        man["files"][rel] = _record(project, snap, rel, tree=tree)
     if new:
         AFS.write_json(snap / "manifest.json", man, mode=0o600)
 
@@ -292,10 +295,10 @@ def _engine_rel(rel) -> bool:
     if not isinstance(rel, str) or not rel.startswith(ENGINE + "/") or "\\" in rel or "\x00" in rel:
         return False
     parts = rel.split("/")
-    return all(p not in ("", ".", "..") and ":" not in p for p in parts)
+    return not protected_engine_path(rel) and all(p not in ("", ".", "..") and ":" not in p for p in parts)
 
 
-def restore(project, snap, rels=None) -> list:
+def restore(project, snap, rels=None, *, tree=None) -> list:
     """Вернуть файлы движка из снимка. → строки о том, что не вышло (пусто — вернулось всё). Файл, которого до обновления
     не было, удаляется; вернувшийся файл сверяется с хешем снимка. Манифест лежит вне проекта и ему не доверяют вслепую:
     путь обязан быть файлом под `.aurora/` этого проекта (без `..` и ссылок по пути), снимок — этого проекта."""
@@ -308,45 +311,66 @@ def restore(project, snap, rels=None) -> list:
     listing = man.get("files")
     if not isinstance(listing, dict):
         return [f"снимок {snap.name}: в манифесте нет списка файлов"]
-    root = os.path.realpath(str(project / ENGINE))
+    if tree is None:
+        try:
+            with ProjectTree(project) as bound:
+                return restore(project, snap, rels, tree=bound)
+        except OSError as e:
+            return [str(e)]
     failed = []
+    changes = []
     for rel, rec in sorted(listing.items()):
         if rels is not None and rel not in rels:
             continue
+        if isinstance(rel, str) and protected_engine_path(rel):
+            continue                   # local data is not a member of the snapshot, even if the manifest says so
         if not isinstance(rec, dict) or not _engine_rel(rel):
             failed.append(f"{clean(rel)}: путь вне .aurora/ проекта — пропущен")
             continue
         if rec.get("skipped"):
             continue
-        dst = project / rel
-        if os.path.commonpath([root, os.path.realpath(str(dst.parent))]) != root:
-            failed.append(f"{rel}: путь ведёт за пределы .aurora/ проекта (ссылка) — пропущен")
-            continue
         try:
+            tree.check_file(rel)
+            data = None
             if rec.get("existed"):
                 data = (snap / "files" / rel).read_bytes()
                 if sha256_bytes(data) != rec.get("sha256"):
                     failed.append(f"{rel}: копия в снимке повреждена (хеш не сошёлся)")
                     continue
-                AFS.write_atomic(dst, data, fsync=False, follow_links=False)
-            else:
-                dst.unlink(missing_ok=True)
+            changes.append((rel, data))
         except OSError as e:
-            failed.append(f"{rel}: {e}")
+            failed.append(f"{ascii(rel)}: {e}")
+    if failed:
+        return failed
+    for rel, data in changes:
+        try:
+            if data is None:
+                tree.unlink(rel)
+            else:
+                tree.write(rel, data)
+        except OSError as e:
+            return [f"{ascii(rel)}: {e}"]   # do not continue after losing the binding
     return failed
 
 
 # --------------------------------------------------------------------------- метка и замок движка
 
-def mark_pending(project, info: dict) -> None:
+def mark_pending(project, info: dict, *, tree=None) -> None:
     """Метка пишется целиком, а ссылка на её месте заменяется сама (`follow_links=False`): подложенная ссылка на чужой
     файл не будет перезаписана."""
-    AFS.write_json(Path(project) / PENDING, {**info, "started": AFS.utc_stamp(), "pid": os.getpid()},
-                   follow_links=False)
+    record = {**info, "started": AFS.utc_stamp(), "pid": os.getpid()}
+    if tree is not None:
+        import json
+        tree.write(PENDING, (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    else:
+        AFS.write_json(Path(project) / PENDING, record, follow_links=False)
 
 
-def clear_pending(project) -> None:
+def clear_pending(project, *, tree=None) -> None:
     """Снять метку. Не снялась (диск, права) — ошибка поднимается: обновление не объявит себя законченным, пока метка висит."""
+    if tree is not None:
+        tree.unlink(PENDING)
+        return
     try:
         (Path(project) / PENDING).unlink()
     except FileNotFoundError:
@@ -368,17 +392,28 @@ def pending(project) -> dict:
     return rec
 
 
-def update_lock(project, timeout=0.5):
-    """Замок обновления проекта: два обновления разом (кнопка и Cron, две панели) файлы друг у друга не перепишут. На
-    файловой системе без замков ОС — без замка, с предупреждением (обновление не должно падать трассировкой)."""
-    return AFS.FileLock(Path(project) / UPDATE_LOCK, timeout=timeout, info={"what": "обновление движка"}, optional=True)
+def check_update_lock(tree: ProjectTree) -> None:
+    if tree.check_file(UPDATE_LOCK) is not None:
+        fd = tree.open_file(UPDATE_LOCK, os.O_RDONLY)
+        try:
+            AFS.require_single_link(fd, UPDATE_LOCK)
+            tree.verify_fd(UPDATE_LOCK, fd, single_link=True)
+        finally:
+            os.close(fd)
+
+
+def update_lock(project, timeout=0.5, *, tree=None):
+    """Serialize updaters. A missing or advisory OS lock does not fence other writers."""
+    opener = (lambda: tree.open_file(UPDATE_LOCK, os.O_RDWR | os.O_CREAT)) if tree is not None else None
+    validate = (lambda fd: tree.verify_fd(UPDATE_LOCK, fd, single_link=True)) if tree is not None else None
+    return AFS.FileLock(Path(project) / UPDATE_LOCK, timeout=timeout, opener=opener, validate=validate, single_link=True)
 
 
 def read_lock(project) -> dict:
     return AFS.read_state(Path(project) / LOCK_FILE, {}, quarantine=False)
 
 
-def write_lock(project, kit, version: str, rels) -> dict:
+def write_lock(project, kit, version: str, rels, *, tree=None) -> dict:
     """Записать `.aurora/engine.lock.json`: версия кита, его коммит, `ENGINE_API` и sha256 каждого файла движка `rels`.
 
     Содержимое определяется только движком (без времени записи): одинаковый движок даёт одинаковый файл, повторное
@@ -389,7 +424,11 @@ def write_lock(project, kit, version: str, rels) -> dict:
     rec = {"schema": LOCK_SCHEMA, "version": version, "kit_sha": kit_sha(kit), "engine_api": kit_engine_api(kit),
            "files": files}
     if read_lock(project) != rec:
-        AFS.write_json(project / LOCK_FILE, rec)
+        if tree is not None:
+            import json
+            tree.write(LOCK_FILE, (json.dumps(rec, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        else:
+            AFS.write_json(project / LOCK_FILE, rec)
     return rec
 
 

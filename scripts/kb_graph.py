@@ -68,6 +68,7 @@ LOOK_ALIKE = 0.93
 
 from aurora_common import TODAY  # noqa: E402 — дата в UTC, одна на движок
 from aurora_common import safe_walk  # noqa: E402 — обход без ссылок за пределы проекта
+from project_storage import relative as storage_rel  # noqa: E402
 
 # «US-4.4.2», «US 4.4.2», «us_4.4.2», «AC-3.6.19»: разделитель не значим, регистр тоже.
 STORY_RE = re.compile(r"\b(US|AC)[ ._-]?(\d+(?:\.\d+)+)", re.I)
@@ -1206,7 +1207,8 @@ def export_graph(data: dict) -> dict:
     карточками-мостами. Цвета графа Obsidian — по статусу карточки; свои цветовые группы
     человека остаются первыми и не трогаются. → что записано.
     """
-    done = {"graph": GRAPH_EXPORT, "communities": 0, "obsidian": ""}
+    graph_export = storage_rel(".", "graphify/graph.json")
+    done = {"graph": graph_export, "communities": 0, "obsidian": ""}
     group_of = {n["id"]: n.get("group") for n in data["nodes"]}
     # Оглавления, указатели и заготовки — навигация, а не знание. В выгрузке для graphify они
     # были главными узлами (PRJ-A 28.09.2026: «Брошенные» — 711 связей, «Процессы» — 451), и
@@ -1225,7 +1227,7 @@ def export_graph(data: dict) -> dict:
     # Слой кода и SQL (`kb:code-graph`): таблицы и код — узлы, «упоминает таблицу» и «в одном
     # запросе» — связи, найденные в источниках. Агент проходит «требование → таблица →
     # связанные таблицы» по одному графу.
-    code_path = os.path.join(KB_DIR, "meta", "graphify", "code.json")
+    code_path = os.path.join(os.path.dirname(graph_export), "code.json")
     if os.path.isfile(code_path):
         try:
             code = json.load(open(code_path, encoding="utf-8"))
@@ -1288,21 +1290,21 @@ def export_graph(data: dict) -> dict:
         done["routes"] = len(code.get("routes") or [])
         done["topics"] = len(code.get("topics") or [])
         done["code"] = len(code.get("tables") or {}) + len(layer.get("nodes") or [])
-    os.makedirs(os.path.dirname(GRAPH_EXPORT), exist_ok=True)
+    os.makedirs(os.path.dirname(graph_export), exist_ok=True)
     try:
-        before = json.load(open(GRAPH_EXPORT, encoding="utf-8"))
+        before = json.load(open(graph_export, encoding="utf-8"))
     except (OSError, ValueError):
         before = None
     themes = {str(g["id"]): g["name"] for g in data["groups"]}
     done["diff"] = graph_diff(before, nodes, links, themes)
-    with open(GRAPH_EXPORT, "w", encoding="utf-8") as f:
+    with open(graph_export, "w", encoding="utf-8") as f:
         json.dump({"directed": False, "multigraph": False,
                    "graph": {"source": "aurora-studio", "built": TODAY,
                              "communities": {str(g["id"]): g["name"] for g in data["groups"]}},
                    "nodes": nodes, "links": links}, f, ensure_ascii=False, indent=1,
                   sort_keys=True)
 
-    base = os.path.dirname(GRAPH_EXPORT)
+    base = os.path.dirname(graph_export)
     # Страница графа — своя и без сети: cytoscape вложен в файл. Страница graphify тянула
     # vis-network с unpkg, и в закрытом контуре открывалась пустой (ревизия 28.09.2026).
     html = os.path.join(base, "graph.html")
@@ -1311,7 +1313,7 @@ def export_graph(data: dict) -> dict:
     # Скрипт Neo4j — выгрузкой graphify, если он установлен.
     try:
         from agents import graphify_adapter as GA
-        if GA.python() and GA.to_cypher(GRAPH_EXPORT, os.path.join(base, "graph.cypher")):
+        if GA.python() and GA.to_cypher(graph_export, os.path.join(base, "graph.cypher")):
             done["cypher"] = os.path.join(base, "graph.cypher")
     except Exception:                                     # noqa: BLE001
         pass
@@ -1536,8 +1538,9 @@ def main() -> int:
         if not os.path.isdir(KB_DIR):
             print(f"kb_graph: нет {KB_DIR}/ — запускайте из корня проекта", file=sys.stderr)
             return 1
-        data = write_cards_graph(a.cards_json or os.path.join(KB_DIR, "meta", "graph.json"))
-        print(f"Граф базы: {a.cards_json or 'meta/graph.json'}")
+        out = a.cards_json or storage_rel(".", "graph.json")
+        data = write_cards_graph(out)
+        print(f"Граф базы: {out}")
         if a.export:
             report_export(export_graph(data), data)
         return 0
@@ -1684,9 +1687,10 @@ def main() -> int:
             json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
         print(f"Граф: {a.json_path}")
     if a.cards_json or a.export:
-        data = write_cards_graph(a.cards_json or os.path.join(KB_DIR, "meta", "graph.json"),
+        out = a.cards_json or storage_rel(".", "graph.json")
+        data = write_cards_graph(out,
                                  typed_pairs(g, hubs, a.conf, a.jira))
-        print(f"Граф базы: {a.cards_json or 'meta/graph.json'}")
+        print(f"Граф базы: {out}")
         if a.export:
             report_export(export_graph(data), data)
     if a.report_path:

@@ -44,9 +44,9 @@ for _s in (sys.stdin, sys.stdout, sys.stderr):
 
 from aurora_actor import actor  # noqa: E402
 from aurora_fs import write_json  # noqa: E402
+from project_storage import path as storage_path  # noqa: E402
 
 LOCAL_NAME = "net.json"
-SHARED_DIR = ("AuroraKnowledgeDB", "meta", "net-runs.d")
 LONG_AFTER = 12 * 60                  # первая отметка долгой операции
 LONG_EVERY = 12 * 60                  # дальше — с этим шагом
 MAX_LONG = 48                         # больше суток долгих отметок не копим
@@ -57,6 +57,10 @@ SYSTEM_TIMEOUT = 5
 RUN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 _LOCK = threading.RLock()
 _OBSERVER = None
+
+
+def net_runs_path(project) -> Path:
+    return Path(storage_path(project, "net-runs.d"))
 
 
 def _now_stamp() -> str:
@@ -118,7 +122,7 @@ def shared_path(project: str, run_id: str) -> Path | None:
     root = Path(project).expanduser().resolve()
     if not (root / "AuroraKnowledgeDB").is_dir():
         return None                 # движковые команды кита не должны заводить проектную папку
-    folder = root.joinpath(*SHARED_DIR) / f"{actor_id}-{machine_id()}"
+    folder = net_runs_path(root) / f"{actor_id}-{machine_id()}"
     return folder / f"{run_id}.json"
 
 
@@ -535,7 +539,7 @@ def load_run(project: str, run_id: str) -> dict:
     data = _read(local)
     if data:
         return data
-    root = Path(project).expanduser().resolve().joinpath(*SHARED_DIR)
+    root = net_runs_path(project)
     if not root.is_dir():
         return {}
     for folder in sorted(root.iterdir()):

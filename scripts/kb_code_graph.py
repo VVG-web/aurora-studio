@@ -29,6 +29,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aurora_common import TODAY, config_list, service_dirs, walk_md  # noqa: E402
 from aurora_common import CODE_DIR, safe_walk  # noqa: E402 — обход без ссылок за пределы проекта
+from project_storage import relative as storage_rel  # noqa: E402
 
 KB = "AuroraKnowledgeDB"
 OUT = os.path.join(KB, "meta", "graphify", "code.json")
@@ -215,7 +216,8 @@ def main() -> int:
     if not a.apply:
         print("\n(dry-run) Ничего не записано. Повторите с --apply.")
         return 0
-    os.makedirs(os.path.dirname(os.path.join(root, OUT)), exist_ok=True)
+    out = storage_rel(root, "graphify/code.json")
+    os.makedirs(os.path.dirname(os.path.join(root, out)), exist_ok=True)
     data = {"built": TODAY,
             "tables": {t: dict(v, cards=mentions.get(t, [])) for t, v in sorted(tables.items())},
             "joins": [{"a": a_, "b": b_, "queries": n} for (a_, b_), n in sorted(pairs.items())],
@@ -223,9 +225,9 @@ def main() -> int:
             "routes": index["routes"],
             "topics": index["topics"],
             "code": code}
-    with open(os.path.join(root, OUT), "w", encoding="utf-8") as f:
+    with open(os.path.join(root, out), "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
-    print(f"\n✅ {OUT} — граф базы возьмёт его при следующем `kb:graph-export`")
+    print(f"\n✅ {out} — граф базы возьмёт его при следующем `kb:graph-export`")
     return 0
 
 

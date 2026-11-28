@@ -99,7 +99,7 @@ def sh(args: list[str]) -> int:
 
 
 def cmd_new(target: str, extra: list[str]) -> int:
-    tgt = Path(target).expanduser().resolve()
+    tgt = Path(target).expanduser()
     # Диалог настройки требует терминала. Когда его нет — запуск из скрипта, из панели,
     # из ассистента — вопросы задавать некому, и раньше команда падала на первом же
     # `input()` с EOFError, оставляя развёрнутую, но ненастроенную папку.
@@ -112,12 +112,12 @@ def cmd_new(target: str, extra: list[str]) -> int:
     # 1. scaffold (флаги --name/--jira-key/--confluence-space опциональны — setup их уточнит)
     rc = sh([str(SCRIPTS / "install_aurora.py"), "--target", str(tgt),
              "--name", _guess_name(tgt), *extra])
-    if rc != 0:
+    if rc != 0 or "--dry-run" in extra:
         return rc
     # 2. настройка проекта
     print("\n→ Настройка проекта" + (" (без вопросов: нет терминала)" if quiet else "")
           + "\n", flush=True)
-    rc = sh([str(tgt / ".aurora/scripts/aurora_setup.py"), "--target", str(tgt)]
+    rc = sh([str(SCRIPTS / "aurora_setup.py"), "--target", str(tgt)]
             + (["--non-interactive"] if quiet else []))
     if rc != 0:
         return rc
@@ -189,11 +189,11 @@ def cmd_tool(name: str, target: str, extra: list[str]) -> int:
 
 
 def cmd_update(target: str, extra: list[str]) -> int:
-    tgt = Path(target).expanduser().resolve()
+    tgt = Path(target).expanduser()
     rc = sh([str(SCRIPTS / "aurora_update.py"), str(tgt), *extra])
     # Скиллы обновляются вместе с движком и только при записи: без `--apply` обновление
     # ничего не меняет, и трогать домашний каталог было бы неожиданностью.
-    if rc == 0 and "--apply" in extra:
+    if rc == 0 and "--apply" in extra and not {"--engine-only", "--structure-only", "--rollback"}.intersection(extra):
         print("\n→ Скиллы в общем каталоге агента\n", flush=True)
         sh([str(SCRIPTS / "install_skills.py"), "--apply"])
     return rc

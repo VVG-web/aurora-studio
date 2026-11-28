@@ -1,8 +1,9 @@
 /* Версия и миграция — раздел-модуль.
 
-   Панель здесь ничего не делает сама: она показывает две версии и открывает окно
-   запуска. Обновление — всегда предпросмотр, и только потом запись: `--apply` панель
-   не подставляет. */
+   Показывает версии проекта и статус локальных путей. Обновление — всегда
+   предпросмотр, и только потом запись: `--apply` раздел не подставляет. */
+
+import {showStorage, hideStorage} from "./storage.js";
 
 export function mount(ctx){
   ctx.root.dataset.module = "version";
@@ -35,6 +36,9 @@ export async function refresh(ctx){
 
   box.append(engineCard(ctx, p));
 
+  const status = el("div", {"data-storage-migration":"", hidden:""});
+  box.append(status);
+
   box.append(el("div", {class:"warnbox"}, t("version.warn")));
 
   box.append(el("h2", {}, t("version.migration")));
@@ -49,6 +53,7 @@ export async function refresh(ctx){
     row("kit:update", t("version.engine_only"), ["--engine-only"]),
     row("kit:update", t("version.structure_only"), ["--structure-only"]),
     row("kit:doctor", t("version.structure"), ["--structure"])));
+  return showStorage(ctx, status);
 }
 
 // Движок на этом компьютере: `.aurora/` вне git, клон проекта приходит без неё. Состояние считает
@@ -92,6 +97,7 @@ async function prepare(ctx, p){
   return d;
 }
 
-// refresh только рисует две версии проекта; побочных действий нет — скрытому не нужен.
+export function onHide(ctx){ hideStorage(ctx.root); }
+
 export const lifecycle = 1;
-export default {mount, refresh};
+export default {mount, refresh, onHide, dispose: onHide};

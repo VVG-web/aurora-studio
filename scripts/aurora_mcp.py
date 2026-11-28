@@ -877,8 +877,8 @@ def _search_locked(project: str, query: str, limit: int) -> str:
         # Близость по смыслу `fuse` спрашивает сам; здесь только говорим человеку, была
         # ли она вообще — по наличию индекса. Спрашивать её второй раз ради подписи
         # значило бы платить обращением к модели за одно слово в заголовке.
-        with_meaning = os.path.isfile(os.path.join("AuroraKnowledgeDB", "meta",
-                                                   "embeddings.json"))
+        from project_storage import path as storage_path
+        with_meaning = os.path.isfile(storage_path(project, "embeddings.json"))
         rows = []
         for s, c in ranked[:limit]:
             if s <= 0:
@@ -1010,9 +1010,10 @@ def slug(project: str) -> str:
 
 
 def version(project: str = "") -> str:
-    """Версия движка: у проекта своя (meta), у кита — файл VERSION в корне."""
+    """Локальный штамп проекта либо файл VERSION у кита."""
     if project:
-        f = Path(project) / "AuroraKnowledgeDB" / "meta" / "aurora_version.txt"
+        from project_storage import path as storage_path
+        f = Path(storage_path(project, "aurora_version.txt"))
         if f.is_file():
             return f.read_text(encoding="utf-8").strip()
     for base in (SCRIPTS.parent, SCRIPTS.parent.parent):

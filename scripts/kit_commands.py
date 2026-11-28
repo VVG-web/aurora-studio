@@ -674,9 +674,10 @@ def main() -> int:
         a.md = a.md or ("AuroraKnowledgeDB/meta/commands.md"
                         if os.path.isdir(os.path.join("AuroraKnowledgeDB", "meta"))
                         else "docs/commands.md")
-        vfile = next((p for p in (os.path.join(HERE, "..", "VERSION"),
-                                  os.path.join(HERE, "..", "..", "VERSION"),
-                                  os.path.join("AuroraKnowledgeDB", "meta", "aurora_version.txt"))
+        from project_storage import path as storage_path
+        vfile = next((p for p in (storage_path(".", "aurora_version.txt"),
+                                  os.path.join(HERE, "..", "VERSION"),
+                                  os.path.join(HERE, "..", "..", "VERSION"))
                       if os.path.isfile(p)), "")
         version = open(vfile, encoding="utf-8").read().strip() if vfile else "—"
         os.makedirs(os.path.dirname(a.md) or ".", exist_ok=True)

@@ -59,6 +59,9 @@ from urllib.parse import parse_qs, parse_qsl, quote, urlparse
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UI = os.path.join(KIT, "cockpit", "ui", "index.html")
 sys.path.insert(0, os.path.join(KIT, "scripts"))
+from project_storage import path as storage_path  # noqa: E402
+from project_tree import ProjectTree, lexical_root  # noqa: E402
+import storage_migration_status as local_storage  # noqa: E402
 # путь до scripts добавлен выше
 from aurora_common import (CODE_DIR, ENGINE_DIRS, attachment_answers_problem, child_env, confluence_block,  # noqa: E402
                            engine_dir, head_value,
@@ -916,16 +919,9 @@ def file_delete(project: str, rel: str) -> dict:
     return {"ok": True}
 
 
-RECENT_FILE = os.path.join("AuroraKnowledgeDB", "meta", "recent-files.json")
-
-
 def recent(project: str, add: str = "") -> list:
-    """Последние открытые файлы. Лежат в проекте, а не в браузере.
-
-    В браузере список принадлежит одному человеку и одной машине; в проекте он уезжает
-    в git вместе с базой, и второй аналитик видит, над чем работали до него.
-    """
-    path = os.path.join(project, RECENT_FILE)
+    """Личная история открытий на этой машине в данном клоне."""
+    path = storage_path(project, "recent-files.json")
     try:
         with open(path, encoding="utf-8") as f:
             rows = json.load(f)
@@ -2100,12 +2096,12 @@ def corrections_state(project: str) -> dict:
 def graph_state(project: str, rebuild: bool = False) -> dict:
     """Граф базы из кэша, с отметкой, когда он посчитан.
 
-    Считаем в `meta/graph.json` и показываем из кэша: обход базы на живом проекте — это
+    Показываем из локального кэша: обход базы на живом проекте — это
     полторы тысячи карточек и несколько секунд, а экран, который открывается через
     несколько секунд, человек открывать перестанет. Отметка времени и кнопка пересчёта
     честнее, чем свежесть любой ценой: видно, насколько картинка отстала.
     """
-    path = os.path.join(project, "AuroraKnowledgeDB", "meta", "graph.json")
+    path = storage_path(project, "graph.json")
     script = os.path.join(project, engine_dir(project), "scripts", "kb_graph.py")
 
     def build() -> str:
@@ -2692,7 +2688,7 @@ def git_auto():
 def git_auto_wanted(project: str, action: str, trigger: str) -> bool:
     """Маршруту: обновлять ли проект перед ним и отправлять ли после."""
     try:
-        return GITA.GitAuto.wanted(GS.load_saved(project), action, trigger)
+        return GITA.GitAuto.wanted(GS.load_saved(project, own_repo=True), action, trigger)
     except Exception:  # noqa: BLE001 — сломанная настройка Git не роняет маршрут
         return False
 
@@ -4969,14 +4965,14 @@ def clone_target(payload: dict, roots: list) -> tuple:
     folder = str(payload.get("folder") or "").strip()
     if not folder:
         raw = str(payload.get("path") or "").strip()
-        return (norm(raw), "") if raw else ("", "укажите название папки, в которую клонировать проект")
+        return (os.fspath(lexical_root(raw)), "") if raw else ("", "укажите название папки, в которую клонировать проект")
     bad = folder_name_problem(folder)
     if bad:
         return "", bad
     parent = str(payload.get("parent") or "").strip() or (roots[0] if roots else "")
     if not parent:
         return "", "нужна папка проектов: добавьте корень поиска в «Настройке кита»"
-    return norm(os.path.join(norm(parent), folder)), ""
+    return os.fspath(lexical_root(parent) / folder), ""
 
 
 def writable_target(target: str) -> str:
@@ -5085,7 +5081,7 @@ def engine_status_of(project: str) -> dict:
 
 def project_card(path: str) -> dict:
     cfg = read_text(os.path.join(path, "aurora.config.yaml"))
-    ver = read_text(os.path.join(path, "AuroraKnowledgeDB", "meta", "aurora_version.txt")).strip()
+    ver = read_text(storage_path(path, "aurora_version.txt")).strip()
     est = engine_status_of(path)
     env = os.path.join(path, ".env.aurora.local")
     env_text = read_text(env)
@@ -5193,10 +5189,13 @@ def update_all_projects(roots: list, apply: bool) -> dict:
         ok = cp.returncode == 0
         done += ok
         failed += not ok
-        tail = (cp.stdout or cp.stderr or "").strip().splitlines()
+        tail = ((cp.stderr if not ok else cp.stdout) or cp.stdout or "").strip().splitlines()
+        migration = local_storage.status(p["path"]) if apply else {}
         rows.append({"name": p.get("name") or p["path"], "path": p["path"],
                      "was": p.get("engine"), "ok": ok,
-                     "why": (tail[-1][:200] if tail else "")})
+                     "why": migration.get("reason") or (tail[-1][:200] if tail else ""),
+                     "migration": {k: migration[k] for k in ("phase", "path", "action") if k in migration},
+                     "tracked": migration.get("tracked", [])})
     return {"apply": apply, "kit": kit_version(), "updated": done, "failed": failed, "skipped": skipped,
             "projects": rows}
 
@@ -5929,7 +5928,7 @@ def retrieval_state(project: str) -> dict:
     открытие дашборда нельзя. «Проверено месяц назад» — тоже ответ, и он говорит больше
     любой цифры.
     """
-    path = os.path.join(project, "AuroraKnowledgeDB", "meta", "retrieval-last.json")
+    path = storage_path(project, "retrieval-last.json")
     if not os.path.isfile(path):
         return {}
     try:
@@ -6044,8 +6043,7 @@ def index_health(project: str) -> dict:
     Считаем по отпечаткам с диска: индекс их и хранит. Сети не трогаем — дашборд
     открывают чаще, чем пересобирают индекс.
     """
-    meta = os.path.join(project, "AuroraKnowledgeDB", "meta")
-    path = os.path.join(meta, "embeddings.json")
+    path = storage_path(project, "embeddings.json")
     if not os.path.isfile(path):
         return {"built": False}
     try:
@@ -6153,16 +6151,9 @@ def last_agent_run(project: str) -> dict:
 
 # ------------------------------------------------------- журнал запусков проекта
 
-# С 1.158.0 журнал — в `AuroraKnowledgeDB/meta/`; с 1.168.0 он вне git (правило кита в
-# .gitignore): менялся каждым запуском и давал каждый восьмой коммит проекта. Общее для
-# команды — дата обновления базы (`kb_updated.d/`), она в git по частям участников.
-RUNLOG = os.path.join("AuroraKnowledgeDB", "meta", "run_log.md")
-RUNLOG_LEGACY = os.path.join(".opencode", "run_log.md")
 def runlog_path(project: str) -> str:
-    """Журнал запусков проекта; у проекта с движком ещё в `.opencode/` — прежний файл."""
-    if engine_dir(project) == ".opencode":
-        return os.path.join(project, RUNLOG_LEGACY)
-    return os.path.join(project, RUNLOG)
+    """До активации читаем и пишем прежний журнал, после неё только локальный."""
+    return storage_path(project, "run_log.md")
 
 
 RUNLOG_HEAD = """# Журнал запусков
@@ -6204,8 +6195,12 @@ def _runlog_value(text: str):
 
 def read_runlog(project: str) -> dict:
     """Журнал → {команда: запись}. Пустой файл, чужие правки и мусор — просто нет записи."""
+    return _read_runlog_file(runlog_path(project))
+
+
+def _read_runlog_file(path: str) -> dict:
     runs = {}
-    for line in read_text(runlog_path(project), limit=200_000).splitlines():
+    for line in read_text(path, limit=200_000).splitlines():
         c = [x.strip() for x in line.strip().strip("|").split("|")] if line.startswith("|") else []
         # Колонка «Секунд» появилась в 1.71.0, работа и простой позже: строки прежних
         # журналов читаются как были, без выдуманных чисел.
@@ -6250,7 +6245,8 @@ def write_runlog(project: str, cmd: str, rc: int, line: str, secs: int = 0,
     панель читала его мгновенно. С 1.168.0 он вне git. Когда у прогона есть `timing`,
     рядом с секундами пишутся работа и простой. Старые строки остаются семиколоночными.
     """
-    runs = read_runlog(project)
+    path = runlog_path(project)
+    runs = _read_runlog_file(path)
     row = {"at": utc_stamp(), "rc": rc,
            "kit": kit_version(), "who": who(project), "line": line,
            # Сколько заняло в прошлый раз: единственный честный ответ на вопрос
@@ -6271,7 +6267,6 @@ def write_runlog(project: str, cmd: str, rc: int, line: str, secs: int = 0,
 
     body = "".join("| " + " | ".join(str(x) for x in cells(c, r)) + " |\n"
                    for c, r in sorted(runs.items()))
-    path = runlog_path(project)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
@@ -8648,13 +8643,15 @@ def start_job(project: str, cmd: str, extra: list, parent: str = "", net_policy:
                         run_log.flush()
                     except OSError:
                         pass
-            if job["cancel"].is_set():          # «Прервать» пришло, пока процесса ещё не было: команда не стартует
-                job["rc"] = -15
-                return
-            p = subprocess.Popen([python_executable(), path, *args], cwd=project, env=env,
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, encoding="utf-8", errors="replace", bufsize=1)
-            job["proc"] = p     # чтобы человек мог прервать прогон, а не ждать часами
+            argv = [python_executable(), path, *args]
+            with JOBS_LOCK:
+                if job["cancel"].is_set():   # Не запускать процесс после принятой остановки.
+                    job["rc"] = -15
+                    return
+                p = subprocess.Popen(argv, cwd=project, env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True, encoding="utf-8", errors="replace", bufsize=1)
+                job["proc"] = p
             for line in p.stdout:
                 with JOBS_LOCK:
                     job_push(job, line.rstrip("\n"))
@@ -8728,8 +8725,9 @@ def start_job(project: str, cmd: str, extra: list, parent: str = "", net_policy:
                     trim_runs(project)
             finally:
                 # `run_job` ждёт этот флаг и сразу читает meta: итог должен быть уже на диске.
-                job["done"] = True
-                job["state"] = "done"
+                with JOBS_LOCK:
+                    job["state"] = "stopped" if job["cancel"].is_set() else "done"
+                    job["done"] = True
                 TASKS.release(job_id)
 
     def launch():
@@ -9424,6 +9422,8 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(self, "auth", None) is not None and self.auth.kind != "session":
                 allowed = set(self.visible([p["path"] for p in projects]))
                 projects = [p for p in projects if p["path"] in allowed]
+            else:
+                self.server.storage_projects = frozenset(p["path"] for p in projects)
             # Опрос отметок Мостика идёт по этому списку: обход папок стоит полсекунды,
             # а отметки спрашивают каждые пять.
             self.server.seen_projects = [p["path"] for p in projects]
@@ -10088,6 +10088,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_static(VENDOR_DIR, u.path[len("/vendor/"):])
         elif u.path == "/api/kit/status":
             self.send_json(kit_update_status(fresh=(q.get("fresh") or [""])[0] == "1"))
+        elif u.path == "/api/storage/migration":
+            project = (q.get("project") or [""])[0]
+            if self._known_storage_project(project):
+                self.send_json(local_storage.status(project))
         elif u.path == "/api/doc":
             rel = os.path.normpath(q.get("path", [""])[0]).lstrip("/")
             if not any(rel == r or rel.startswith(r.rstrip("/") + "/") for r in DOC_ROOTS):
@@ -10112,7 +10116,7 @@ class Handler(BaseHTTPRequestHandler):
             # становится невидимой. Человек видит пустую консоль, решает, что всё
             # оборвалось, и запускает второй маршрут поверх первого.
             project = (q.get("project") or [""])[0]
-            if project and not self.need_project(project):
+            if project and not self._job_project(project):
                 return
             allowed = None
             if not project and getattr(self, "auth", None) is not None \
@@ -10152,7 +10156,7 @@ class Handler(BaseHTTPRequestHandler):
             if not job:
                 self.send_json({"error": "задание не найдено"}, 404)
                 return
-            if not self.need_project(project):
+            if not self._job_project(project):
                 return
             with JOBS_LOCK:
                 job = JOBS.get(job_id)
@@ -10162,7 +10166,7 @@ class Handler(BaseHTTPRequestHandler):
                 lines, nxt = job_slice(job, since)
                 reply = {"id": job["id"], "lines": lines, "next": nxt,
                          "done": job["done"], "rc": job["rc"], "cmd": job["cmd"],
-                         "args": job["args"], "state": job.get("state", ""),
+                         "project": project, "args": job["args"], "state": job.get("state", ""),
                          "queue_reason": job.get("queue_reason", ""),
                          "paused": bool(job.get("paused")), "pause_why": job.get("pause_why", ""),
                          "paused_at": job.get("paused_at") or 0,
@@ -10221,6 +10225,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not isinstance(payload, dict):
             self.send_json({"error": "тело запроса не разобрано", "code": "bad_request"}, 400)
+            return
+        if u.path == "/api/storage/migration/compare":
+            project = payload.get("project")
+            protocol = payload.get("protocol")
+            if (not isinstance(project, str) or type(protocol) is not int or protocol != local_storage.PROTOCOL
+                    or set(payload) != {"project", "protocol"}):
+                self.send_json({"protocol": local_storage.PROTOCOL, "code": "bad_request",
+                                "error": "для сверки укажите проект и версию протокола"}, 400)
+            elif self._known_storage_project(project):
+                self.send_json(local_storage.compare(project))
             return
         if u.path == "/api/launch":
             # Новый код для второго запуска `aurora.py cockpit`: панель уже работает, а
@@ -11197,7 +11211,12 @@ class Handler(BaseHTTPRequestHandler):
         else:
             if not raw or not name:
                 return {"error": "нужны путь и название проекта"}
-            target = norm(raw)
+            target = os.fspath(lexical_root(raw))
+        try:
+            with ProjectTree(target):
+                pass                       # do not normalize away links or '..' before install/clone
+        except OSError as e:
+            return {"error": str(e)}
         bad = writable_target(target)
         if bad:
             return {"error": bad}
@@ -11205,16 +11224,15 @@ class Handler(BaseHTTPRequestHandler):
             if os.path.isfile(os.path.join(target, "aurora.config.yaml")):
                 return {"error": "здесь уже есть проект Авроры"}
             return self._clone_project(target, name, git, payload)
-        added = self._add_root(target)
         if os.path.isfile(os.path.join(target, "aurora.config.yaml")):
             return {"error": "здесь уже есть проект Авроры"}
         try:
-            os.makedirs(target, exist_ok=True)
             p = self._run_installer(target, name, payload)
         except Exception as e:
             return {"error": str(e)}
         if p.returncode != 0:
             return {"error": (p.stderr or p.stdout)[-500:]}
+        added = self._add_root(target)
         out = {"ok": True, "path": target, "log": (p.stdout or "").splitlines()[-12:]}
         if added:
             out["added_root"] = added
@@ -11504,6 +11522,31 @@ class Handler(BaseHTTPRequestHandler):
                                 "code": "project"}, 403)
                 return False
         return True
+
+    def _cached_project(self, project: str) -> bool:
+        # Prefer the local session's roster. The general cache can be narrowed by a scoped request.
+        projects = getattr(self.server, "storage_projects", None)
+        if projects is None:
+            projects = getattr(self.server, "seen_projects", ())
+        return bool(project and projects and project in projects)
+
+    def _known_storage_project(self, project: str) -> bool:
+        # Session-only routes. Reuse discovery, never run find_projects from a poll.
+        if getattr(self.auth, "kind", "") != "session":
+            self.send_json({"protocol": local_storage.PROTOCOL, "code": "endpoint",
+                            "error": "этот путь доступен только сессии панели"}, 403)
+            return False
+        if self._cached_project(project):
+            return True
+        self.send_json({"protocol": local_storage.PROTOCOL, "code": "project",
+                        "error": "проект не найден среди обнаруженных"}, 400)
+        return False
+
+    def _job_project(self, project: str) -> bool:
+        # The console already has the /api/state project roster on reconnect.
+        # Clients without it and scoped tokens keep the ordinary authorization.
+        return (getattr(self.auth, "kind", "") == "session"
+                and self._cached_project(project)) or self.need_project(project)
 
     def _known(self, project: str) -> bool:
         """Путь — только из списка обнаруженных проектов, не произвольная строка."""
@@ -12029,14 +12072,14 @@ def stop_job(job_id: str, lang: str = "") -> dict:
             job["finished"] = time.time()
             job_push(job, t("job.stopped"))
         return {"ok": True, "queued": True}
-    proc = job.get("proc")
-    if not proc and not job.get("done") and job.get("cancel") is not None:
-        # Процесса ещё нет: задание стоит в очереди за связью или как раз стартует. Остановка запоминается, и команда
-        # не запустится (ожидание прервётся, а рождение процесса остановку увидит).
-        job["cancel"].set()
-        return {"ok": True}
-    if job.get("done") or not proc:
-        return {"error": "задание уже закончилось"}
+    with JOBS_LOCK:
+        proc, cancel = job.get("proc"), job.get("cancel")
+        if job.get("done") or (not proc and cancel is None):
+            return {"error": "задание уже закончилось"}
+        if not proc:
+            # В ожидании запуска остановка отменяет и появление процесса.
+            cancel.set()
+            return {"ok": True}
     if job.get("paused"):
         # Приостановленному SIGTERM не дойдёт, пока его не разбудить. Снимаем паузу — и
         # только потом просим уйти, чтобы раннер успел зафиксировать сделанное.
@@ -12046,7 +12089,14 @@ def stop_job(job_id: str, lang: str = "") -> dict:
             pass
         job["paused"] = False
     try:
-        proc.terminate()
+        with JOBS_LOCK:
+            if job.get("done") or proc.poll() is not None:
+                return {"error": "задание уже закончилось"}
+            proc.terminate()
+            # Опрос может получить итог до ответа POST. Сигнал и отметка
+            # остановки предшествуют публикации done под тем же замком.
+            if cancel is not None:
+                cancel.set()
         for _ in range(int(STOP_GRACE / 0.05)):
             if proc.poll() is not None:
                 break

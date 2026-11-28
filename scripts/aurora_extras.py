@@ -822,11 +822,11 @@ GRAPH_REL = os.path.join("AuroraKnowledgeDB", "meta", "graphify", "graph.json")
 GRAPH_OUT = os.path.join("AuroraKnowledgeDB", "meta", "graphify")
 
 
-def graph_entry(vpy) -> dict:
+def graph_entry(vpy, project=None) -> dict:
     """Запись сервера графа в `local/mcp.json`.
 
     `GRAPHIFY_OUT` — папка выгрузки: инструменты graphify принимают `project_path` и ищут
-    граф в `<project_path>/graphify-out/`, а наш лежит в `AuroraKnowledgeDB/meta/graphify/`.
+    граф в `<project_path>/graphify-out/`. Для Авроры путь выбирает штамп конкретного клона.
     Встроенный агент `project_path` не передаёт вовсе (`drop_args`): модель подставляла
     выдуманный путь («/app/…») и перебирала варианты до потолка вызовов — граф так ни разу и
     не открылся (PRJ-A, 28.09.2026). Сервер и так запущен в папке проекта.
@@ -835,11 +835,31 @@ def graph_entry(vpy) -> dict:
     первой — каталог `graphify/` из репозитория перекрыл бы установленный модуль, а исполнился
     бы код из git с токенами и окружением сервера (BL-SEC-12).
     """
-    return {"command": str(vpy), "args": ["-I", "-m", "graphify.serve", GRAPH_REL],
-            "env": {"GRAPHIFY_OUT": GRAPH_OUT},
+    from project_storage import local_rel, path as storage_path
+    graph = storage_path(os.path.abspath(project), "graphify/graph.json") if project else local_rel("graphify/graph.json")
+    return {"command": str(vpy), "args": ["-I", "-m", "graphify.serve", graph],
+            "env": {"GRAPHIFY_OUT": os.path.dirname(graph)},
             "about": "граф базы знаний проекта: связи карточек, темы, кратчайший путь между "
                      "понятиями, самые связанные карточки, соседи карточки",
             "drop_args": ["project_path"]}
+
+
+def is_stock_graph_entry(spec: dict, vpy) -> bool:
+    want = graph_entry(vpy)
+    if spec == want:
+        return True
+    want["args"][-1] = GRAPH_REL
+    want["env"]["GRAPHIFY_OUT"] = GRAPH_OUT
+    return spec == want
+
+
+def resolve_graph_entry(servers: dict, project: str) -> None:
+    """Expand the kit's generated specification in memory, never a custom one."""
+    spec = servers.get(GRAPH_MCP)
+    if spec is not None and is_stock_graph_entry(spec, venv_python("graphify")):
+        servers[GRAPH_MCP] = graph_entry(spec["command"], project)
+
+
 KIT = Path(__file__).resolve().parent.parent
 
 
@@ -913,7 +933,7 @@ def graph_mcp() -> dict:
     except (OSError, ValueError, AttributeError):
         servers = {}
     want = graph_entry(vpy)
-    return {"registered": servers.get(GRAPH_MCP) == want, "name": GRAPH_MCP,
+    return {"registered": is_stock_graph_entry(servers.get(GRAPH_MCP), vpy), "name": GRAPH_MCP,
             "command": want["command"], "args": want["args"], "env": want["env"]}
 
 
@@ -937,7 +957,7 @@ def register_graph_mcp() -> str:
     servers = data.get("mcpServers") if isinstance(data, dict) else None
     servers = servers if isinstance(servers, dict) else {}
     want = graph_entry(vpy)
-    if servers.get(GRAPH_MCP) == want:
+    if is_stock_graph_entry(servers.get(GRAPH_MCP), vpy):
         return ""
     servers[GRAPH_MCP] = want
     data = dict(data if isinstance(data, dict) else {}, mcpServers=servers)

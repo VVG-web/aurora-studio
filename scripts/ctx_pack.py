@@ -223,12 +223,13 @@ def _base_graph() -> tuple:
     с типом — те, что не «упоминает» и не «связана», то есть найденные в источниках.
     Нет файла — пусто, и выборка работает как без графа.
     """
-    path = os.path.join(ROOT, "meta", "graph.json")
+    from project_storage import path as storage_path
+    path = os.path.abspath(storage_path(os.path.dirname(ROOT) or ".", "graph.json"))
     try:
         mtime = os.path.getmtime(path)
     except OSError:
         return {}, {}, {}
-    if _BASE_GRAPH["mtime"] == mtime:
+    if _BASE_GRAPH.get("path") == path and _BASE_GRAPH["mtime"] == mtime:
         return _BASE_GRAPH["typed"], _BASE_GRAPH["theme"], _BASE_GRAPH["members"]
     try:
         data = json.load(open(path, encoding="utf-8"))
@@ -245,7 +246,7 @@ def _base_graph() -> tuple:
     members: dict = {}
     for name, g in theme.items():
         members.setdefault(g, []).append(name)
-    _BASE_GRAPH.update(mtime=mtime, typed=typed, theme=theme, members=members)
+    _BASE_GRAPH.update(path=path, mtime=mtime, typed=typed, theme=theme, members=members)
     return typed, theme, members
 
 
