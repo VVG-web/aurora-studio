@@ -708,31 +708,31 @@ def test_engine_prepare_reports_failed_writes_without_crashing_and_keeps_modes(t
     к новому; метка копии при сбое не объявляется."""
     AU = _mod("aurora_update")
     root = _clone(tmp)
-    real_write, real_atomic = AU._write_engine_file, AU.write_text_atomic
+    real_write, real_atomic = AU.ProjectTree.write, AU._write_if_changed
     try:
-        def flaky(dst, text):
-            if dst.name == "aurora_common.py":
+        def flaky(self, rel, data, **kw):
+            if Path(rel).name == "aurora_common.py":
                 raise PermissionError("файл занят")
-            return real_write(dst, text)
+            return real_write(self, rel, data, **kw)
 
-        AU._write_engine_file = flaky
+        AU.ProjectTree.write = flaky
         res = AU.engine_prepare(root)
         assert res["ok"] is False and len(res["failed"]) == 1 and "aurora_common.py" in res["failed"][0], res["failed"]
         assert res["created"] == [] and res["refreshed"] == [], "упавшая операция числится выполненной"
         assert not (root / ".aurora/scripts/agent_core.py").exists(), "файлы, записанные до сбоя, не возвращены из снимка"
         assert not (root / ".aurora/engine_version.txt").exists() and not (root / ".aurora/kit_path.txt").exists()
-        AU._write_engine_file = real_write
+        AU.ProjectTree.write = real_write
         assert AU.engine_prepare(root)["ok"], "повтор после сбоя должен достроить движок"
 
-        def broken_atomic(path, text):
+        def broken_atomic(tree, rel, text):
             raise OSError("диск полон")
 
         (root / ".aurora/engine_version.txt").unlink()
-        AU.write_text_atomic = broken_atomic
+        AU._write_if_changed = broken_atomic
         res = AU.engine_prepare(root)
         assert res["ok"] is False and any("kit_path.txt" in f for f in res["failed"]), res["failed"]
     finally:
-        AU._write_engine_file, AU.write_text_atomic = real_write, real_atomic
+        AU.ProjectTree.write, AU._write_if_changed = real_write, real_atomic
     if os.name != "nt":
         script = root / ".aurora/scripts/aurora_common.py"
         os.chmod(script, 0o755)

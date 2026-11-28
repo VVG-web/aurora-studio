@@ -103,7 +103,11 @@ GIT_CONTEXT_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 
 
 def _git_env() -> dict:
-    return {k: v for k, v in os.environ.items() if k not in GIT_CONTEXT_VARS}
+    env = {k: v for k, v in os.environ.items() if k not in GIT_CONTEXT_VARS}
+    # The state check reads git's own words ("not a git repository"): the
+    # owner's locale must not turn the answer into an unknown failure.
+    env.update({"LC_ALL": "C", "LANGUAGE": "C", "LC_MESSAGES": "C"})
+    return env
 
 
 def _config_mirror_paths(target: Path):
@@ -880,7 +884,10 @@ def apply_engine(target: Path, items: list, gone: list, ver: str, from_ver: str,
     if bad:
         return {**res, "stage": "verify", "problems": bad}
     rels = [rel for rel, _t in items] + list(gone) + [ENGINE_MARK, KIT_POINTER, ETX.LOCK_FILE]
-    meta = {"from": from_ver, "to": ver, "effects": list(effects)}
+    legacy_stamp = target / f"{storage.META}/{storage.STAMP}"
+    meta = {"from": from_ver, "to": ver, "effects": list(effects),
+            "project_stamp": (legacy_stamp.read_text(encoding="utf-8").strip()
+                              if legacy_stamp.is_file() else None)}
     prev = ETX.read_pending(target)
     snap = ETX.own_snapshot(target, prev.get("backup")) if prev.get("backup") else None
     try:
@@ -1146,6 +1153,13 @@ def _run_rollback(tree: ProjectTree, apply: bool) -> int:
         tree.bind_lock(lock)
         failed = ETX.restore(target, snap, tree=tree)
         if not failed:
+            if not storage.active(target) and ETX.version_text(man.get("project_stamp")):
+                try:
+                    _write_if_changed(tree, f"{storage.META}/{storage.STAMP}",
+                                      man["project_stamp"].strip() + "\n")
+                except OSError as e:
+                    failed.append(f"{storage.META}/{storage.STAMP}: {e}")
+        if not failed:
             ETX.clear_pending(target, tree=tree)
     finally:
         lock.release()
@@ -1388,7 +1402,7 @@ def _git_repo_state(target: Path) -> dict:
     err = p.stderr.decode("utf-8", "replace").strip()
     if p.returncode == 0 and p.stdout.strip() == b"true":
         return {"state": "repo", "detail": ""}
-    if p.returncode == 0 or "not a git repository" in err:
+    if p.returncode == 0 or "not a git repository" in err or "не найден git репозиторий" in err:
         # bare-репозиторий (work tree нет) или каталог вне git: индекса проекта нет.
         return {"state": "none", "detail": err}
     return {"state": "unknown", "detail": err[:300] or f"rc={p.returncode}"}
@@ -1823,8 +1837,17 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
     except BoundaryError as e:
         if activated:
             raise
+        # No exact Git worktree: the move cannot be admitted, but the engine
+        # update itself is safe on the old layout. Keep the old paths and say so.
         _deferred(e)
-        return 7
+        entries = []
+        deferred = True
+    else:
+        deferred = False
+    rp = relayout_plan(target)
+    moving = bool(rp["moves"] or rp["drop"] or rp["clash"])
+    if moving:
+        print_relayout(rp)
     hook = tree.check_git_config() and tree.check_file(".git/hooks/pre-commit")
     kb_shard = _kb_backfill_path(tree)
     ignored = load_ignore(target)
@@ -1877,7 +1900,12 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
         # Another updater may have completed between planning and locking.
         if storage_status.has_stamp(tree) != activated or _checked_project_version(tree, activated) != pv:
             raise BoundaryError(storage.local_rel(storage.STAMP), "проект изменился при ожидании замка, повторите update")
-        entries, git = _storage_preflight(tree, activated)
+        entries, git = (([], None) if deferred else _storage_preflight(tree, activated))
+        rp = relayout_plan(target)
+        failed_relayout = relayout_moves(target, rp) if (rp["moves"] or rp["drop"] or rp["clash"]) else []
+        # Rewrites run after the moves: a project skill that just left
+        # `.opencode/skills/` must be fixed at its new home.
+        rewrites = relayout_rewrites(target)
         budget = None
         if git is not None:
             migration.check_destinations(tree, [storage_status.ATTEMPT], git)
@@ -1901,11 +1929,32 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
                 _record_refusal(tree, failure)
                 _deferred(failure)
             return rc
+        if rp["drop"] or rp["clash"]:
+            failed_relayout += relayout_cleanup(target, rp)
+        for line in failed_relayout:
+            print(f"   ⚠️ не вышло: {line}")
+        local = clean_local_state(tree.root)
+        if local["remaining"]:
+            print("⛔ Локальные файлы остались в индексе git: "
+                  + ", ".join(map(ascii, local["remaining"])), file=sys.stderr)
+            return 7
+        if not local["checked"]:
+            print(f"⛔ Индекс git не проверен: {local['detail']}; обновление не подтверждено",
+                  file=sys.stderr)
+            return 7
+        if local["removed"]:
+            print(f"   Локальные файлы сняты с учёта git ({len(local['removed'])}; на диске сохранены)")
+            warning = untrack_warning(local["removed"])
+            if warning:
+                print(warning)
         if budget is not None:
             _finish_storage_migration(tree, entries, budget)
         elif tree.has_git:
             _warn_tracked(_tracked_fixed_paths(migration.GitFiles.read(tree, ".gitignore")))
-        stamp_version(tree, kv, activate=not activated, budget=budget)
+        if deferred:
+            _write_if_changed(tree, f"{storage.META}/{storage.STAMP}", kv + "\n")
+        else:
+            stamp_version(tree, kv, activate=not activated, budget=budget)
         if budget is not None:
             print("Новые пути включены. Старые файлы оставлены.")
         print(f"\n✅ Применено: {len(dirs)} папок, {len(engine) + len(shared)} изменений файлов. Версия → {kv}")
@@ -1965,13 +2014,15 @@ def _apply_full_update(tree, dirs, pv, kv, engine, gone, shared, retired, rewrit
     other_retired = [r for r in retired if r not in gone]
     if engine or gone:
         if ETX.read_pending(target):
-            print("⚠️  Продолжаю оборванное обновление движка. Откат: `update --rollback`.")
+            print("⚠️  Прошлое обновление оборвалось на середине; продолжаю движок. Откат: `update --rollback`.")
         effects = [c.path for c in shared] + other_retired + ["схема папок, правила Git и конфиг проекта"]
         done = apply_engine(target, engine, gone, kv, pv, effects, tree=tree)
         if not done["ok"]:
             print(f"⛔ Движок не обновлён ({done['stage']}):", file=sys.stderr)
             for line in done["problems"][:20]:
                 print(f"   - {line}", file=sys.stderr)
+            if done["restored"]:
+                print("   файлы возвращены из снимка", file=sys.stderr)
             return 6 if done["stage"] == "write" else 5
     _apply_project_files(tree, shared, other_retired, rewrites)
     _apply_schema(tree, dirs)

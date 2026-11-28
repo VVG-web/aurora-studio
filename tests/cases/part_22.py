@@ -54,8 +54,8 @@ def _legacy(tmp: Path) -> Path:
 
 @test
 def test_update_moves_the_engine_out_of_the_opencode_harness(tmp: Path):
-    """Переезд: движок — в `.aurora/`, данные движка — туда же, журнал — в meta, навыки
-    проекта — в `.claude/skills/`, свои скрипты — в `Scripts/`, копии кита убраны, файлы
+    """Переезд: движок — в `.aurora/`, данные движка — туда же, журнал ждёт миграции хранилища,
+    навыки проекта — в `.claude/skills/`, свои скрипты — в `Scripts/`, копии кита убраны, файлы
     OpenCode остались, пути в файлах проекта поправлены."""
     U = _u()
     restore = set_home(tmp / "home")
@@ -65,24 +65,27 @@ def test_update_moves_the_engine_out_of_the_opencode_harness(tmp: Path):
         moves = dict(rp["moves"])
         assert moves[".opencode/scripts/ph5_build.py"] == "Scripts/ph5_build.py"
         assert moves[".opencode/skills/jira-export-Test"] == ".claude/skills/jira-export-Test"
-        assert moves[".opencode/run_log.md"] == "AuroraKnowledgeDB/meta/run_log.md"
+        assert ".opencode/run_log.md" not in moves, "журнал движка теперь переезжает миграцией хранилища"
+        assert ".opencode/run_log.md" in rp["keep"], rp["keep"]
         assert moves[".opencode/update_ignore.txt"] == "aurora.update_ignore.txt"
         assert moves[".opencode/state/last_route.json"] == ".aurora/state/last_route.json"
         assert ".opencode/scripts/kb_verify.py" in rp["drop"], "остаток кита принят за скрипт проекта"
         assert ".opencode/skills/aurora-vault" in rp["drop"], "навык кита переехал в навыки проекта"
-        assert set(rp["keep"]) == {".opencode/package.json", ".opencode/node_modules"}, rp["keep"]
+        assert set(rp["keep"]) == {".opencode/package.json", ".opencode/node_modules", ".opencode/run_log.md"}, rp["keep"]
         assert U.run(root, apply=True) == 0
         assert (root / ".aurora/scripts/aurora_update.py").is_file(), "движок не встал в .aurora/"
         assert (root / ".aurora/state/last_route.json").is_file() and (root / ".aurora/runs/20261001-r1").is_dir()
         assert (root / "Scripts/ph5_build.py").is_file(), "свой скрипт проекта потерян"
-        assert (root / "AuroraKnowledgeDB/meta/run_log.md").is_file()
+        assert not (root / ".aurora/state/run_log.md").exists(), "новый путь включён без git"
+        assert (root / ".opencode/run_log.md").is_file(), "журнал потерян при отложенном переносе"
         skill = (root / ".claude/skills/jira-export-Test/SKILL.md").read_text(encoding="utf-8")
         assert ".aurora/scripts/jira_export.py" in skill, "путь в навыке проекта не поправлен"
         ui = (root / "aurora.update_ignore.txt").read_text(encoding="utf-8")
         assert ".claude/skills/jira-export-Test/SKILL.md" in ui and ".opencode" not in ui
         assert ".aurora/scripts/ctx_pack.py" in (root / "Prompts/мой.md").read_text(encoding="utf-8")
         left = sorted(p.name for p in (root / ".opencode").iterdir())
-        assert left == ["node_modules", "package.json"], f"в .opencode осталось чужое движку: {left}"
+        assert left == ["node_modules", "package.json", "run_log.md"], \
+            f"в .opencode осталось чужое движку: {left}"
         gi = (root / ".gitignore").read_text(encoding="utf-8").splitlines()
         assert ".aurora/" in gi and ".opencode/" in gi and "!.claude/skills/" in gi
         # повторный прогон: переезжать нечего

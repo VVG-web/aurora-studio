@@ -273,7 +273,7 @@ def test_update_write_failure_returns_the_engine_from_the_snapshot(tmp: Path):
     код 6, метка снята; повторное обновление после устранения сбоя проходит."""
     AU, T = _au(), _txn()
     restore = set_home(tmp / "home")
-    real_write = AU._write_engine_file
+    real_write = AU.ProjectTree.write
     try:
         root = _aged(tmp)
         assert _apply(AU, root)[0] == 0
@@ -284,22 +284,22 @@ def test_update_write_failure_returns_the_engine_from_the_snapshot(tmp: Path):
         stale = {p.relative_to(root).as_posix(): p.read_bytes() for p in (root / ".aurora").rglob("*") if p.is_file()}
         seen = []
 
-        def flaky(dst, text):
-            seen.append(dst.name)
+        def flaky(self, rel, data, **kw):
+            seen.append(Path(rel).name)
             if len(seen) == 3:
                 raise OSError(28, "диск полон (проверка)")
-            return real_write(dst, text)
-        AU._write_engine_file = flaky
+            return real_write(self, rel, data, **kw)
+        AU.ProjectTree.write = flaky
         rc, out, err = _apply(AU, root)
         assert rc == 6 and "файлы возвращены из снимка" in err and "диск полон" in err, (rc, err[-500:])
         now = {p.relative_to(root).as_posix(): p.read_bytes() for p in (root / ".aurora").rglob("*") if p.is_file()}
         assert now == stale, sorted(k for k in set(now) | set(stale) if now.get(k) != stale.get(k))[:6]
         assert T.pending(root) == {}
-        AU._write_engine_file = real_write
+        AU.ProjectTree.write = real_write
         assert _apply(AU, root)[0] == 0
         assert (root / ".aurora/scripts/kb_lint.py").read_bytes() == old[".aurora/scripts/kb_lint.py"]
     finally:
-        AU._write_engine_file = real_write
+        AU.ProjectTree.write = real_write
         restore()
 
 
@@ -310,7 +310,7 @@ def test_interrupted_update_is_visible_and_rollback_returns_the_previous_engine(
     AU, T = _au(), _txn()
     import aurora_common as AC
     restore = set_home(tmp / "home")
-    real_write = AU._write_engine_file
+    real_write = AU.ProjectTree.write
     try:
         root = _aged(tmp)
         assert _apply(AU, root)[0] == 0
@@ -324,19 +324,19 @@ def test_interrupted_update_is_visible_and_rollback_returns_the_previous_engine(
                   if p.is_file() and "state" not in p.relative_to(root).parts}
         calls = []
 
-        def die(dst, text):
-            calls.append(dst.name)
+        def die(self, rel, data, **kw):
+            calls.append(Path(rel).name)
             if len(calls) == 5:
                 raise KeyboardInterrupt
-            return real_write(dst, text)
-        AU._write_engine_file = die
+            return real_write(self, rel, data, **kw)
+        AU.ProjectTree.write = die
         try:
             _apply(AU, root)
         except KeyboardInterrupt:
             pass
         else:
             raise AssertionError("обрыв не сработал")
-        AU._write_engine_file = real_write
+        AU.ProjectTree.write = real_write
         assert T.pending(root)["to"] == kit, "оборванное обновление не оставило метки"
         st = AC.engine_status(root, kit, AC.kit_engine_api(KIT))
         assert st["status"] == "partial" and st["blocks"], st
@@ -360,7 +360,7 @@ def test_interrupted_update_is_visible_and_rollback_returns_the_previous_engine(
         mixed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
         assert not mixed, f"откат оставил смешанный движок: {mixed[:6]}"
     finally:
-        AU._write_engine_file = real_write
+        AU.ProjectTree.write = real_write
         restore()
 
 
