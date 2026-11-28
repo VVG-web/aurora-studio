@@ -103,6 +103,10 @@ def _tree(root: Path) -> dict:
         rel = p.relative_to(root).as_posix()
         if ".git/" in rel + "/" or "__pycache__" in rel or rel.endswith(".pyc") or not p.is_file():
             continue
+        # The migration attempt carries pid and wall-clock time: it is a run record,
+        # not project state, so two clean runs never hash alike.
+        if rel == ".aurora/state/storage-migration.json":
+            continue
         out[rel] = hashlib.sha1(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     return out
 
