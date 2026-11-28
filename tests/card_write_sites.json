@@ -643,12 +643,6 @@
    "calls": 3,
    "git": "none"
   },
-  "scripts/aurora_update.py:_write_engine_file": {
-   "kind": "other",
-   "reason": "файл копии движка на этой машине: служебный файл вне базы",
-   "calls": 2,
-   "git": "local"
-  },
   "scripts/aurora_update.py:engine_prepare": {
    "kind": "other",
    "reason": "подготовка копии движка на этой машине: служебные файлы вне базы",
