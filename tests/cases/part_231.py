@@ -412,7 +412,10 @@ def test_pipeline_does_not_start_work_with_zero_working_budget(tmp: Path):
     call.assert_not_called()
     assert not res["ok"] and res["status"] == "error", res
     assert res["error"]["code"] == "deadline" and res["answer"] == "" and res["steps"] == [], res
-    assert [(event["kind"], event.get("error")) for event in events] == [("error", "deadline")], events
+    assert [(event["kind"], event.get("error")) for event in events] == [
+        ("state_ready", None), ("error", "deadline")], events
+    assert [event["state_id"] for event in events] == [state.id, state.id], events
+    assert events[-1]["resumable"] is True, events
     assert state.plan_path.is_file() and state.manifest_path.is_file(), res
     assert not state.answer_path.exists(), res
     saved = state.state()

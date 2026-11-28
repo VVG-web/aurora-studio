@@ -274,7 +274,8 @@ function askReport(lines, question){
   const head = lines.findIndex(line => /^# Ответ базы(?:\s|$)/.test(line));
   const questionAt = head + 2;
   const questionEnd = questionAt + question.split("\n").length;
-  const framed = head >= 0 && lines[questionAt]?.startsWith("**Вопрос:**") && lines[questionEnd] === "";
+  const questionHeader = "**Вопрос:**";  // данные движка: маркер отчёта CLI, не надпись в панели
+  const framed = head >= 0 && lines[questionAt]?.startsWith(questionHeader) && lines[questionEnd] === "";
   const start = framed ? questionEnd + 1 : head + 1;
   let end = lines.length;
   const tail = end - (/^Уточнить, не теряя контекст: `agent:ask --thread /.test(lines[end - 1] || "") ? 2 : 1);
