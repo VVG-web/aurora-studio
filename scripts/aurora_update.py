@@ -1992,22 +1992,26 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
             failed_relayout += relayout_cleanup(target, rp)
         for line in failed_relayout:
             print(f"   ⚠️ не вышло: {line}")
-        local = clean_local_state(tree.root)
-        if local["remaining"]:
-            print("⛔ Локальные файлы остались в индексе git: "
-                  + ", ".join(map(ascii, local["remaining"])), file=sys.stderr)
-            return 7
-        if not local["checked"]:
-            print(f"⛔ Локальные пути не проверены: {local['detail']}; обновление не подтверждено")
-            return 7
-        if local["removed"]:
-            print(f"   Локальные файлы сняты с учёта git ({len(local['removed'])}; на диске сохранены)")
-            warning = untrack_warning(local["removed"])
-            if warning:
-                print(warning)
         if budget is not None:
             _finish_storage_migration(tree, entries, budget)
-        elif tree.has_git:
+        elif not deferred:
+            # Only an already activated project may clean its index here. During
+            # storage migration the legacy sources are tracked on purpose: the
+            # migration warns about them and leaves git visibility intact.
+            local = clean_local_state(tree.root)
+            if local["remaining"]:
+                print("⛔ Локальные файлы остались в индексе git: "
+                      + ", ".join(map(ascii, local["remaining"])), file=sys.stderr)
+                return 7
+            if not local["checked"]:
+                print(f"⛔ Локальные пути не проверены: {local['detail']}; обновление не подтверждено")
+                return 7
+            if local["removed"]:
+                print(f"   Локальные файлы сняты с учёта git ({len(local['removed'])}; на диске сохранены)")
+                warning = untrack_warning(local["removed"])
+                if warning:
+                    print(warning)
+        if budget is None and not deferred and tree.has_git:
             git = migration.GitFiles.read(tree, ".gitignore")
             _warn_tracked(sorted({*_tracked_fixed_paths(git), *tracked_but_ignored(target)}))
         if deferred:
