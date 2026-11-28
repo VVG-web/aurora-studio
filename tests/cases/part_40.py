@@ -289,7 +289,10 @@ def test_lifecycle_update_from_past_releases_n_to_n_plus_k(tmp: Path):
         assert _stamp(root) == "1.157.1", _stamp(root)
         _update(KIT, root)
         _assert_engine_is_current(root)
-        engine = lambda r: {k: v for k, v in _tree(r).items() if k.startswith(".aurora/")}  # noqa: E731
+        # `.aurora/state/` holds install reports and migration proofs: they name the
+        # project path and hashes of those reports, so two clones never match there.
+        engine = lambda r: {k: v for k, v in _tree(r).items()  # noqa: E731
+                            if k.startswith(".aurora/") and not k.startswith(".aurora/state/")}
         assert engine(root) == engine(final["v1.140.0"]), "цепочка через 1.157.1 дала иной движок, чем прямое обновление"
 
 
