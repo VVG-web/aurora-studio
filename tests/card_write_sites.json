@@ -403,6 +403,12 @@
    "calls": 2,
    "git": "none"
   },
+  "scripts/ask_state.py:AskState.ensure_step": {
+   "kind": "other",
+   "reason": "локальный манифест «Спросить»: отмечает шаг, не записавший результат",
+   "calls": 1,
+   "git": "none"
+  },
   "scripts/ask_state.py:AskState.mark_plan_item": {
    "kind": "other",
    "reason": "состояние «Спросить»: статус пункта плана",
@@ -412,6 +418,12 @@
   "scripts/ask_state.py:AskState.mark_step": {
    "kind": "other",
    "reason": "состояние «Спросить»: манифест шага",
+   "calls": 1,
+   "git": "none"
+  },
+  "scripts/ask_state.py:AskState.record_late_qa": {
+   "kind": "other",
+   "reason": "локальный журнал «Спросить»: дописывает диагностическое событие поздней проверки",
    "calls": 1,
    "git": "none"
   },
