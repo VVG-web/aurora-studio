@@ -1861,6 +1861,8 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
     for rel in {*(c.path for c in changes), *(r for r, _ in rewrites)}:
         tree.check_file(rel)
     _report_changes(changes, retired, entries)
+    if catalog_pending(target, ignored, []):
+        print(f"\nКарточки базы — каталог типов будет пересобран: {CATALOG_REL}")
     engine = [(c.path, c.new_text) for c in changes if c.path.startswith(ENGINE + "/") and c.kind == "write"]
     gone = [r for r in retired if r.startswith(ENGINE + "/")]
     bad = check_engine_set(target, engine) if (engine or gone) else []
@@ -1939,7 +1941,7 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
                   + ", ".join(map(ascii, local["remaining"])), file=sys.stderr)
             return 7
         if not local["checked"]:
-            print(f"⛔ Индекс git не проверен: {local['detail']}; обновление не подтверждено",
+            print(f"⛔ Локальные пути не проверены: {local['detail']}; обновление не подтверждено",
                   file=sys.stderr)
             return 7
         if local["removed"]:

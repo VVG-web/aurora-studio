@@ -451,6 +451,12 @@
    "calls": 1,
    "git": "none"
   },
+  "scripts/aurora_common.py:_configure_bound_drivers": {
+   "kind": "other",
+   "reason": "привязки драйверов в приватной копии .git/config; карточки не пишет",
+   "calls": 1,
+   "git": "none"
+  },
   "scripts/aurora_common.py:_lock_break": {
    "kind": "other",
    "reason": "замок процесса: служебный файл-охрана",
@@ -637,40 +643,10 @@
    "calls": 1,
    "git": "shared"
   },
-  "scripts/aurora_update.py:_run": {
-   "kind": "other",
-   "reason": "доставка файлов кита в проект; карточки базы не пишет",
-   "calls": 3,
-   "git": "none"
-  },
-  "scripts/aurora_update.py:engine_prepare": {
-   "kind": "other",
-   "reason": "подготовка копии движка на этой машине: служебные файлы вне базы",
-   "calls": 1,
-   "git": "local"
-  },
   "scripts/aurora_update.py:relayout_moves": {
    "kind": "other",
    "reason": "доставка файлов кита в проект: вне базы знаний",
    "calls": 2,
-   "git": "none"
-  },
-  "scripts/aurora_update.py:relayout_rewrite": {
-   "kind": "other",
-   "reason": "перекладка файлов проекта при обновлении движка (пути в конфигах), не карточки",
-   "calls": 1,
-   "git": "none"
-  },
-  "scripts/aurora_update.py:stamp_engine": {
-   "kind": "other",
-   "reason": "метка версии копии движка: служебный файл вне базы",
-   "calls": 1,
-   "git": "local"
-  },
-  "scripts/aurora_update.py:stamp_version": {
-   "kind": "other",
-   "reason": "доставка файлов кита в проект: вне базы знаний",
-   "calls": 1,
    "git": "none"
   },
   "scripts/bot_coach.py:save": {
@@ -925,12 +901,6 @@
    "calls": 1,
    "git": "local"
   },
-  "scripts/engine_txn.py:restore": {
-   "kind": "other",
-   "reason": "откат файлов движка (.aurora/) из снимка; карточек не касается",
-   "calls": 1,
-   "git": "none"
-  },
   "scripts/engine_txn.py:snapshot": {
    "kind": "other",
    "reason": "снимок файлов движка проекта в ~/.aurora/engine-backups/; карточек не касается",
@@ -1030,24 +1000,6 @@
   "scripts/ingest_config.py:save": {
    "kind": "other",
    "reason": "раздел ingest: в aurora.config.yaml (настройки извлечения из вложений): конфиг, не карточка",
-   "calls": 1,
-   "git": "none"
-  },
-  "scripts/install_aurora.py:Installer.copy_file": {
-   "kind": "other",
-   "reason": "установка проекта: файлы вне базы знаний",
-   "calls": 1,
-   "git": "none"
-  },
-  "scripts/install_aurora.py:Installer.install_launchers": {
-   "kind": "other",
-   "reason": "установка проекта: файлы вне базы знаний",
-   "calls": 1,
-   "git": "none"
-  },
-  "scripts/install_aurora.py:Installer.write": {
-   "kind": "other",
-   "reason": "установка проекта: файлы вне базы знаний",
    "calls": 1,
    "git": "none"
   },
@@ -1354,7 +1306,7 @@
   "scripts/local_paths.py:_write_atomic": {
    "kind": "other",
    "reason": "запасная атомарная запись правил .gitignore, когда в aurora_common нет общего хелпера",
-   "calls": 3,
+   "calls": 1,
    "git": "shared"
   },
   "scripts/local_paths.py:_write_rules": {
@@ -1536,6 +1488,12 @@
    "git": "none",
    "reason": "состояние «Продуктивности»: план, манифест, попытки и отчёт в Workspaces, не карточка",
    "calls": 2
+  },
+  "scripts/project_tree.py:ProjectTree.write": {
+   "kind": "other",
+   "reason": "атомарная запись проверенного дерева проекта: движок и служебные файлы, не карточки",
+   "calls": 2,
+   "git": "local"
   },
   "scripts/publish_doc.py:write_stamped": {
    "kind": "other",
