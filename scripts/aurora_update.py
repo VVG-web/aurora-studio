@@ -1384,7 +1384,7 @@ def untrack_runlog(target: Path, rel: str = RUNLOG_REL) -> bool:
     return bool(lp and lp.enforce_index(target, within=rel)["removed"])
 
 
-def clean_local_state(target: Path) -> dict:
+def clean_local_state(target: Path, *, untrack: bool = True) -> dict:
     """Устаревший отдельный API снятия с учёта, не этап `update`.
 
     Возвращает `{removed, remaining, checked, detail}`. Обновление сохраняет
@@ -1399,6 +1399,10 @@ def clean_local_state(target: Path) -> dict:
         # объявлять нельзя, иначе обновление скажет «готово» при неубранном журнале.
         return {"removed": [], "remaining": [], "checked": False,
                 "detail": state["detail"] or "состояние git не определено"}
+    if not untrack:
+        # A storage migration keeps its tracked legacy sources: they are inputs,
+        # not artifacts to hide. Only the git state itself is checked here.
+        return {"removed": [], "remaining": [], "checked": True, "detail": ""}
     lp = _lp()
     if lp is not None:
         return lp.enforce_index(target)
@@ -1993,11 +1997,22 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
         for line in failed_relayout:
             print(f"   ⚠️ не вышло: {line}")
         if budget is not None:
+            local = clean_local_state(target, untrack=False)
+            if not local["checked"]:
+                print(f"⛔ Локальные пути не проверены: {local['detail']}; обновление не подтверждено")
+                return 7
+            lp = _lp()
+            removed = []
+            if lp is not None:
+                # Launchers and the version stamp are artifacts, not migration
+                # sources: hiding them from git is safe even before the move.
+                for rel in sorted({*_fixed_paths(), f"{storage.META}/{storage.STAMP}",
+                                   storage.local_rel(storage.STAMP)}):
+                    removed += lp.untrack_local(target, within=rel)
+            if removed:
+                print(f"   Локальные файлы сняты с учёта git ({len(removed)}; на диске сохранены)")
             _finish_storage_migration(tree, entries, budget)
         elif not deferred:
-            # Only an already activated project may clean its index here. During
-            # storage migration the legacy sources are tracked on purpose: the
-            # migration warns about them and leaves git visibility intact.
             local = clean_local_state(tree.root)
             if local["remaining"]:
                 print("⛔ Локальные файлы остались в индексе git: "
