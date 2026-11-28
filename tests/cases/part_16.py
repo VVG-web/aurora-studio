@@ -82,6 +82,7 @@ CRAWLED = (
     "/api/task/options", "/api/task/doc", "/api/publish/tree", "/api/runtime",
 )
 NOT_CRAWLED = {
+    "/api/storage/migration": "состояние переноса локальных путей: фазы, причины и пути на языке движка",
     "/api/ping": "ответ — слово «ok», не текст",
     "/api/ask/state": "состояние вопроса: план, шаги и модели на языке движка; "
                       "данные проекта, а не страница панели",
