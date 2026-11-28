@@ -1719,6 +1719,8 @@ def _report_changes(changes: list, retired: list, entries: list) -> None:
             print(f"{label}: {len(rows)}")
             for c in rows:
                 print(f"  {ascii(c.path)} [{c.note}]")
+            if kind == "seed-write" and any(c.note == "общий шаблон кита заменён" for c in rows):
+                print("   ⚠️ Свои правки в них потеряются: файл заменяется версией кита.")
     if retired:
         print("Выведены из движка: " + ", ".join(map(ascii, retired)))
     if entries:
@@ -1838,7 +1840,7 @@ def _run(tree: ProjectTree, apply: bool, structure_only: bool, allow_downgrade: 
     guides = FG.plan(target, KIT)
     print_guides(guides)
     for rel in outside_mirror_dirs(target):
-        print(f"⚠️  Путь зеркала вне проекта, папка не создана: {ascii(rel)}")
+        print(f"⚠️  Путь зеркала вне проекта — папка не создана: {rel}")
     if structure_only:
         return _structure_update(tree, dirs, guides, apply)
     _check_engine_paths(tree, engine_targets())
@@ -1849,9 +1851,13 @@ def _run(tree: ProjectTree, apply: bool, structure_only: bool, allow_downgrade: 
     st = engine_status(target, kv, kit_engine_api(KIT))
     if st["status"] == "ahead" or st["stamp_ahead"]:
         why = st["reason"] if st["status"] == "ahead" else st["stamp_reason"]
-        print(f"⚠️  {why}. Для осознанного понижения нужен --allow-downgrade.", file=sys.stderr)
         if apply and not allow_downgrade:
+            print(f"⛔ {why}. Для осознанного понижения нужен --allow-downgrade.", file=sys.stderr)
             return 4
+        if apply:
+            print(f"Понижение разрешено: {why}.")
+        else:
+            print(f"⚠️  {why}. --apply откажет без `--allow-downgrade`.")
     return _full_update(tree, dirs, pv, kv, apply, activated=active)
 
 
@@ -2077,6 +2083,9 @@ def _apply_full_update(tree, dirs, pv, kv, engine, gone, shared, retired, rewrit
         refresh_hooks(target, tree=tree)
     backfill_kb_updated(target, tree=tree, rel=kb_shard)
     install_attributes(tree)
+    # The launcher rule keeps its own standalone writer; install_attributes already
+    # merged it, so this call finds nothing and only proves the rule is present.
+    refresh_gitattributes(target)
     configure_merge_driver_common(target, tree=tree)
     stamp_engine(target, kv, tree=tree)
     seal_engine(target, kv, tree=tree)
