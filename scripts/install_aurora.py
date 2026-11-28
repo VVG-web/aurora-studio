@@ -817,6 +817,11 @@ created: {TODAY}
         for rel in (".gitignore", ".gitattributes"):
             tree.check_file(rel)
         tree.check_git_config()
+        if not self.dry_run:
+            tree.ensure_root()
+        # Rules first: an interrupted install must still leave the project
+        # protected from local files entering git.
+        self.install_gitignore()
         self._planning = True
         try:
             self._install_files()
@@ -829,9 +834,6 @@ created: {TODAY}
             files = GitFiles.read(tree, paths[0])
             for rel in paths:
                 files.destination(rel)
-        if not self.dry_run:
-            tree.ensure_root()
-        self.install_gitignore()
         if not self.dry_run and tree.has_git:
             check_destinations(tree, paths)
         self._install_files()

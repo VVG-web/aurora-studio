@@ -11525,9 +11525,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _cached_project(self, project: str) -> bool:
         # Prefer the local session's roster. The general cache can be narrowed by a scoped request.
-        projects = getattr(self.server, "storage_projects", None)
+        server = getattr(self, "server", None)
+        projects = getattr(server, "storage_projects", None)
         if projects is None:
-            projects = getattr(self.server, "seen_projects", ())
+            projects = getattr(server, "seen_projects", ())
         return bool(project and projects and project in projects)
 
     def _known_storage_project(self, project: str) -> bool:

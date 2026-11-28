@@ -1268,8 +1268,8 @@ def test_graph_export_types_links_and_finds_themes(tmp: Path):
         part = sc.split(tag, 1)[1].split("\n[", 1)[0]
         assert part.index("kb:trust") < part.index("kb:graph-export"), f"{tag}: выгрузка до доверия"
     # выгрузки — производная на мегабайты: в git им не место, правило доезжает до проектов
-    inst = (SCRIPTS / "install_aurora.py").read_text(encoding="utf-8")
-    assert "AuroraKnowledgeDB/meta/graphify/" in inst, "выгрузки графа уйдут в историю проекта"
+    ps = (SCRIPTS / "project_storage.py").read_text(encoding="utf-8")
+    assert "AuroraKnowledgeDB/meta/graphify/" in ps, "выгрузки графа уйдут в историю проекта"
     kbg = (SCRIPTS / "kb_graph.py").read_text(encoding="utf-8")
     assert "graph_page(" in kbg and "GA.to_cypher(" in kbg, \
         "страница графа или выгрузка для Neo4j не подключены"
