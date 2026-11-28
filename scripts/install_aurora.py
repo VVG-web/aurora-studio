@@ -357,15 +357,21 @@ class Installer:
 
     def ensure_dir(self, rel: str):
         delivery_path(rel)
-        exists = self._tree.check_dir(rel)
+        if self._tree is None:
+            with ProjectTree(self.target) as tree:
+                return self._ensure_dir(tree, rel)
+        return self._ensure_dir(self._tree, rel)
+
+    def _ensure_dir(self, tree, rel: str):
+        exists = tree.check_dir(rel)
         if self._planning:
-            self._tree.check_file(f"{rel}/.gitkeep")
+            tree.check_file(f"{rel}/.gitkeep")
         elif exists:
             self.log(f"  exists: {rel}/")
         elif self.dry_run:
             self.log(f"  would mkdir: {rel}/")
         else:
-            self._tree.mkdir(rel)
+            tree.mkdir(rel)
             self.write(f"{rel}/.gitkeep", "", overwrite=False)
 
     def ensure_dirs(self):
