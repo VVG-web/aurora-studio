@@ -68,7 +68,11 @@ LOOK_ALIKE = 0.93
 
 from aurora_common import TODAY  # noqa: E402 — дата в UTC, одна на движок
 from aurora_common import safe_walk  # noqa: E402 — обход без ссылок за пределы проекта
-from project_storage import relative as storage_rel  # noqa: E402
+try:
+    from project_storage import relative as storage_rel  # noqa: E402
+except ModuleNotFoundError:  # a partially updated engine still builds the graph
+    def storage_rel(_project, name: str) -> str:
+        return f"AuroraKnowledgeDB/meta/{name}"
 
 # «US-4.4.2», «US 4.4.2», «us_4.4.2», «AC-3.6.19»: разделитель не значим, регистр тоже.
 STORY_RE = re.compile(r"\b(US|AC)[ ._-]?(\d+(?:\.\d+)+)", re.I)
