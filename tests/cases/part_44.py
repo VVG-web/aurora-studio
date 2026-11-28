@@ -1195,13 +1195,14 @@ function gate(){ let release; const p = new Promise(r => { release = r; }); retu
                   get innerHTML(){ return ""; }, querySelectorAll(){ return this.items; }};
     dom["#askBody"] = body;
     $q("#askText").value = "что в базе?"; $q("#askMode").value = "m";
+    $q("#askPipeline").checked = true;  // Проверяем успешный отчёт старого раннера без ASK_EVENT.
     let jobGate = gate();
     const c = baseCtx("ask", (p) => {
       if (p.startsWith("/api/run")) return {job: "j1"};
       if (p.startsWith("/api/job")) return jobGate.p.then(() => ({lines: [
         "# Ответ базы", "", "**Вопрос:** что в базе?", "", "## Ответ из [[карточек]]", "", "```text",
         "Разговор: пример внутри кода", "```", "", "---", "", "_Карточек в контексте: 1 · модель: fixture_",
-        "", "Разговор: `x/t1.md`"], next: 1, done: true}));
+        "", "Разговор: `x/t1.md`"], next: 1, done: true, rc: 0}));
       if (p.startsWith("/api/ask/threads")) return {threads: []};
       if (p.startsWith("/api/agent")) return {error: "нет"};
       return {};
@@ -1210,13 +1211,13 @@ function gate(){ let release; const p = new Promise(r => { release = r; }); retu
     ns.ask.mount(c);
     S.view = "ask";
     await ns.ask.refresh(c);                 // как при открытии: разговор «привязывается» к проекту
-    $q("#askGo").onclick(); await tick();
+    const sending = $q("#askGo").onclick(); await tick();
     check(body.items.length === 1, "ask: карточка вопроса легла в разговор");
     S.view = "other";
     const h0 = apiCount(c, "/api/ask/threads");
     await dispatchModules("data");
     check(apiCount(c, "/api/ask/threads") === h0, "ask скрыт: «data» не читает историю");
-    jobGate.release(); await tick();
+    jobGate.release(); await sending;
     check(body.items[0].a === "## Ответ из [[карточек]]\n\n```text\nРазговор: пример внутри кода\n```",
           "ask: скрытый раздел сохранил оригинал без служебной шапки и хвоста: " + body.items[0].a);
     const resets = body.resets;

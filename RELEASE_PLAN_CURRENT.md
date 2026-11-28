@@ -846,3 +846,9 @@ ROUTES, ASSEMBLE-MODE, `--frozen`, `released_versions` и
 выпуск. Описание: `CHANGELOG.md`. Проверки: `part_270`-`part_275`,
 `--only=word`, `--only=docx`, `--only=kinds`, `card_write_sites --check`,
 `kit_i18n`, `kit_commands`, `compileall`, `check_release`, полный suite и CI.
+
+## 85. Релиз 1.231.21
+
+Текущая запись в `VERSION` и `CHANGELOG.md`: Markdown в ответах «Спросить» и
+защита изменений в индексе Git при записи. Миграция хранилища v9 в этот
+выпуск не входит, она продолжается в `1.231.22`. Выпуск ждёт зелёного CI.
