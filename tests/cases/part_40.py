@@ -444,11 +444,21 @@ class _Fault:
             return real_atomic(path, data, **kw)
 
         aurora_fs.write_atomic = write_atomic
+        import project_tree
+        self._pt, self._pt_write = project_tree, project_tree.ProjectTree.write
+        real_pt = self._pt_write
+
+        def tree_write(tree, rel, data, **kw):
+            fault._tick(tree.root / rel, None)
+            return real_pt(tree, rel, data, **kw)
+
+        project_tree.ProjectTree.write = tree_write
         return self
 
     def __exit__(self, *exc):
         for n, f in self._saved.items():
             setattr(Path, n, f)
+        self._pt.ProjectTree.write = self._pt_write
         self._fs.write_atomic = self._fs_write
         return False
 
