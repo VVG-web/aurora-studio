@@ -26,7 +26,15 @@ def lexical_root(root) -> Path:
     path = Path(root).expanduser()
     if os.name == "nt" and path.drive and not path.is_absolute():
         raise BoundaryError(path, "путь относительно текущего каталога диска неоднозначен")
-    return path if path.is_absolute() else Path.cwd() / path
+    path = path if path.is_absolute() else Path.cwd() / path
+    # A prefix such as macOS /var or a symlinked home is not the project itself:
+    # resolve it once so a real project under it is reachable. The last component
+    # stays lexical, so a symlinked project root is still refused.
+    try:
+        parent = path.parent.resolve()
+    except OSError:
+        return path
+    return parent / path.name
 
 
 def parts_of(rel: str) -> list[str]:
