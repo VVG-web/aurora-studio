@@ -824,16 +824,18 @@ created: {TODAY}
         tree.check_git_config()
         if not self.dry_run:
             tree.ensure_root()
-        # Plan first (read-only): a symlinked service folder must stop the install
-        # before `.gitignore` and `.gitattributes` are written.
+        # A symlinked service folder must stop the install before `.gitignore`
+        # and `.gitattributes` are written, but the rules still precede the
+        # first real file write (an interrupted install stays protected).
+        for rel in TRUST_DIRS:
+            tree.check_dir(rel)
+            tree.check_file(f"{rel}/.gitkeep")
+        self.install_gitignore()
         self._planning = True
         try:
             self._install_files()
         finally:
             self._planning = False
-        # Rules first: an interrupted install must still leave the project
-        # protected from local files entering git.
-        self.install_gitignore()
         paths = [self.report_rel] if tree.check_file(self.report_rel) is None else []
         if self._fresh:
             paths.append(stamp)
