@@ -811,7 +811,8 @@ def test_gitignore_keeps_bytes_mode_and_never_writes_through_a_symlink(tmp: Path
     data = ignore.read_bytes()
     assert data.startswith(mine), f"конец чужого файла изменён: {data[:60]!r}"
     assert b"AuroraKnowledgeDB/meta/run_log.md" in data, "правила кита не дописаны"
-    assert stat.S_IMODE(ignore.stat().st_mode) == 0o640, "права чужого .gitignore изменены"
+    if os.name != "nt":
+        assert stat.S_IMODE(ignore.stat().st_mode) == 0o640, "права чужого .gitignore изменены"
 
     # Симлинк: правила не дописываются в файл за пределами проекта.
     ext = tmp / "outside.gitignore"

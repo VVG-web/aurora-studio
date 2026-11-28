@@ -1007,6 +1007,11 @@ def _engine_prepare(tree: ProjectTree, apply: bool, res: dict) -> dict:
     _check_engine_paths(tree, [p for p in engine_targets() if not _symlink_path(target, p)])
     res["ok"] = True
     res["ignored"] = _git_ignored(target, KIT_POINTER)
+    if (target / ENGINE / "scripts").is_symlink():
+        # The whole script tree is shared: building the rest of the engine would
+        # mix a local copy with someone else's code and write a misleading lock.
+        res.update(ok=False, reason="unsafe_path", applied=False)
+        return res
     pointer_writable = not _ignored(KIT_POINTER, ignore) and not _symlink_path(target, KIT_POINTER)
     mark_writable = (not _ignored(ENGINE_MARK, ignore)
                      and not _symlink_path(target, ENGINE_MARK))
@@ -1885,6 +1890,10 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
         install_ignore(tree)
     try:
         entries, _ = _storage_preflight(tree, activated)
+    except migration.AdmissionError:
+        # A destination with no attested source is a safety refusal, not a
+        # missing Git worktree: do not update the engine around it.
+        raise
     except BoundaryError as e:
         if activated:
             raise
@@ -1965,6 +1974,7 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
             raise BoundaryError(storage.local_rel(storage.STAMP), "проект изменился при ожидании замка, повторите update")
         entries, git = (([], None) if deferred else _storage_preflight(tree, activated))
         rp = relayout_plan(target)
+        tree.release_cached_dirs()
         failed_relayout = relayout_moves(target, rp) if (rp["moves"] or rp["drop"] or rp["clash"]) else []
         # Rewrites run after the moves: a project skill that just left
         # `.opencode/skills/` must be fixed at its new home.
@@ -1993,6 +2003,7 @@ def _full_update(tree: ProjectTree, dirs: list[str], pv: str, kv: str, apply: bo
                 _deferred(failure)
             return rc
         if rp["drop"] or rp["clash"]:
+            tree.release_cached_dirs()
             failed_relayout += relayout_cleanup(target, rp)
         for line in failed_relayout:
             print(f"   ⚠️ не вышло: {line}")
