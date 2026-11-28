@@ -598,12 +598,9 @@ def test_gitignore_that_is_not_utf8_keeps_the_user_rules(tmp: Path):
 
 @test
 def test_user_negation_does_not_return_local_paths_to_the_commit(tmp: Path):
-    """(p) B-2: `!AuroraKnowledgeDB/meta/run_log.md` после блока не обходит правила.
+    """Отрицание правила для нового журнала блокирует коммит, не меняя HEAD и индекс.
 
-    `ensure_gitignore` видел текст правила и считал его установленным, а `untrack_local` не
-    видел новый файл в индексе; `add` добавлял журнал благодаря отрицанию. После `add`
-    проверяется фактический индекс по политике реестра, а doctor называет правило перекрытым,
-    а не «правил нет».
+    Doctor отличает перекрытое правило от отсутствующего и объясняет отказ.
     """
     import agent_runner as AR
     import git_sync as GS
@@ -617,7 +614,9 @@ def test_user_negation_does_not_return_local_paths_to_the_commit(tmp: Path):
             f.write(f"!{log_rel}\n")
         (repo / "Cards").mkdir()
         (repo / "Cards/a.md").write_text("old\n", encoding="utf-8")
-        _commit(repo, "init")
+        head = _commit(repo, "init")
+        index = repo / ".git/index"
+        before_index = index.read_bytes()
         log = repo / log_rel
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text("local-new\n", encoding="utf-8")
@@ -625,20 +624,17 @@ def test_user_negation_does_not_return_local_paths_to_the_commit(tmp: Path):
         if kind == "checkpoint":
             (repo / "Cards/a.md").write_text("human\n", encoding="utf-8")
             res = AR.checkpoint(str(repo), "задача", True)
-            assert res["ok"], (kind, res)
         elif kind == "git_sync":
             (repo / "Cards/a.md").write_text("human\n", encoding="utf-8")
             res = GS.commit(str(repo))
-            assert res["ok"], (kind, res)
         else:
             card = repo / "AuroraKnowledgeDB/Concepts/x.md"
             card.parent.mkdir(parents=True, exist_ok=True)
             card.write_text("---\ntype: concept\n---\n# X\n", encoding="utf-8")
             res = AR.commit_result(str(repo), "agent:distill", "заход", True)
-            assert res["ok"], (kind, res)
-
-        committed = _names(repo)
-        assert log_rel not in committed, (kind, "журнал уехал в коммит", committed)
+        assert res["ok"] is False and log_rel in str(res), (kind, res)
+        assert _git(repo, "rev-parse", "HEAD").stdout.strip() == head, kind
+        assert index.read_bytes() == before_index, (kind, "защита изменила индекс")
         assert not _git(repo, "ls-files", "--", log_rel).stdout.strip(), \
             (kind, "журнал остался в индексе")
         assert log.read_text(encoding="utf-8") == "local-new\n", (kind, "файл на диске тронут")
@@ -726,19 +722,28 @@ def test_findings_keeps_clean_and_names_every_unchecked_reason(tmp: Path):
         lp._git = real_git
     assert got["checked"] is False and got["detail"] == lp.REASONS["check_ignore_failed"], got
 
-    # `enforce_index` читает индекс до очистки; отказ второго чтения — тот же отказ проверки.
-    calls = {"n": 0}
+    # Чистый индекс не надо перечитывать. Только отслеживаемый локальный файл
+    # запускает очистку, а отказ чтения её результата не публикует новый индекс.
+    journal = no_probe / "AuroraKnowledgeDB/meta/run_log.md"
+    journal.parent.mkdir(parents=True)
+    journal.write_text("local\n", encoding="utf-8")
+    _git(no_probe, "add", "-f", "--", journal.relative_to(no_probe).as_posix())
+    _git(no_probe, "commit", "-qm", "track local journal")
+    index = no_probe / ".git/index"
+    before_index = index.read_bytes()
 
-    def reread_once(base, *args, **kw):
-        calls["n"] += 1
-        return real_entries(base) if calls["n"] == 1 else None
+    def fail_after_cleanup(base, *args, **kw):
+        entries = real_entries(base, *args, **kw)
+        return entries if entries is not None and lp.policy_hits(entries) else None
 
-    lp._index_entries = reread_once
+    lp._index_entries = fail_after_cleanup
     try:
         got = lp.enforce_index(no_probe)
     finally:
         lp._index_entries = real_entries
     assert got["checked"] is False and got["detail"] == lp.REASONS["index_not_reread"], got
+    assert got["removed"] == [] and index.read_bytes() == before_index, got
+    assert journal.read_text(encoding="utf-8") == "local\n"
 
 
 @test
@@ -819,7 +824,8 @@ def test_gitignore_keeps_bytes_mode_and_never_writes_through_a_symlink(tmp: Path
     data = ignore.read_bytes()
     assert data.startswith(mine), f"конец чужого файла изменён: {data[:60]!r}"
     assert b"AuroraKnowledgeDB/meta/run_log.md" in data, "правила кита не дописаны"
-    assert stat.S_IMODE(ignore.stat().st_mode) == 0o640, "права чужого .gitignore изменены"
+    if os.name != "nt":
+        assert stat.S_IMODE(ignore.stat().st_mode) == 0o640, "права чужого .gitignore изменены"
 
     # Симлинк: правила не дописываются в файл за пределами проекта.
     ext = tmp / "outside.gitignore"

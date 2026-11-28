@@ -1330,7 +1330,7 @@ def _git_repo_state(target: Path) -> dict:
     err = p.stderr.decode("utf-8", "replace").strip()
     if p.returncode == 0 and p.stdout.strip() == b"true":
         return {"state": "repo", "detail": ""}
-    if p.returncode == 0 or "not a git repository" in err:
+    if p.returncode == 0 or "not a git repository" in err or "не найден git репозиторий" in err:
         # bare-репозиторий (work tree нет) или каталог вне git: индекса проекта нет.
         return {"state": "none", "detail": err}
     return {"state": "unknown", "detail": err[:300] or f"rc={p.returncode}"}
