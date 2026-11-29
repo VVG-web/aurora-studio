@@ -328,13 +328,7 @@ def args_of(impl: str) -> str:
     if not script.endswith(".py") or not os.path.isfile(path):
         _ARGS[impl] = ""
         return ""
-    try:
-        out = subprocess.run([_PYTHON or os.environ.get("AURORA_PYTHON") or sys.executable, path, "--help"],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             timeout=5, stdin=subprocess.DEVNULL).stdout
-    except Exception:
-        _ARGS[impl] = ""
-        return ""
+    out = help_text(impl)
     if "usage:" not in out:      # скрипт без argparse — позиционных аргументов не знаем
         _ARGS[impl] = ""
         return ""
