@@ -77,7 +77,8 @@ ENGINE_DIRS = [
 TRUST_DIRS = _schema_dirs() + ENGINE_DIRS
 
 
-# The fallback remains available when an old project holds aurora_common in memory.
+# Правила .gitignore берутся из реестра `project_storage`; отдельный литерал
+# остаётся только для старой копии движка, где модуль реестра ещё не приехал.
 _LITERAL_GITIGNORE_BLOCK = storage.GITIGNORE_BLOCK
 
 
@@ -744,12 +745,18 @@ _Мета-вопросы:_
                             "entrypoint": "SKILL.md"}, indent=2, ensure_ascii=False) + "\n",
             )
 
-    def install_gitignore(self) -> None:
+    def install_gitignore(self) -> bool:
         self.log("== .gitignore ==")
         if self.dry_run:
             self.log("  would update: .gitignore")
-            return
-        report = install_ignore(self._tree)
+            return True
+        try:
+            report = install_ignore(self._tree)
+        except BoundaryError as e:
+            # Чужой файл или ссылку не трогаем и служебных файлов не создаём: проект без
+            # правил выглядел бы установленным, а локальные пути уехали бы первым `add -A`.
+            self.log(f"  ⛔ .gitignore: {e} — установка остановлена")
+            return False
         added = report["added"]
         self.log(f"  appended: .gitignore ({len(added)} правил)" if added
                  else "  skip (exists): .gitignore")
@@ -760,6 +767,7 @@ _Мета-вопросы:_
         from aurora_common import configure_merge_driver as common
         if common(self.target, tree=self._tree):
             self.log("  configured: merge driver for manifest.json")
+        return True
 
     @property
     def report_rel(self) -> str:
@@ -830,7 +838,8 @@ created: {TODAY}
         for rel in TRUST_DIRS:
             tree.check_dir(rel)
             tree.check_file(f"{rel}/.gitkeep")
-        self.install_gitignore()
+        if not self.install_gitignore():
+            raise BoundaryError(".gitignore", "правила .gitignore не записаны; служебные файлы и каталоги проекта не создавались")
         self._planning = True
         try:
             self._install_files()

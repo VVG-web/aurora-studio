@@ -689,7 +689,7 @@ def stamp_engine(target: Path, ver: str, *, tree: ProjectTree) -> None:
     """Метка копии движка: с какой версией кита совпадает `.aurora/` на этой машине.
 
     Не переключает хранилище: метка говорит только о копии скриптов на компьютере."""
-    if (target / ENGINE).is_dir() and _linkless(target, ENGINE_MARK) and not _ignored(ENGINE_MARK, load_ignore(target)):
+    if (target / ENGINE).is_dir() and not _symlink_path(target, ENGINE_MARK) and not _ignored(ENGINE_MARK, load_ignore(target)):
         _write_if_changed(tree, ENGINE_MARK, ver + "\n")
 
 
@@ -736,16 +736,6 @@ def mark_version(target: Path) -> str:
 def copy_version(target: Path) -> str:
     """Версия движка в `.aurora/` для показа: метка копии, а нет её — штамп проекта (`aurora_version.txt`)."""
     return mark_version(target) or _read_version(Path(storage.path(target, storage.STAMP)))
-
-
-def _linkless(target: Path, rel: str) -> bool:
-    """Путь от корня проекта без ссылок на каждом уровне: через ссылку подготовка не пишет и не удаляет."""
-    p = target
-    for part in Path(rel).parts:
-        p = p / part
-        if p.is_symlink():
-            return False
-    return True
 
 
 def _witness_differs(target: Path, ignore: list) -> bool:
@@ -939,7 +929,7 @@ def apply_engine(target: Path, items: list, gone: list, ver: str, from_ver: str,
 
 def seal_engine(target: Path, ver: str, *, tree: ProjectTree) -> None:
     """Конец обновления движка: `engine.lock.json` с хешами нынешних файлов и снятая метка `update.pending`."""
-    if (target / ENGINE).is_dir() and _linkless(target, ETX.LOCK_FILE) and not _ignored(ETX.LOCK_FILE, load_ignore(target)):
+    if (target / ENGINE).is_dir() and not _symlink_path(target, ETX.LOCK_FILE) and not _ignored(ETX.LOCK_FILE, load_ignore(target)):
         ETX.write_lock(target, KIT, ver, [p for p in engine_targets() if (target / p).is_file()], tree=tree)
     ETX.clear_pending(target, tree=tree)
 
@@ -1390,10 +1380,14 @@ def untrack_runlog(target: Path, rel: str = RUNLOG_REL) -> bool:
 
 
 def clean_local_state(target: Path, *, untrack: bool = True) -> dict:
-    """Устаревший отдельный API снятия с учёта, не этап `update`.
+    """Проверить локальные пути и, если разрешено, снять их с индекса.
 
-    Возвращает `{removed, remaining, checked, detail}`. Обновление сохраняет
-    индекс, проверяя HEAD и stage через `storage_migration`.
+    `untrack=False` нужен первому переходу v9: прежние файлы остаются входными
+    данными миграции и не должны исчезать из индекса до штампа. Во всех
+    остальных случаях `untrack_local` возвращает `[]` и когда снимать нечего, и
+    когда индекс не читается. Обновлению нужно различать эти состояния: иначе
+    «локальных файлов снято: 0» звучит как успех, а doctor остаётся красным.
+    Причина отказа — текст реестра, если он есть.
     """
     state = _git_repo_state(target)
     if state["state"] == "none":
