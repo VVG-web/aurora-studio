@@ -313,7 +313,9 @@ def test_storage_v6_loss_of_worktree_binding_defers_activation(tmp: Path):
         mark_text = "unreadable"
     assert ["binding-lost"] in sv.events, (
         "updater did not reach the equal-byte comparison probe",
-        [e[0] for e in sv.events][-30:], mark_text)
+        cp.returncode, cp.stdout[-800:], cp.stderr[-800:],
+        [e[0] for e in sv.events][-30:], mark_text,
+        no_file(project, STAMP), no_file(project, ".git"))
     assert no_file(project, ".git"), "updater replaced the lost Git binding"
     detached = sv.tmp / "DetachedFixtureGit"
     assert sv.git(sv.tmp, "--git-dir", detached, "--work-tree", project, "ls-files", "-z", "--stage").stdout == before

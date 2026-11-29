@@ -67,8 +67,14 @@ run() { # $1 = имя, дальше — команда по словам (без
 
 echo "check.sh: репозиторий $ROOT"
 if [ ! -f .aurora/structure_dirs.txt ]; then
-  echo "  не проект Aurora Studio (.aurora/structure_dirs.txt не найден) — проверок нет, выход 0"
-  exit 0
+  msg="  не проект Aurora Studio (.aurora/structure_dirs.txt не найден) — проверок нет"
+  if [ "$LIST" = "1" ]; then
+    echo "$msg"
+    exit 0
+  fi
+  echo "$msg" >&2
+  echo "check.sh: это не установленный проект, проверкам нечего запускать" >&2
+  exit 2
 fi
 
 run "готовность проекта"  python3 "$S/aurora_doctor.py"

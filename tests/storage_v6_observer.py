@@ -370,7 +370,19 @@ def _after_comparison_input():
     if kit:
         sys.path.insert(0, str(Path(kit) / "scripts"))
         try:
-            from storage_migration import pair_digests
+            from storage_migration import pair_digests, verified_baseline
+
+            def watched_baseline(tree, entries, budget, git):
+                nonlocal fired
+                _emit("baseline-seen", len(entries))
+                if (not fired and _in_comparison_window(kit, expected_engine)
+                        and any(_same_path(tree.root / entry.source, source)
+                                and _same_path(tree.root / entry.destination, dest)
+                                for entry in entries)):
+                    fired = True
+                    (_ROOT / ".git").rename(_ROOT.parent / "DetachedFixtureGit")
+                    _emit("binding-lost")
+                return verified_baseline(tree, entries, budget, git)
 
             def watched_pair(tree, entry, budget, **kwargs):
                 nonlocal fired
@@ -386,6 +398,7 @@ def _after_comparison_input():
 
             import storage_migration
             storage_migration.pair_digests = watched_pair
+            storage_migration.verified_baseline = watched_baseline
         finally:
             sys.path.pop(0)
 
