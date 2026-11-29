@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 class FileReads:
     def __init__(self, roots, timed_paths=()):
         self.roots = [Path(root) for root in roots]
+        self.root_keys = [os.path.normcase(os.path.abspath(os.fspath(root))) for root in self.roots]
         self.timed = set(timed_paths)
         self.opens = set()
         self.listings = []
@@ -60,11 +61,26 @@ class FileReads:
                 self.expired = True
         return label
 
+    def _project_listing(self, target):
+        """Only listings inside the selected projects are product reads.
+
+        Python's import machinery lists its own directories (on Windows `ctypes` is
+        imported lazily). Counting those made the Windows UI check fail before the
+        handler touched the project.
+        """
+        if not isinstance(target, (str, bytes, os.PathLike)):
+            return None
+        key = os.path.normcase(os.path.abspath(os.fsdecode(target)))
+        if any(key == root or key.startswith(root + os.sep) for root in self.root_keys):
+            return key
+        return None
+
     def _audit(self, event, args):
         if not self.active:
             return
         if event in ("os.listdir", "os.scandir"):
-            self.listings.append(str(args[0]))
+            if self._project_listing(args[0]) is not None:
+                self.listings.append(str(args[0]))
         elif event == "subprocess.Popen":
             self.commands.append(os.fsdecode(args[0]))
         elif (event == "open" and not args[2] & (os.O_WRONLY | getattr(os, "O_DIRECTORY", 0))
