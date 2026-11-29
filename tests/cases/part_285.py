@@ -306,7 +306,14 @@ def test_storage_v6_loss_of_worktree_binding_defers_activation(tmp: Path):
     old_stamp = (project / OLD_STAMP).read_bytes()
     cp = sv.update(project, rc=None, watch={"lose_binding": True})
     sv.assert_candidate_updater()
-    assert ["binding-lost"] in sv.events, "updater did not reach the equal-byte comparison probe"
+    mark = project / ".aurora/engine_version.txt"
+    try:
+        mark_text = mark.read_text(encoding="utf-8", errors="replace") if mark.is_file() else None
+    except OSError:
+        mark_text = "unreadable"
+    assert ["binding-lost"] in sv.events, (
+        "updater did not reach the equal-byte comparison probe",
+        [e[0] for e in sv.events][-30:], mark_text)
     assert no_file(project, ".git"), "updater replaced the lost Git binding"
     detached = sv.tmp / "DetachedFixtureGit"
     assert sv.git(sv.tmp, "--git-dir", detached, "--work-tree", project, "ls-files", "-z", "--stage").stdout == before

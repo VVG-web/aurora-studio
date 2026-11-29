@@ -486,6 +486,49 @@ def _expire_at_payload_read():
         setattr(time, name, clock(getattr(time, name), name.endswith("_ns")))
 
 
+def _watch_project_tree():
+    """Catch the first `.aurora` write even when WindowsFiles uses native calls.
+
+    The audit hook sees Python `open`/`mkdir`/`rename`; NTFS writes go through
+    `ProjectTree.write`, which is the one Python choke point on every platform.
+    """
+    import importlib.abc
+    from importlib.machinery import PathFinder
+
+    class Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != "project_tree":
+                return None
+            try:
+                sys.meta_path.remove(self)
+            except ValueError:
+                pass
+            spec = PathFinder.find_spec(fullname, path)
+            if spec is None or spec.loader is None:
+                return None
+            execute = spec.loader.exec_module
+
+            def watched_execute(module):
+                execute(module)
+                tree = getattr(module, "ProjectTree", None)
+                if tree is None or getattr(tree, "_aurora_first_write_watch", False):
+                    return
+                write = tree.write
+
+                def watched_write(self, rel, *args, **kwargs):
+                    if not _IGNORE_SEEN and str(rel).startswith(".aurora"):
+                        _check_ignore()
+                    return write(self, rel, *args, **kwargs)
+
+                tree.write = watched_write
+                tree._aurora_first_write_watch = True
+
+            spec.loader.exec_module = watched_execute
+            return spec
+
+    sys.meta_path.insert(0, Finder())
+
+
 if _WATCH.get("lock_metadata"):
     _mock_lock_metadata()
 if _WATCH.get("file_identity"):
@@ -501,4 +544,6 @@ if _WATCH.get("notice"):
     _observe_output(sys.stderr)
 if _WATCH.get("expire_comparison"):
     _expire_at_payload_read()
+if _WATCH.get("ignore"):
+    _watch_project_tree()
 sys.addaudithook(_audit)

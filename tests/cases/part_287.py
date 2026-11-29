@@ -191,7 +191,10 @@ def _comparison(sv, project, other, receipt, **inputs):
     assert git_snapshot(sv, project) == before, "explicit comparison changed HEAD or index"
     _passive(data, project)
     requests = [x for x in data["traces"] if x["phase"] == "compare"]
-    assert len(requests) == 1, f"explicit comparison did not reach a unique handler: {requests}"
+    assert len(requests) == 1, (
+        f"explicit comparison did not reach a unique handler: {requests}; "
+        f"clicked={data.get('clicked')!r}; errors={data.get('errors')!r}; "
+        f"text={data['result']['text']!r}")
     reply = requests[0]
     assert (reply["method"], reply["path"]) == ("POST", f"{STATUS_API}/compare"), reply
     assert json.loads(reply["body"]) == {"project": str(project), "protocol": 1}, reply

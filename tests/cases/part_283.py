@@ -187,7 +187,8 @@ def test_storage_v6_fresh_install_writes_local_state_and_cache_before_git_add(tm
     put(project, ".gitignore", USER_IGNORE)
     sv.new(project, watch={"root": str(project), "ignore": True})
     first_writes = [e[1] for e in sv.events if e[0] == "ignore-before-write"]
-    assert first_writes and all(codes == [0, 0, 0] for codes in first_writes), first_writes
+    assert first_writes and all(codes == [0, 0, 0] for codes in first_writes), (
+        first_writes, [e[0] for e in sv.events][:30])
     assert set(USER_IGNORE.decode().splitlines()) <= set((project / ".gitignore").read_text(encoding="utf-8").splitlines())
 
     shared = _shared_files(project)
