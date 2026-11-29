@@ -256,6 +256,18 @@ def test_installer_lays_the_project_check_wall_and_update_delivers_it(tmp: Path)
             cp = subprocess.run([bash, str(script), *args], capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=60)
             assert cp.returncode == 0 and want in cp.stdout, (args, cp.returncode, cp.stdout[-300:], cp.stderr[-300:])
+        # Вне установленного проекта обычный запуск не выдаёт успех за отсутствие проверок.
+        outside = tmp / "p3" / "Scripts"
+        outside.mkdir(parents=True)
+        outside_script = outside / "check.sh"
+        shutil.copy2(KIT / "templates/scripts/check.sh", outside_script)
+        outside_script.chmod(0o755)
+        cp = subprocess.run([bash, str(outside_script)], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=60)
+        assert cp.returncode == 2 and "не проект" in cp.stderr, (cp.returncode, cp.stdout, cp.stderr)
+        cp = subprocess.run([bash, str(outside_script), "--list"], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=60)
+        assert cp.returncode == 0 and "не проект" in cp.stdout, (cp.returncode, cp.stdout, cp.stderr)
 
 
 @test
