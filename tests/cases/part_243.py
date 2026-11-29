@@ -1281,7 +1281,7 @@ def _qa_record(run):
 
 
 def _qa_events(state, kind):
-    return [row for line in state.events_path.read_text().splitlines()
+    return [row for line in state.events_path.read_text(encoding="utf-8").splitlines()
             if (row := json.loads(line))["kind"] == kind]
 
 
@@ -1510,7 +1510,7 @@ def test_qa_deadline_cancel_vetoes_each_following_call_and_delivery(tmp: Path):
         assert not run.res["ok"] and run.res["answer"] == "" and not run.state.answer_path.exists(), run.res
         assert not any(e["kind"] == "done" for e in run.events), run.events
         if stop_at != "planner":
-            assert "Готовый факт" in run.state.step_path("s1").read_text()
+            assert "Готовый факт" in run.state.step_path("s1").read_text(encoding="utf-8")
         assert any(event.get("cancelled_before") == before for kind in ("cancel", "cancel_checkpoint")
                    for event in _qa_events(run.state, kind)), run.res
 
