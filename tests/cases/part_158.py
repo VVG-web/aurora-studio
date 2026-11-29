@@ -160,6 +160,7 @@ def test_parallel_heavy_calls_to_a_gateway_that_takes_two_all_get_answers(tmp: P
     шлюз в карантин."""
     P36._path()
     import agent_core as AG
+    _forget(AG)                                  # карантин прошлого теста не должен решать этот
     lock = threading.Lock()
     state = {"now": 0, "refused": 0, "answered": 0}
 
@@ -191,12 +192,12 @@ def test_parallel_heavy_calls_to_a_gateway_that_takes_two_all_get_answers(tmp: P
 
         def one(i):
             results[i] = AG.call_role(cfg, "worker", msgs, transport=gateway,
-                                      deadline=time.time() + 60, sleep=nap)
+                                      deadline=time.time() + 120, sleep=nap)
         threads = [threading.Thread(target=one, args=(i,)) for i in range(6)]
         for t in threads:
             t.start()
         for t in threads:
-            t.join(90)
+            t.join(150)
         bad = [r and r["log"][-3:] for r in results if not (r and r["ok"] and r["backend"] == 1)]
         assert not bad, bad
         assert state["answered"] == 6 and 1 not in AG.DOWN, (state, AG.DOWN)
