@@ -328,7 +328,21 @@ jobs:
         with:
           node-version: "24"
       - name: Install pandoc
-        run: choco install pandoc -y --no-progress
+        shell: pwsh
+        run: |
+          for ($i = 1; $i -le 3; $i++) {
+            choco install pandoc -y --no-progress
+            if (Get-Command pandoc -ErrorAction SilentlyContinue) { break }
+            Write-Host "pandoc is not available yet; retry $i"
+            Start-Sleep -Seconds 10
+          }
+          if (-not (Get-Command pandoc -ErrorAction SilentlyContinue)) {
+            $fallback = "C:\Program Files\Pandoc"
+            if (-not (Test-Path "$fallback\pandoc.exe")) { throw "pandoc is not installed" }
+            $fallback | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:PATH = "$fallback;$env:PATH"
+          }
+          pandoc --version
       - name: Engine dependencies
         run: python -m pip install --quiet -r requirements.txt -c .github/requirements-ci.txt
       - name: Smoke (source-scan invariants)
@@ -365,7 +379,21 @@ jobs:
         with:
           node-version: "24"
       - name: Install pandoc
-        run: choco install pandoc -y --no-progress
+        shell: pwsh
+        run: |
+          for ($i = 1; $i -le 3; $i++) {
+            choco install pandoc -y --no-progress
+            if (Get-Command pandoc -ErrorAction SilentlyContinue) { break }
+            Write-Host "pandoc is not available yet; retry $i"
+            Start-Sleep -Seconds 10
+          }
+          if (-not (Get-Command pandoc -ErrorAction SilentlyContinue)) {
+            $fallback = "C:\Program Files\Pandoc"
+            if (-not (Test-Path "$fallback\pandoc.exe")) { throw "pandoc is not installed" }
+            $fallback | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:PATH = "$fallback;$env:PATH"
+          }
+          pandoc --version
       - name: Engine dependencies
         run: python -m pip install --quiet -r requirements.txt -c .github/requirements-ci.txt
       - name: Smoke (source-scan invariants)
