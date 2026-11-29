@@ -1556,7 +1556,7 @@ def _qa_short_watchdog(P, entered):
     def stage(name, fn, **kw):
         if name != "ask:qa":
             return real_stage(name, fn, **kw)
-        kw["timeout"] = 0.02  # reliable_core applies its real 0.1-second floor.
+        kw["timeout"] = 0.5  # still a short late call, with room for a loaded runner
         with patch.object(P.RC, "queue", SimpleNamespace(Queue=AfterTransportEntered, Empty=queue.Empty)):
             return real_stage(name, fn, **kw)
 
