@@ -27,6 +27,7 @@ _NEW_LOG = ".aurora/state/run_log.md"
 _IGNORE_SEEN = False
 _STATE_PUBLICATIONS = set()
 _NOTICES = []
+_FD_PATHS: dict[int, Path] = {}
 _WRITE = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 
 
@@ -130,7 +131,15 @@ def _same_bytes(left, right):
     return left.is_file() and right.is_file() and left.read_bytes() == right.read_bytes()
 
 
+def _same_path(left, right) -> bool:
+    return os.path.normcase(os.path.realpath(os.fspath(left))) == \
+        os.path.normcase(os.path.realpath(os.fspath(right)))
+
+
 def _file_for_fd(fd, paths):
+    known = _FD_PATHS.get(fd)
+    if known is not None:
+        return next((path for path in paths if _same_path(path, known)), None)
     value = os.fstat(fd)
     return next((path for path in paths if path.is_file() and os.path.samestat(path.stat(), value)), None)
 
@@ -295,6 +304,30 @@ def _after_comparison_input():
     paths = source, dest = _ROOT / _OLD_LOG, _ROOT / _NEW_LOG
     read_bytes, read_fd = Path.read_bytes, os.read
     kit = _WATCH.get("kit")
+    if kit:
+        # NTFS descriptors need not expose a usable os.fstat inode. Map every
+        # ProjectTree open to its path, so the two equal inputs stay distinct.
+        sys.path.insert(0, str(Path(kit) / "scripts"))
+        try:
+            from project_tree import ProjectTree
+
+            open_file = ProjectTree.open_file
+
+            def watched_open(self, rel, flags):
+                fd = open_file(self, rel, flags)
+                _FD_PATHS[fd] = Path(self.root) / rel
+                return fd
+
+            ProjectTree.open_file = watched_open
+        finally:
+            sys.path.pop(0)
+        close = os.close
+
+        def close_fd(fd):
+            _FD_PATHS.pop(fd, None)
+            return close(fd)
+
+        os.close = close_fd
     expected_engine = _text(Path(kit) / "VERSION") if kit else None
     observed = {}
     fired = False
