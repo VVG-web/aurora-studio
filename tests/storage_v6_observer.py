@@ -319,6 +319,21 @@ def _after_comparison_input():
                 return fd
 
             ProjectTree.open_file = watched_open
+            if os.name == "nt":
+                from project_tree_windows import WindowsFiles
+
+                native_open = WindowsFiles.open_file
+
+                def watched_native(self, parent, name, flags, **kwargs):
+                    fd = native_open(self, parent, name, flags, **kwargs)
+                    try:
+                        full = self._path(self.crt.get_osfhandle(fd), 0)
+                        _FD_PATHS[fd] = Path(full.removeprefix("\\\\?\\"))
+                    except OSError:
+                        pass
+                    return fd
+
+                WindowsFiles.open_file = watched_native
         finally:
             sys.path.pop(0)
         close = os.close
@@ -352,6 +367,27 @@ def _after_comparison_input():
         after_read(path.absolute(), data)
         return data
 
+    if kit:
+        sys.path.insert(0, str(Path(kit) / "scripts"))
+        try:
+            from storage_migration import pair_digests
+
+            def watched_pair(tree, entry, budget, **kwargs):
+                nonlocal fired
+                result = pair_digests(tree, entry, budget, **kwargs)
+                if (not fired and _same_path(tree.root / entry.source, source)
+                        and _same_path(tree.root / entry.destination, dest)
+                        and result[0] == result[1]
+                        and _in_comparison_window(kit, expected_engine)):
+                    fired = True
+                    (_ROOT / ".git").rename(_ROOT.parent / "DetachedFixtureGit")
+                    _emit("binding-lost")
+                return result
+
+            import storage_migration
+            storage_migration.pair_digests = watched_pair
+        finally:
+            sys.path.pop(0)
 
     Path.read_bytes, os.read = path_read, _trace_fd_reads(read_fd, paths, after_read)
     _watch_fdopen(paths, after_read)
