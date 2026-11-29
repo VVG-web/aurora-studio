@@ -57,3 +57,13 @@ python3.13 -Bu tests/run_tests.py --only 'storage v9 unattested file identity' -
 ```
 
 Локальные журналы повторной проверки: `~/.jcode/scratch/aurora-0003-v9-ac-fix.r4I2GJNt/`. Изменения оставлены unstaged поверх неизменённого индекса `f3b36f99`, для передачи достаточно `git diff --binary -- tests/`. Сеть, VM, release, push, crash-тесты и полный гейт не запускались. Нативная Windows не проверялась. Субагенты не запускались.
+
+## Прогон 2026-11-29 после слияния с master
+
+Ветка `release/1.231.22` сведена с master коммитом `0511ade3`; версия поднята до `1.231.22`. Это не приёмка продукта: Windows ещё не зелёный, полный гейт и CI на итоговом SHA впереди.
+
+- Целевой набор `storage v` после слияния: `49/53`, два падения были таймаутами `kit_commands.py --md` по 120 с. Причина не в миграции: `args_of` заново запускал `--help` для каждой команды вместо кэша `help_text`. После `fix: reuse cached command help for positional args` оба теста проходят по отдельности: `storage v6 fresh install` 1/1, `storage v9 engine only` 1/1.
+- `part_279` 22/22, `part_280` 11/11 на том же дереве.
+- `storage v9 unattested file identity` проходит; прежняя запись о красном статусе относится к ревизии до исправления диагностики.
+- Windows: CI `46199298439` на `93d086fd` остаётся красным. Наблюдатель UI считал импорт `ctypes` чтением проекта; исправлено фильтром `listings` по корням выбранных проектов (`test: ignore interpreter imports in Windows UI probe`). Остальные Windows-причины (`fresh install` recent, `worktree binding`, старый тест панели) проверяются следующим прогоном CI.
+- Полный `tests/run_tests.py`, `kit_commands --check`, `kit_i18n --check`, `card_write_sites --check`, `compileall`, `check_release` и CI на Ubuntu, macOS и Windows ещё не завершены. До них AC2 не объявляется принятым.
