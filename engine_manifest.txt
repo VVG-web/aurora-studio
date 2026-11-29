@@ -163,6 +163,7 @@ scripts/usage_metrics.py  => .aurora/scripts/usage_metrics.py
 # один реестр локальных путей машины (0003): его лениво подключают install_aurora,
 # aurora_update, git_sync, agent_runner и doctor — без него они работают по встроенному
 # списку, поэтому файл приезжает раньше всех, кто им пользуется
+scripts/project_storage.py => .aurora/scripts/project_storage.py
 scripts/local_paths.py   => .aurora/scripts/local_paths.py
 scripts/git_sync.py      => .aurora/scripts/git_sync.py
 # код проекта (раздел «Код»): реестр репозиториев `code_repos:` и клоны в Code/ — `code:sync`, `code:status`
