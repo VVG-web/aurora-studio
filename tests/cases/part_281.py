@@ -161,7 +161,8 @@ def test_git_publish_rejects_a_nested_project_before_lock_or_transport(tmp: Path
         # An ordinary directory inside the same project uses its own Git root.
         subdir = parent / "projects/sibling"
         assert gs.push(subdir, do_commit=False, update_first=True)["ok"]
-        assert fetch.call_args.args[0] == push.call_args.args[0] == str(parent)
+        assert fetch.call_args.args[0] == push.call_args.args[0] == str(parent.resolve()), \
+            "transport did not use the canonical Git project root"
 
 
 @test

@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from cases.part_281 import JOURNAL, _block, _commit, _git, _init, _nested
@@ -599,3 +600,23 @@ def test_rc2_git_kit_update_noop_does_not_need_to_write_a_split_index(tmp: Path)
     before = split_state()
     cp = run("aurora_update.py", "--apply", cwd=repo, expect_rc=7)
     assert "split index" in cp.stdout and split_state() == before and not lock.exists(), cp.stdout
+
+
+@test
+def test_git_index_accepts_distinct_descriptor_ctime(tmp: Path):
+    """Windows reports change time via fstat and creation time via lstat."""
+    import local_paths as lp
+
+    repo = _project(tmp / "ctime")
+    (repo / CARD).write_text("new card\n", encoding="utf-8")
+    fstat = lp.os.fstat
+
+    def descriptor_stat(fd):
+        info = fstat(fd)
+        return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino, st_mode=info.st_mode,
+                               st_mtime_ns=info.st_mtime_ns, st_ctime_ns=info.st_ctime_ns + 1,
+                               st_size=info.st_size)
+
+    with patch.object(lp.os, "fstat", side_effect=descriptor_stat):
+        result = _public("panel", repo)
+    assert result["ok"] and _paths(repo) == [CARD], result
