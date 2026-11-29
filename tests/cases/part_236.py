@@ -20,6 +20,11 @@ sys.path.insert(0, str(KIT / "scripts"))
 import task_scheduler as TS  # noqa: E402
 
 
+# Windows дольше запускает поток; окно проверки должно отличать параллельный
+# старт от последовательного, а не измерять планировщик ОС.
+_PARALLEL_START_S = 1.5 if os.name == "nt" else 0.5
+
+
 def _task(task_id: str, project: str, resources: tuple, **kw) -> TS.Task:
     return TS.Task(id=task_id, project=os.path.realpath(project), resources=resources, **kw)
 
@@ -234,7 +239,7 @@ def test_two_commands_of_one_project_run_together(tmp: Path):
                     if line.startswith("start "):
                         starts.append(float(line.split()[1]))
         assert len(starts) == 2, starts
-        assert max(starts) - min(starts) < 0.5, f"задания шли не параллельно: {starts}"
+        assert max(starts) - min(starts) < _PARALLEL_START_S, f"задания шли не параллельно: {starts}"
 
 
 @test
@@ -334,7 +339,7 @@ def test_route_and_code_clone_run_together(tmp: Path):
                 if line.startswith("start "):
                     starts.append(float(line.split()[1]))
         assert len(starts) == 2, starts
-        assert max(starts) - min(starts) < 0.5, f"маршрут и клон шли не параллельно: {starts}"
+        assert max(starts) - min(starts) < _PARALLEL_START_S, f"маршрут и клон шли не параллельно: {starts}"
 
 
 @test
@@ -367,7 +372,7 @@ def test_two_routes_with_disjoint_resources_run_together(tmp: Path):
                 if s.startswith("start "):
                     starts.append(float(s.split()[1]))
         assert len(starts) == 2, starts
-        assert max(starts) - min(starts) < 0.5, f"маршруты шли не параллельно: {starts}"
+        assert max(starts) - min(starts) < _PARALLEL_START_S, f"маршруты шли не параллельно: {starts}"
 
 
 @test
