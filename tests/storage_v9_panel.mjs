@@ -9,6 +9,7 @@ const [front, back, python, probe, project, other, action, raw = '{}'] = process
 const inputs = JSON.parse(raw);
 const route = inputs.route || 'version';
 const traces = [];
+const errors = [];
 const messages = [];
 let phase = 'mount';
 
@@ -105,7 +106,13 @@ globalThis.fetch = async (path, opts = {}) => {
   const body = typeof opts.body === 'string' ? opts.body : (opts.body ? JSON.stringify(opts.body) : undefined);
   assert.ok(!/--apply|\/api\/kit\/update(?:\?|$)/.test(addr + (body || '')), 'preview must not apply');
   const limits = phase === 'compare' ? {expire: inputs.expire, byte_limit: inputs.byte_limit, seconds: inputs.seconds} : {};
-  const reply = backend({path: addr, method: opts.method, body, roster: options.roster, ...limits});
+  let reply;
+  try {
+    reply = backend({path: addr, method: opts.method, body, roster: options.roster, ...limits});
+  } catch (error) {
+    errors.push({phase, path: addr, method: opts.method || 'GET', body, error: String(error)});
+    throw error;
+  }
   traces.push({phase, path: addr, method: opts.method || 'GET', body, ...reply});
   return {status: reply.code, ok: reply.code < 400, json: async () => reply.data};
 };
@@ -185,12 +192,16 @@ for (const [id, {fn, keep, at, args}] of [...timers].sort((a, b) => a[1].at - b[
 }
 await settle();
 const polled = snapshot();
+let clicked = null;
 if (action === 'preview' || action === 'compare') {
   phase = action;
   const label = action === 'preview' ? /предпросмотр.{0,30}обновлен/i : /сверить|сравнить|проверить версии/i;
   const button = page.querySelectorAll('button').find(node => !('disabled' in node.attrs) && label.test(node.textContent));
   assert.ok(button?.onclick, `missing public ${action} action: ${polled.text}`);
+  clicked = {text: button.textContent, before: traces.length};
   await button.onclick({target: button, preventDefault() {}});
   await settle();
+  clicked.after = traces.length;
 }
-console.log(JSON.stringify({route, mounted, initial, polled, result: snapshot(), project: options.project.name, traces}));
+console.log(JSON.stringify({route, mounted, initial, polled, result: snapshot(), project: options.project.name,
+  traces, errors, clicked, messages}));
