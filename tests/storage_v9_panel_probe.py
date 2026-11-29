@@ -82,7 +82,11 @@ class FileReads:
             if self._project_listing(args[0]) is not None:
                 self.listings.append(str(args[0]))
         elif event == "subprocess.Popen":
-            self.commands.append(os.fsdecode(args[0]))
+            # Windows may report the executable as None until the process is
+            # resolved; fsdecode(None) aborted the real git probe.
+            executable = args[0]
+            self.commands.append(os.fsdecode(executable) if isinstance(
+                executable, (str, bytes, os.PathLike)) else "<unresolved>")
         elif (event == "open" and not args[2] & (os.O_WRONLY | getattr(os, "O_DIRECTORY", 0))
               or event == "mmap.__new__" and args[0] >= 0):
             self.observe(args[0])
