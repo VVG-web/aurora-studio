@@ -302,7 +302,7 @@ def test_storage_v6_loss_of_worktree_binding_defers_activation(tmp: Path):
     sv = Sandbox(tmp)
     project = sv.old_project()
     _seed_verified_copy(project)
-    before = sv.index(project)
+    index_before = (project / ".git/index").read_bytes()
     old_stamp = (project / OLD_STAMP).read_bytes()
     cp = sv.update(project, rc=None, watch={"lose_binding": True})
     sv.assert_candidate_updater()
@@ -315,10 +315,9 @@ def test_storage_v6_loss_of_worktree_binding_defers_activation(tmp: Path):
         "updater did not reach the equal-byte comparison probe",
         cp.returncode, cp.stdout[-800:], cp.stderr[-800:],
         [e[0] for e in sv.events][-30:], mark_text,
-        no_file(project, STAMP), no_file(project, ".git"))
-    assert no_file(project, ".git"), "updater replaced the lost Git binding"
-    detached = sv.tmp / "DetachedFixtureGit"
-    assert sv.git(sv.tmp, "--git-dir", detached, "--work-tree", project, "ls-files", "-z", "--stage").stdout == before
+        no_file(project, STAMP), no_file(project, ".git/HEAD"))
+    assert no_file(project, ".git/HEAD"), "updater restored the lost Git binding"
+    assert (project / ".git/index").read_bytes() == index_before, "updater changed the index after the binding was lost"
     assert_bytes(project, {RUNLOG: LEGACY_LOG, NEW_RUNLOG: LEGACY_LOG, STAMP: None, OLD_STAMP: old_stamp})
     refusal(cp)
 

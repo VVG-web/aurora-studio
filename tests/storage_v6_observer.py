@@ -36,6 +36,14 @@ def _emit(*data):
         stream.write(json.dumps(data) + "\n")
 
 
+def _lose_binding():
+    # Renaming `.git` fails on Windows while Git or a scanner holds the directory
+    # open. Losing HEAD is the same boundary from the updater's point of view and
+    # leaves the index in place, so the fixture stays a real worktree.
+    (_ROOT / ".git" / "HEAD").unlink(missing_ok=True)
+    _emit("binding-lost")
+
+
 def _path_at(path, fd, parent: Path, *, descendants=False):
     if not isinstance(path, (str, bytes)):
         return None
@@ -359,8 +367,7 @@ def _after_comparison_input():
         if not match():
             return
         fired = True
-        (_ROOT / ".git").rename(_ROOT.parent / "DetachedFixtureGit")
-        _emit("binding-lost")
+        _lose_binding()
 
     def path_read(path):
         data = read_bytes(path)
@@ -380,8 +387,7 @@ def _after_comparison_input():
                                 and _same_path(tree.root / entry.destination, dest)
                                 for entry in entries)):
                     fired = True
-                    (_ROOT / ".git").rename(_ROOT.parent / "DetachedFixtureGit")
-                    _emit("binding-lost")
+                    _lose_binding()
                 return verified_baseline(tree, entries, budget, git)
 
             def watched_pair(tree, entry, budget, **kwargs):
@@ -392,8 +398,7 @@ def _after_comparison_input():
                         and result[0] == result[1]
                         and _in_comparison_window(kit, expected_engine)):
                     fired = True
-                    (_ROOT / ".git").rename(_ROOT.parent / "DetachedFixtureGit")
-                    _emit("binding-lost")
+                    _lose_binding()
                 return result
 
             import storage_migration
