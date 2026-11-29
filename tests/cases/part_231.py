@@ -786,7 +786,7 @@ def test_p1_ring_trace_redaction_and_cache_projection(tmp: Path):
 
     cfg = _p1_cfg()
     backend = cfg["backends"][0]
-    backend.update(provider="https://example.com/path", key="unused-key-fixture", url="https://example.org",
+    backend.update(provider="https://hidden.example.com/path", key="unused-key-fixture", url="https://unused.example.com",
                    models={"worker": "TOKEN=hidden-value"})
     reply, _ = _p1_ring(cfg)
     trace = reply["ring_trace"]
