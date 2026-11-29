@@ -28,102 +28,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from project_storage import GITIGNORE_BLOCK
+
 # --------------------------------------------------------------- виды правил
 
 LOCAL_PATH = "local_path"     # явный файл: снимается с индекса и закрыт .gitignore
 LOCAL_DIR = "local_dir"       # явный каталог: снимается рекурсивно
 CLONE_GLOB = "clone_glob"     # шаблон с отрицаниями (`Code/*`): снимаются каталоги-клоны
 IGNORE_ONLY = "ignore_only"   # правило есть в .gitignore, индекс не трогаем
-
-# Сегодняшний блок правил — дословно. Правка списка локального — это правка RULES и
-# этого блока вместе: `validate()` сверяет, что у каждого снимаемого пути есть строка.
-GITIGNORE_BLOCK = """
-# Aurora / local
-.DS_Store
-.env
-.env.*
-!.env.aurora.local.example
-aurora.env.local
-.env.aurora.local
-.mcp.json
-__pycache__/
-*.pyc
-.ruff_cache/
-~$*
-*.log
-# Временный файл атомарной записи: остаётся только после убитого процесса
-*.aurora-tmp
-# Повреждённое состояние движка, отложенное в сторону (aurora_fs.read_state), — для разбора, не для git
-*.corrupt
-*.corrupt-[0-9]*
-
-# Движок Авроры — копия кита: `aurora.py update` ставит её из кита, версия записана в
-# AuroraKnowledgeDB/meta/aurora_version.txt. Внутри — и состояние, прогоны, вложения, кэш.
-.aurora/
-# Папки харнессов — агентов и редакторов — у каждого свои: настройки, планы, кэш. Общие
-# у проекта только навыки: `.claude/skills/` остаётся в git.
-.cursor/
-.opencode/
-.codex/
-.gemini/
-.windsurf/
-.claude/*
-!.claude/skills/
-
-# Служебное состояние инструментов. Правило Авроры: что закрыто .gitignore,
-# то допустимо вне схемы папок — doctor такие пути не считает нарушением.
-.sisyphus/
-node_modules/
-.venv/
-# Браузерные MCP-инструменты сбрасывают логи консоли и слепки страниц в текущую
-# рабочую папку. Открыли дашборд, стоя в корне проекта, — получили блокер doctor и
-# слепок чужой страницы в истории git.
-.playwright-mcp/
-.puppeteer/
-# Семантический индекс — производная от карточек: бинарь на мегабайты, меняется
-# целиком при смене модели и пересобирается за минуты (`kb:embed --apply`).
-AuroraKnowledgeDB/meta/embeddings.bin
-AuroraKnowledgeDB/meta/embeddings.json
-# Граф базы наружу (`kb:graph-export`, `kb:code-graph`) — производная: graph.json для
-# MCP-сервера графа, страница и скрипт Neo4j от graphify на мегабайты, пересобираются
-# каждым прогоном. Заметки тем в `MOC/Сообщества/` — навигация базы, они в git.
-AuroraKnowledgeDB/meta/graphify/
-# Журнал запусков панели — по строке на команду, меняется каждым запуском: в git он давал
-# каждый восьмой коммит и вечно грязное дерево. Дата обновления базы для команды — в
-# AuroraKnowledgeDB/meta/kb_updated.d/, она в git по частям участников.
-AuroraKnowledgeDB/meta/run_log.md
-# Снимки сети за прогон (`net:report`) — локальная телеметрия этой машины, а не знание
-# проекта: панель читает их с диска. В git они не едут, иначе каждый push или pull
-# оставлял бы незакоммиченный файл, а история росла бы на файл за прогон.
-AuroraKnowledgeDB/meta/net-runs.d/
-# Последние открытые в панели файлы: личная история на этой машине, не общее состояние проекта.
-AuroraKnowledgeDB/meta/recent-files.json
-# Штамп версии движка, записанный этой машиной при update: у каждого участника свой
-# шаг обновления, а панель берёт штамп из копии движка в .aurora/ (не в git).
-AuroraKnowledgeDB/meta/aurora_version.txt
-# Пусковые файлы этой машины: движок ставит их при установке, они не исходник проекта.
-start-aurora.bat
-start-aurora.command
-# Локальная точка сравнения выдачи (`kb:retrieval --save`), не общий эталон проекта.
-AuroraKnowledgeDB/meta/retrieval-last.json
-# Производный граф карточек: пересобирается из базы командой kb:graph.
-AuroraKnowledgeDB/meta/graph.json
-# Персональное состояние Obsidian. Состав плагинов, их код и темы остаются общими.
-AuroraKnowledgeDB/.obsidian/workspace.json
-AuroraKnowledgeDB/.obsidian/workspace-mobile.json
-AuroraKnowledgeDB/.obsidian/app.json
-AuroraKnowledgeDB/.obsidian/appearance.json
-AuroraKnowledgeDB/.obsidian/graph.json
-AuroraKnowledgeDB/.obsidian/hotkeys.json
-AuroraKnowledgeDB/.obsidian/bookmarks.json
-AuroraKnowledgeDB/.obsidian/starred.json
-AuroraKnowledgeDB/.obsidian/plugins/recent-files-obsidian/data.json
-# Клоны репозиториев кода (`code:sync`): чужой код в историю проекта не едет — у каждого свой клон, состав
-# записан в aurora.config.yaml (`code_repos:`). В git остаются только описание папки и её пометка.
-Code/*
-!Code/.gitkeep
-!Code/README.md
-"""
 
 # Клоны лежат каталогами верхнего уровня под Code/; описание папки и её пометка — общие.
 CLONE_KEEP = ("README.md", ".gitkeep")
@@ -320,7 +232,7 @@ def _write_rules(path: Path, text: str) -> None:
             write_atomic(path, data)
 
 
-def _merge_gitignore(path: Path, *, allow_write: bool = True) -> dict:
+def _merge_gitignore(path: Path, *, allow_write: bool = True, writer=None) -> dict:
     """Одна операция чтения—записи—проверки правил. → `{added, ok, detail}`.
 
     Построчный merge: комментарий едет со своим правилом, чужие строки не двигаются и
@@ -359,7 +271,10 @@ def _merge_gitignore(path: Path, *, allow_write: bool = True) -> dict:
         # пробел последнего правила (`secret\ `). Добавляем только разделитель.
         head = "" if not cur else cur + ("" if cur.endswith("\n") else "\n") + "\n"
         text = head + "# Aurora — правила движка\n" + "\n".join(add) + "\n"
-        _write_rules(path, text)
+        if writer is None:
+            _write_rules(path, text)
+        else:
+            writer(text.encode("utf-8", "surrogateescape"))
         after = _read_gitignore(path)
         if after is None:
             return {"added": added, "ok": False, "detail": REASONS["gitignore_unreadable"]}
@@ -378,7 +293,7 @@ def ensure_gitignore(path) -> list:
     return _merge_gitignore(Path(path))["added"]
 
 
-def ensure_gitignore_report(path, *, allow_write: bool = True) -> dict:
+def ensure_gitignore_report(path, *, allow_write: bool = True, writer=None) -> dict:
     """Установить правила и честно сказать, установились ли они. → `{added, ok, detail}`.
 
     Отказ (`ok=False`) — повод остановиться до первой служебной записи и не трогать чужой
@@ -386,7 +301,7 @@ def ensure_gitignore_report(path, *, allow_write: bool = True) -> dict:
     которого успех выводился бы отдельно, больше нет.
     """
     try:
-        return _merge_gitignore(Path(path), allow_write=allow_write)
+        return _merge_gitignore(Path(path), allow_write=allow_write, writer=writer)
     except OSError as e:
         return {"added": [], "ok": False, "detail": f"правила не записаны: {e}"}
 
@@ -548,7 +463,8 @@ def _index_git(root, *args: str, env: dict | None = None) -> bytes:
 
 
 def _index_identity(info: os.stat_result) -> tuple:
-    return info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns,
+            info.st_size, info.st_ctime_ns)
 
 
 def _read_index(path: Path) -> tuple[tuple, bytes] | None:
@@ -562,8 +478,12 @@ def _read_index(path: Path) -> tuple[tuple, bytes] | None:
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                  | getattr(os, "O_BINARY", 0))
     with os.fdopen(fd, "rb") as stream:
+        opened = _index_identity(os.fstat(fd))
         data = stream.read()
-        if identity != _index_identity(os.fstat(stream.fileno())) or identity != _index_identity(path.lstat()):
+        # Windows lstat reports creation time in st_ctime, fstat reports change time.
+        # Compare ctime before/after within each source, not across the two sources.
+        if (identity[:-1] != opened[:-1] or opened != _index_identity(os.fstat(fd))
+                or identity != _index_identity(path.lstat()) or len(data) != info.st_size):
             raise IndexRefusal("индекс git изменился во время чтения")
     return identity, data
 
@@ -1011,7 +931,7 @@ def tracked_local(root, untrack_only: bool = False) -> list:
     (`Workspaces/`) в ответ не попадает: его файлы — его работа.
 
     `untrack_only=True` — только пути, которые `untrack_local` действительно снимает:
-    так doctor не считает блокером `ignore_only`-папки (`.cursor/`, `.opencode/`),
+    так doctor не считает блокером `ignore_only`-папки локальных харнессов,
     которые обновление не трогает.
     """
     scope = _scope(root)

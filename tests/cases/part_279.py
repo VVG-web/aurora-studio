@@ -62,7 +62,7 @@ __pycache__/
 *.corrupt-[0-9]*
 
 # Движок Авроры — копия кита: `aurora.py update` ставит её из кита, версия записана в
-# AuroraKnowledgeDB/meta/aurora_version.txt. Внутри — и состояние, прогоны, вложения, кэш.
+# .aurora/state/aurora_version.txt после активации. Внутри — состояние, прогоны, вложения и кэш.
 .aurora/
 # Папки харнессов — агентов и редакторов — у каждого свои: настройки, планы, кэш. Общие
 # у проекта только навыки: `.claude/skills/` остаётся в git.
@@ -84,33 +84,20 @@ node_modules/
 # слепок чужой страницы в истории git.
 .playwright-mcp/
 .puppeteer/
-# Семантический индекс — производная от карточек: бинарь на мегабайты, меняется
-# целиком при смене модели и пересобирается за минуты (`kb:embed --apply`).
+# Прежние пути действуют до публикации нового штампа.
 AuroraKnowledgeDB/meta/embeddings.bin
 AuroraKnowledgeDB/meta/embeddings.json
-# Граф базы наружу (`kb:graph-export`, `kb:code-graph`) — производная: graph.json для
-# MCP-сервера графа, страница и скрипт Neo4j от graphify на мегабайты, пересобираются
-# каждым прогоном. Заметки тем в `MOC/Сообщества/` — навигация базы, они в git.
 AuroraKnowledgeDB/meta/graphify/
-# Журнал запусков панели — по строке на команду, меняется каждым запуском: в git он давал
-# каждый восьмой коммит и вечно грязное дерево. Дата обновления базы для команды — в
-# AuroraKnowledgeDB/meta/kb_updated.d/, она в git по частям участников.
 AuroraKnowledgeDB/meta/run_log.md
-# Снимки сети за прогон (`net:report`) — локальная телеметрия этой машины, а не знание
-# проекта: панель читает их с диска. В git они не едут, иначе каждый push или pull
-# оставлял бы незакоммиченный файл, а история росла бы на файл за прогон.
 AuroraKnowledgeDB/meta/net-runs.d/
-# Последние открытые в панели файлы: личная история на этой машине, не общее состояние проекта.
 AuroraKnowledgeDB/meta/recent-files.json
-# Штамп версии движка, записанный этой машиной при update: у каждого участника свой
-# шаг обновления, а панель берёт штамп из копии движка в .aurora/ (не в git).
 AuroraKnowledgeDB/meta/aurora_version.txt
+# Датированные отчёты прежнего установщика, не остальные отчёты проекта.
+/Artifacts/reports/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_report_aurora-install.md
 # Пусковые файлы этой машины: движок ставит их при установке, они не исходник проекта.
 start-aurora.bat
 start-aurora.command
-# Локальная точка сравнения выдачи (`kb:retrieval --save`), не общий эталон проекта.
 AuroraKnowledgeDB/meta/retrieval-last.json
-# Производный граф карточек: пересобирается из базы командой kb:graph.
 AuroraKnowledgeDB/meta/graph.json
 # Персональное состояние Obsidian. Состав плагинов, их код и темы остаются общими.
 AuroraKnowledgeDB/.obsidian/workspace.json

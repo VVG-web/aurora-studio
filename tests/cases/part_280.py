@@ -543,16 +543,18 @@ def test_foreign_rule_source_does_not_authorize_untrack_advice(tmp: Path):
 
 @test
 def test_reset_and_doctor_advice_use_literal_pathspecs(tmp: Path):
-    """(f2) M6: имя со `*` не читается git как шаблон в reset и в подсказке doctor."""
+    """(f2) M6: Git не читает метасимволы имени как шаблон в reset и подсказке doctor."""
     import agent_runner as AR
     import git_sync as GS
 
     lp = _lp()
+    # Скобки значимы в pathspec, но, в отличие от *, допустимы в имени на Windows.
+    clone_rel = "Code/a[x]b"
 
     def prepare(name: str) -> Path:
         repo = _init(tmp / name)
         _write_block(repo)
-        inner = _init(repo / "Code/a*b")
+        inner = _init(repo / clone_rel)
         (inner / "a.py").write_text("print(1)\n", encoding="utf-8")
         _commit(inner, "clone")
         (repo / "Code/axb").write_text("human neighbour\n", encoding="utf-8")
@@ -569,16 +571,18 @@ def test_reset_and_doctor_advice_use_literal_pathspecs(tmp: Path):
         return repo
 
     repo = prepare("panel")
-    assert lp.code_clones(repo) == ["Code/a*b"], lp.code_clones(repo)
+    assert lp.code_clones(repo) == [clone_rel], lp.code_clones(repo)
+    globbed = _git(repo, "ls-files", "--", clone_rel).stdout.splitlines()
+    assert {clone_rel, "Code/axb"} <= set(globbed), globbed
     cp = run("aurora_doctor.py", cwd=repo)
     text = cp.stdout + cp.stderr
-    assert "':(literal)Code/a*b'" in text, f"doctor дал путь, который git прочтёт шаблоном: {text[-2000:]}"
+    assert f"':(literal){clone_rel}'" in text, f"doctor дал путь, который git прочтёт шаблоном: {text[-2000:]}"
     res = GS.commit(str(repo))
     assert res["ok"], res
     committed = _names(repo)
     assert "Code/axb.txt" in committed and "Code/axb" in committed and "Cards/a.md" in committed, \
         f"reset по литеральному пути не удержал соседний файл: {committed}"
-    assert not _git(repo, "ls-files", "--", ":(literal)Code/a*b").stdout.strip(), \
+    assert not _git(repo, "ls-files", "--", f":(literal){clone_rel}").stdout.strip(), \
         "клон остался в индексе"
 
     repo = prepare("checkpoint")

@@ -164,6 +164,13 @@ Code/*
 !Code/README.md
 """
 
+try:
+    # Реестр — единственный источник правил: встроенный литерал остаётся
+    # запасным для старой копии движка, а не вторым списком.
+    from project_storage import GITIGNORE_BLOCK as _LITERAL_GITIGNORE_BLOCK
+except ImportError:
+    pass
+
 
 def _lp():
     """Реестр локальных путей; на старом `aurora_common` его нет — None."""
