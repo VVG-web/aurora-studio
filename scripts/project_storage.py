@@ -143,7 +143,9 @@ def relative(project: str | Path, name: str) -> str:
 
 
 def path(project: str | Path, name: str) -> str:
-    return os.path.join(project, relative(project, name))
+    # Relative storage keys always use `/`; callers expect one native path back.
+    # On Windows the unnormalized join kept mixed separators and broke path checks.
+    return os.path.normpath(os.path.join(project, relative(project, name)))
 
 
 def protected_engine_path(rel: str) -> bool:

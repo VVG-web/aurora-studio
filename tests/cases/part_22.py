@@ -181,12 +181,13 @@ def test_the_panel_finds_an_engine_that_has_not_moved_yet(tmp: Path):
     AC = importlib.import_module("aurora_common")
     RC = importlib.import_module("request_context")
     root = make_project(tmp)
-    assert AC.engine_dir(root) == ".aurora"
+    assert AC.engine_dir(root) == ".aurora", (AC.engine_dir(root), root)
     os.rename(root / ".aurora", root / ".opencode")
-    assert AC.engine_dir(root) == ".opencode"
+    assert AC.engine_dir(root) == ".opencode", (AC.engine_dir(root), root)
     sys.path.insert(0, str(KIT / "cockpit"))
     ck = importlib.import_module("aurora_cockpit")
-    assert ck.runlog_path(str(root)).endswith(os.path.join(".opencode", "run_log.md"))
+    runlog = ck.runlog_path(str(root))
+    assert runlog.endswith(os.path.join(".opencode", "run_log.md")), runlog
     dirs = RC.skill_dirs(str(root), str(KIT))
     assert dirs[0] == os.path.join(str(root), ".claude", "skills"), dirs
-    assert os.path.join(str(root), ".agents", "skills") in dirs
+    assert os.path.join(str(root), ".agents", "skills") in dirs, dirs
