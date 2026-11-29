@@ -474,7 +474,7 @@ def _service(tmp: Path, tracer=None, checker=None, name="state.json"):
            "internet": {},
            "probes": [{"id": "p1", "profile": "p", "type": "tcp", "host": "h", "port": 1}]}
     svc = C.AvailabilityService(
-        providers_fn=list, state_file=str(tmp / name), tracer=tracer,
+        kit=tmp / "kit", providers_fn=list, state_file=str(tmp / name), tracer=tracer,
         checkers={"tcp": checker or (lambda _p, _t: {"ok": True, "code": "ok",
                                                      "ms": 5, "detail": ""})})
     svc._cfg, svc._cfg_key = cfg, None
