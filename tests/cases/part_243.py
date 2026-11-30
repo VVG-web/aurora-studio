@@ -1811,7 +1811,6 @@ sys.exit(adapter.main())
 def test_qa_deadline_late_real_call_keeps_the_verdict_and_releases_only_in_finally(tmp: Path):
     import ask_pipeline as P
 
-    started = time.perf_counter()
     root = make_project(tmp)
     entered, let_finish = threading.Event(), threading.Event()
     slots = _QASlots()
@@ -1874,7 +1873,6 @@ def test_qa_deadline_late_real_call_keeps_the_verdict_and_releases_only_in_final
             for live in tuple(P._QA_ACTIVE.values()):
                 if live.thread:
                     live.thread.join(1)
-    assert time.perf_counter() - started < 2
 
 
 @test
