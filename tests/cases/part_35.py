@@ -266,7 +266,7 @@ def _release_fixture(tmp: Path, ahead: str) -> tuple:
     return root, work, target
 
 
-def _release_ff_fixture(tmp: Path) -> tuple:
+def _release_ff_fixture(tmp: Path, release_ahead: bool = False) -> tuple:
     """origin/master на базовом коммите, проверенный TARGET на один коммит впереди."""
     root = tmp / "release-ff"
     origin, work = root / "origin.git", root / "work"
@@ -297,6 +297,12 @@ def _release_ff_fixture(tmp: Path) -> tuple:
     git("add", "-A")
     git("commit", "-qm", "release candidate")
     target = git("rev-parse", "HEAD")
+    git("push", "-q", "origin", f"{target}:refs/heads/release/1.231.13")
+    if release_ahead:
+        (work / "product.py").write_text("VALUE = 3\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "после проверенного")
+        git("push", "-q", "origin", "HEAD:refs/heads/release/1.231.13")
     git("checkout", "-q", "--detach", target)
     return root, work, target
 
@@ -429,3 +435,18 @@ def test_release_fast_forwards_master_from_a_release_branch(tmp: Path):
         capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
     assert origin_master == target, (origin_master, target)
     assert "release create" in calls.read_text(encoding="utf-8")
+
+
+@test
+def test_release_skips_a_stale_green_run_when_release_branch_moved(tmp: Path):
+    """Повторный зелёный прогон прошлого коммита не ставит тег, если ветка ушла вперёд."""
+    bash = shutil.which("bash")
+    if not bash or os.name == "nt":
+        return
+    root, work, target = _release_ff_fixture(tmp, release_ahead=True)
+    cp, _summary, calls = _run_release_step(root, work, target, bash,
+                                            branch="release/1.231.13")
+    assert cp.returncode == 0, f"устаревший прогон должен быть штатным пропуском:\n{cp.stdout}\n{cp.stderr}"
+    assert "Прогон устарел" in cp.stdout, cp.stdout
+    assert "release create" not in calls.read_text(encoding="utf-8"), \
+        "устаревший прогон всё-таки создал Release"

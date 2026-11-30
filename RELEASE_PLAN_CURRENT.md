@@ -864,3 +864,15 @@ ROUTES, ASSEMBLE-MODE, `--frozen`, `released_versions` и
 `tests/run_tests.py`, `kit_commands --check`, `kit_i18n --check`,
 `card_write_sites --check`, `compileall`, `check_release`, CI на Ubuntu, macOS
 и Windows. Выпуск только после зелёного CI на итоговом SHA.
+
+## 87. Релиз 1.231.23
+
+`VERSION` и `CHANGELOG.md`: надёжность гейта после 1.231.22. Потеря
+Git-привязки на Windows проверяется через удаление `HEAD`, установка `pandoc`
+повторяется после временной ошибки Chocolatey, тесты timing и позднего ответа
+QA не зависят от настроек и загрузки машины. Release-workflow не выпускает
+устаревший зелёный прогон, если вершина `release/*` уже ушла вперёд.
+
+Проверки: полный `tests/run_tests.py`, `kit_commands --check`,
+`kit_i18n --check`, `compileall`, `check_release`, CI на Ubuntu, macOS и
+Windows. Выпуск только после зелёного CI на итоговом SHA.
