@@ -100,6 +100,20 @@ jobs:
             exit 1
           fi
 
+          # Старый зелёный прогон не должен выпускать версию, если ветка уже
+          # ушла вперёд. Иначе повторный зелёный прогон прошлого коммита
+          # ставит тег не на ту вершину.
+          if [ "$EVENT_NAME" != "workflow_dispatch" ] &&
+             [[ "$WORKFLOW_RUN_HEAD_BRANCH" == release/* ]]; then
+            git fetch --no-tags origin "+refs/heads/$WORKFLOW_RUN_HEAD_BRANCH:refs/remotes/origin/$WORKFLOW_RUN_HEAD_BRANCH"
+            BRANCH_HEAD="$(git rev-parse "refs/remotes/origin/$WORKFLOW_RUN_HEAD_BRANCH")"
+            if [ "$BRANCH_HEAD" != "$TARGET" ]; then
+              echo "### Прогон $TARGET устарел: вершина $WORKFLOW_RUN_HEAD_BRANCH $BRANCH_HEAD" >> "$GITHUB_STEP_SUMMARY"
+              echo "Прогон устарел: $TARGET, вершина $WORKFLOW_RUN_HEAD_BRANCH $BRANCH_HEAD. Выпуск не нужен."
+              exit 0
+            fi
+          fi
+
           # Зелёный release/* выпускает без второго полного прогона: сначала
           # fast-forward master до проверенного коммита. Только если master —
           # предок TARGET, иначе ветка разошлась и выпуск остановлен.
