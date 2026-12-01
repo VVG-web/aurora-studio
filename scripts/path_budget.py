@@ -366,7 +366,7 @@ def config_items(text: str) -> dict:
 # ------------------------------------------------------------------ что и как ложится на диск
 
 # Сколько места нужно под самый короткий файл источника: меньше — не поместится ничего.
-MIN_TAIL = {"tree": 14, "wiki": 14, "pages": 14, "issues": 8, "board": 8, "kb": 12, "free": 12}
+MIN_TAIL = {"site": 19, "tree": 14, "wiki": 14, "pages": 14, "issues": 8, "board": 8, "kb": 12, "free": 12}
 JIRA_KEY_MAX = 10 + 1 + 7       # ключ проекта до 10 знаков, номер задачи до 7 цифр
 WEB_STEM = 60                   # основа имени вложения сайта (`web_export.asset_name`)
 WEB_FILES = "_files"            # `web_export.ASSET_DIR`
@@ -501,7 +501,7 @@ def resources(root: str, text: str, cfg: dict) -> list:
                            where=("paths", key), module=module))
     mirrors: dict = {}
     for r in out:
-        if r.kind in ("tree", "pages"):
+        if r.kind in ("tree", "pages", "site"):
             mirrors.setdefault(r.kind, r)           # строки внутри источника — первому зеркалу вида
     if "tree" in mirrors:
         for path, (page_id, line) in cfg.items():
@@ -512,12 +512,12 @@ def resources(root: str, text: str, cfg: dict) -> list:
                     "key": f"root:{page_id}", "id": page_id, "title": title, "cfg_line": line,
                     "where": ["atlassian", "confluence", "sync_roots", path[-2]],
                     "line": f"atlassian → confluence → sync_roots → строка {path[-2] + 1}"})
-    if "pages" in mirrors:
+    if "pages" in mirrors or "site" in mirrors:
         flag = get("web", "assets")[0].lower()          # как у выгрузчика: включено, пока ключа нет; иное слово, кроме «да», — выключено
-        mirrors["pages"].extra["assets"] = not flag or flag in ("true", "yes", "да")
+        (mirrors.get("pages") or mirrors["site"]).extra["assets"] = not flag or flag in ("true", "yes", "да")
         for path, (url, line) in cfg.items():
             if path[:2] == ("web", "pages") and path[-1] == "url" and len(path) == 4 and isinstance(path[2], int):
-                mirrors["pages"].rows.append({
+                (mirrors.get("pages") or mirrors["site"]).rows.append({
                     "key": f"web:{url}", "id": url, "title": "", "cfg_line": line,
                     "where": ["web", "pages", path[2]], "line": f"web → pages → строка {path[2] + 1}"})
     value, line = get("paths", "knowledge_db")
@@ -714,7 +714,7 @@ def _risks(res: Res, system: str, models: dict, base: int, tallies: list, rel: s
         if worst > lim["path"]:
             return [_find(owner, system, models, kind="path", level="risk", length=worst, limit=lim["path"],
                           extra={"effect": "issue"})]
-    if res.kind == "pages" and res.rows:
+    if res.kind in ("pages", "site") and res.rows:
         out = []
         for row in res.rows:
             worst = max([base + 1 + measure(system, n) for n in web_names(row["id"])] or [0])
@@ -724,7 +724,10 @@ def _risks(res: Res, system: str, models: dict, base: int, tallies: list, rel: s
         if out:
             return out
         if res.extra.get("assets", True):
-            worst = base + 1 + len(WEB_FILES) + 1 + measure(system, "я" * WEB_STEM + "-" + "0" * 8 + ".docx")
+            depth = max([int(r.get("depth") or 0) for r in res.rows] or [0])
+            folders = "".join("/" + "я" * WEB_STEM for _ in range(depth))
+            worst = base + measure(system, folders) + 1 + len(WEB_FILES) + 1 + measure(
+                system, "я" * WEB_STEM + "-" + "0" * 8 + ".docx")
             if worst > lim["path"]:
                 return [_find(owner, system, models, kind="path", level="risk", length=worst, limit=lim["path"],
                               extra={"effect": "assets"})]

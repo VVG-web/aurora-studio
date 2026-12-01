@@ -27,11 +27,15 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import gzip
 import hashlib
+import hmac
 import http.client
 import json
 import os
 import re
+import secrets
+import shutil
 import socket
 import ssl
 import sys
@@ -46,17 +50,30 @@ from aurora_common import http_mapping as _http_mapping
 from aurora_common import body as body_of
 from aurora_common import (allow_cleartext, cleartext_secret_problem, config_hosts,
                            file_head, guarded_urlopen, head_scalar, head_trust, head_value,
-                           is_loopback_host, same_origin, url_origin, utc_today)
-from sources_core import (BoardMirror, block, cited_by_cards, config_text, loss_summary, lose_path,
-                          path_overflow, path_probe, read_env, is_promoted_document, origin_text,
-                          remember_hosts, report_stale, trusted_hosts, verify)
+                           is_loopback_host, is_public_suffix, path_problems, portable_name,
+                           psl_warning, public_suffix, real_inside, registrable_domain,
+                           same_origin, url_origin, utc_today)
+from sources_core import (SiteMirror, block, cited_by_cards, config_text, loss_summary, lose_path,
+                          path_overflow, path_probe, read_env, is_promoted_document,
+                          origin_text, remember_hosts, report_stale, trusted_hosts, verify)
 
 DEFAULT_OUT = "Sources/Web"
-PATH_MODEL = "pages"        # плоские файлы страниц по `slug()` и вложения в `ASSET_DIR` — для `path_budget`
+PATH_MODEL = "site"         # папка страницы: index.md, _files, дети — для `path_budget`
+# Корневой `_files` — общие вложения после миграции; `page/_files` — вложения страницы.
+SHARED_ASSET_DIR = "_files"
+# Служебные каталоги локального состояния и кэша (ADR-069): не git, не база.
+STATE_DIR = os.path.join(".aurora", "state")
+CACHE_DIR = os.path.join(".aurora", "cache")
+SEEDS_CACHE = os.path.join(CACHE_DIR, "web_seeds.json")
+QUERY_KEY = os.path.join(STATE_DIR, "web_query.key")
+LOCK_FILE = os.path.join(STATE_DIR, "web-sync.lock")
+MIGRATION_JOURNAL = os.path.join(STATE_DIR, "web-migration.jsonl")
+MIGRATION_MAP = os.path.join(STATE_DIR, "web-migration.map.jsonl.gz")
+MIGRATION_TMP = os.path.join(STATE_DIR, "web-migration.tmp")
 # Страница, которую сервер назвал неизменной (304), заново не качается и не разбирается.
 # Кэш лежит в проекте рядом с кэшем Confluence. Изменили `to_markdown` так, что меняется
 # вывод, — поднимите CONVERTER: кэш сбросится, и следующий прогон пройдёт всё зеркало.
-CONVERTER = 3   # 3: ссылки и вложения только того же источника (http→https поднимается); 2: кодировка страницы определяется (заголовок, BOM, meta, эвристика)
+CONVERTER = 4   # 4: дерево страниц, редакция URL и manifest; 3: ссылки только своего источника
 PAGE_CACHE = os.path.join(".aurora", "cache", "web_pages.json")
 # Вложение страницы версию страницы не меняет, поэтому раз в неделю проходим всё заново.
 CACHE_FRESH_DAYS = 7
@@ -80,6 +97,25 @@ ASSET_TIMEOUT = 180
 # Отказ — строка в отчёте, повтор не помогает: сервер ответит тем же.
 PAGE_MAX_BYTES = 5 * 1024 * 1024
 ASSET_MAX_BYTES = 50 * 1024 * 1024
+ROBOTS_MAX_BYTES = 512 * 1024
+# Единый allowlist вложений (RFC §3.5). Расширение решает ДО запроса, Content-Type — после.
+ASSET_ALLOWED = frozenset((
+    ".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".csv", ".doc", ".xls", ".ppt", ".odt",
+    ".ods", ".odp", ".rtf", ".zip", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4",
+    ".webm", ".mp3"))
+ASSET_DENIED = frozenset((
+    ".docm", ".dotm", ".xlsm", ".xltm", ".pptm", ".potm", ".ppam", ".sldm", ".svg",
+    ".html", ".htm", ".xhtml", ".xml", ".hta", ".jar", ".msi", ".scr", ".vbs", ".wsf",
+    ".lnk", ".url", ".reg", ".ps1", ".py", ".js", ".css", ".woff", ".woff2", ".ttf",
+    ".otf", ".eot"))
+DENIED_TYPES = frozenset((
+    "text/html", "application/xhtml+xml", "image/svg+xml", "application/xml", "text/xml",
+    "application/java-archive", "application/x-msdownload", "application/x-msi",
+    "application/vnd.ms-word.document.macroenabled.12",
+    "application/vnd.ms-excel.sheet.macroenabled.12",
+    "application/vnd.ms-powerpoint.presentation.macroenabled.12"))
+ATTACHMENT_ONLY = frozenset((".doc", ".xls", ".ppt", ".odt", ".ods", ".odp", ".rtf", ".zip", ".csv"))
+PROMOTABLE = frozenset((".docx", ".xlsx", ".pptx", ".txt"))
 # Общий срок на один запрос — во столько раз больше таймаута: таймаут считается на каждый
 # `recv`, и сервер, отдающий байт в секунду, укладывался бы в него бесконечно.
 TOTAL_TIMEOUT_FACTOR = 2
@@ -205,13 +241,14 @@ def _timed_info(info: dict, started: float) -> dict:
 
 
 def _attempt(req, timeout: int, limit: int, meta: dict | None,
-             conditional: bool) -> tuple:
+             conditional: bool, resolve=None) -> tuple:
     """Одна физическая попытка. → (байты, кодировка, ошибка, приватный замер)."""
     started = _now()
     info = {"http_status": 0, "bytes": None, "status": "unknown",
             "reason": "unknown", "retry": False, "latency_ms": 0.0}
     try:
-        with guarded_urlopen(req, timeout=timeout, allow_private=ALLOW_PRIVATE) as r:
+        with guarded_urlopen(req, timeout=timeout, allow_private=ALLOW_PRIVATE,
+                             resolve=resolve) as r:
             code = getattr(r, "status", None)
             if not code and hasattr(r, "getcode"):
                 code = r.getcode()
@@ -219,6 +256,8 @@ def _attempt(req, timeout: int, limit: int, meta: dict | None,
             if meta is not None:
                 meta["etag"] = r.headers.get("ETag") or ""
                 meta["modified"] = r.headers.get("Last-Modified") or ""
+                meta["final_url"] = r.geturl() or req.full_url
+                meta["content_type"] = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             data = _read_body(r, limit, started + TOTAL_TIMEOUT_FACTOR * timeout)
             info.update(bytes=len(data), bytes_basis="response",
                         status=_http_mapping(info["http_status"])[0],
@@ -339,6 +378,1345 @@ def slug(url: str, title: str) -> str:
     return portable_name(base, ext=f"-{tail}.md") or f"page-{tail}.md"
 
 
+# ---------------------------------------------------------------- URL и секреты
+#
+# В index.md, manifest.json, update_log.md, отчётах и stdout остаётся только
+# `scheme://host/path`: query отбрасывается целиком, вместо неё HMAC-SHA256.
+# Полный URL живёт только в `.aurora/cache/web_seeds.json` и кэше страниц.
+
+_DEF_PORTS = {"http": 80, "https": 443}
+
+
+def _canon_host(host: str) -> str:
+    host = (host or "").strip().rstrip(".").lower()
+    try:
+        return host.encode("idna").decode("ascii")
+    except (UnicodeError, UnicodeDecodeError):
+        return host
+
+
+def normalize_url(url: str, keep_query: bool = True) -> str:
+    """Канонический URL: строчные схема/хост, без default-порта, фрагмента и userinfo."""
+    try:
+        sp = urllib.parse.urlsplit((url or "").strip())
+    except ValueError:
+        return ""
+    if sp.scheme.lower() not in _DEF_PORTS or not sp.hostname:
+        return ""
+    if sp.username or sp.password:
+        return ""
+    host = _canon_host(sp.hostname)
+    port = sp.port
+    netloc = host if not port or port == _DEF_PORTS[sp.scheme.lower()] else f"{host}:{port}"
+    if ":" in host and not host.startswith("["):
+        netloc = f"[{host}]" + (f":{port}" if port and port != _DEF_PORTS[sp.scheme.lower()] else "")
+    path = sp.path or "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    out = urllib.parse.urlunsplit((sp.scheme.lower(), netloc, path, sp.query if keep_query else "", ""))
+    return out
+
+
+def redact_url(url: str) -> str:
+    """`scheme://host/path` без query, userinfo и фрагмента. Невалидный — пусто."""
+    full = normalize_url(url, keep_query=False)
+    if not full:
+        return ""
+    sp = urllib.parse.urlsplit(full)
+    return urllib.parse.urlunsplit((sp.scheme, sp.netloc, sp.path or "/", "", ""))
+
+
+def url_query(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).query
+    except ValueError:
+        return ""
+
+
+def page_id(url: str) -> str:
+    """Идентичность страницы: sha256 полного нормализованного конечного URL (query входит)."""
+    full = normalize_url(url, keep_query=True)
+    return hashlib.sha256(full.encode("utf-8")).hexdigest() if full else ""
+
+
+def legacy_id(url: str, query_key: bytes = b"") -> str:
+    """id старой плоской страницы: `legacy:` + sha256(`redacted#query_sha256` или `#-`)."""
+    red = redact_url(url)
+    q = query_sha256(url, query_key)
+    return "legacy:" + hashlib.sha256(f"{red}#{q or '-'}".encode("utf-8")).hexdigest()
+
+
+def query_sha256(url: str, key: bytes) -> str:
+    q = url_query(url)
+    if not q:
+        return ""
+    return hmac.new(key, q.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _state_dir() -> str:
+    for d in (STATE_DIR, CACHE_DIR):
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        except OSError:
+            pass
+    return STATE_DIR
+
+
+def load_query_key(create: bool = True) -> bytes:
+    """32 случайных байта из `.aurora/state/web_query.key`; POSIX 0600, каталог 0700.
+
+    Ошибка доступа/создания — пустой ключ: вызывающий выдаёт `seed-secret-missing`.
+    Ключ не попадает в git, API, UI и отчёты.
+    """
+    path = QUERY_KEY
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if len(data) == 32:
+            return data
+    except OSError:
+        pass
+    if not create:
+        return b""
+    try:
+        _state_dir()
+        tmp = path + f".{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(secrets.token_bytes(32))
+        if os.name == "posix":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        if os.name == "posix":
+            os.chmod(path, 0o600)
+        with open(path, "rb") as f:
+            data = f.read()
+        return data if len(data) == 32 else b""
+    except OSError:
+        return b""
+
+
+def load_seeds() -> dict:
+    """{`redacted#query_sha256|-`: полный seed} — единственное место полного seed."""
+    try:
+        with open(SEEDS_CACHE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_seeds(data: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(SEEDS_CACHE), exist_ok=True)
+        tmp = SEEDS_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, SEEDS_CACHE)
+    except OSError:
+        pass
+
+
+def seed_key(url: str, key: bytes) -> str:
+    return f"{redact_url(url)}#{query_sha256(url, key) or '-'}"
+
+
+def resolve_seed(redacted: str, qhash: str, key: bytes, seeds: dict) -> str:
+    """Полный seed из кэша. Пусто — `seed-secret-missing`: sync не угадывает URL."""
+    if not qhash:
+        return redacted
+    full = seeds.get(f"{redacted}#{qhash}", "")
+    if full and redact_url(full) == redacted and query_sha256(full, key) == qhash:
+        return full
+    return ""
+
+
+# ---------------------------------------------------------------- slug из URL
+
+_SLUG_EXT = re.compile(r"\.(?:html?|xhtml|php|asp|aspx|jsp|cgi)$", re.I)
+
+
+def slug_from_url(url: str) -> str:
+    """Понятное имя папки из конечного URL (RFC §3.3), без хеша коллизии."""
+    path = urllib.parse.urlsplit(url).path or "/"
+    segment = ""
+    for part in reversed([p for p in path.split("/") if p]):
+        segment = part
+        break
+    if not segment:
+        segment = urllib.parse.urlsplit(url).hostname or "page"
+    try:
+        segment = urllib.parse.unquote(segment, errors="replace")
+    except Exception:
+        pass
+    segment = _SLUG_EXT.sub("", segment)
+    # Cf (zero-width, bidi, isolates) и управляющие — вон; пробелы становятся дефисом.
+    segment = "".join(ch for ch in segment if ord(ch) >= 32 and ord(ch) != 127
+                      and __import__("unicodedata").category(ch) != "Cf")
+    segment = re.sub(r"[\s]+", "-", segment).strip("-.")
+    if segment[:1] in (".", "_"):
+        segment = "p-" + segment
+    out = portable_name(segment, sep="-", max_chars=80)
+    if not out or out in (".", ".."):
+        out = "page"
+    return out
+
+
+def unique_slug(base: str, page: str, taken: set) -> str:
+    """Свободное имя в наборе родителя; занятое получает хвост id 8/12/16 hex."""
+    cand = base
+    if cand.casefold() not in taken:
+        taken.add(cand.casefold())
+        return cand
+    for n in (8, 12, 16):
+        tail = page[:n].lower()
+        cand = portable_name(f"{base}-{tail}", sep="-", max_chars=80) or f"page-{tail}"
+        if cand.casefold() not in taken:
+            taken.add(cand.casefold())
+            return cand
+    tail = hashlib.sha1(page.encode()).hexdigest()[:16]
+    cand = f"{base}-{tail}"[:80]
+    taken.add(cand.casefold())
+    return cand
+
+
+def web_config(text: str) -> dict:
+    """Разобранный блок `web:`: глобальные лимиты, схема и записи страниц.
+
+    Старый конфиг (без `schema: 2`) остаётся совместимым: depth уменьшается на единицу,
+    width = max_pages, domain = same_origin, лимиты источника 60/500/512/60.
+    """
+    body = block("\n" + text, "\nweb:", "\nprivacy:", "\natlassian:", "\nsources:",
+                 "\nknowledge:", "\nproject:", "\npaths:")
+
+    def val(key: str, default: str = "") -> str:
+        m = re.search(rf"^\s{{0,2}}{key}\s*:\s*(\S.*?)\s*$", body, re.M)
+        return m.group(1).strip().strip("\"'") if m else default
+
+    def num(key: str, default: int) -> int:
+        m = re.search(rf"^\s{{0,2}}{key}\s*:\s*(-?\d+)", body, re.M)
+        if not m:
+            return default
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return default
+
+    def flag(key: str, default: bool) -> bool:
+        v = val(key, "")
+        if not v:
+            return default
+        return v.strip().lower() in ("true", "yes", "да", "1")
+
+    def hosts(key: str) -> list:
+        return [h.strip().strip("\"'") for h in config_hosts(body, key) if h.strip().strip("\"'")]
+
+    schema = val("schema", "")
+    new = schema == "2"
+    entries, cur = [], None
+
+    def flush():
+        if cur and cur.get("url"):
+            entries.append(cur)
+
+    for line in body.splitlines():
+        s = line.strip()
+        if re.match(r"^-\s*url\s*:", s):
+            flush()
+            cur = {"url": re.sub(r"^-\s*url\s*:\s*", "", s).strip().strip("\"'"),
+                   "trusted": False, "feed": None, "depth": None, "width": None,
+                   "domain": "", "max_pages": None, "max_assets": None,
+                   "max_total_mb": None, "max_disk_mb": None, "max_minutes": None,
+                   "extra": {}}
+            continue
+        if cur is None:
+            continue
+        m = re.match(r"^-?\s*(\w+)\s*:\s*(.*)$", s)
+        if not m:
+            continue
+        k, v = m.group(1), m.group(2).strip().strip("\"'")
+        if k == "trusted":
+            cur["trusted"] = v.lower() in ("true", "yes", "да", "1")
+        elif k == "feed":
+            cur["feed"] = v.lower() in ("true", "yes", "да", "1")
+        elif k in ("depth", "width", "max_pages", "max_assets", "max_total_mb",
+                   "max_disk_mb", "max_minutes"):
+            try:
+                cur[k] = max(0, int(v))
+            except ValueError:
+                pass
+        elif k == "domain":
+            cur["domain"] = v
+        elif k != "url":
+            cur["extra"][k] = v
+    flush()
+
+    old_depth = num("depth", 1)
+    old_pages = num("max_pages", MAX_PAGES)
+    if new:
+        limits = {"max_pages": num("max_pages", 1000),
+                  "max_assets": num("max_assets", 5000),
+                  "max_total_mb": num("max_total_mb", 2048),
+                  "max_minutes": num("max_minutes", 120),
+                  "max_requests": min(1_000_000, num("max_requests", 5000)),
+                  "max_disk_mb": num("max_disk_mb", 16384)}
+    else:
+        limits = {"max_pages": 1000, "max_assets": 5000, "max_total_mb": 2048,
+                  "max_minutes": 120, "max_requests": 5000, "max_disk_mb": 16384}
+
+    pages = []
+    for e in entries:
+        if new:
+            depth = e["depth"] if e["depth"] is not None else 0
+            width = e["width"] if e["width"] is not None else 0
+            domain = e["domain"] or "registrable"
+            src = {"max_pages": e["max_pages"] if e["max_pages"] is not None else 200,
+                   "max_assets": e["max_assets"] if e["max_assets"] is not None else 2000,
+                   "max_total_mb": e["max_total_mb"] if e["max_total_mb"] is not None else 512,
+                   "max_minutes": e["max_minutes"] if e["max_minutes"] is not None else 60,
+                   "max_disk_mb": e["max_disk_mb"] if e["max_disk_mb"] is not None else 16384}
+        else:
+            depth = max(0, old_depth - 1)
+            width = min(999, old_pages)
+            domain = "same_origin"
+            src = {"max_pages": min(60, old_pages), "max_assets": 500,
+                   "max_total_mb": 512, "max_minutes": 60, "max_disk_mb": 16384}
+        pages.append({"url": e["url"], "trusted": e["trusted"], "feed": e["feed"],
+                      "depth": min(999, depth), "width": min(999, width), "domain": domain,
+                      "limits": src, "extra": e["extra"]})
+    return {"schema": 2 if new else 1, "new": new, "depth": old_depth,
+            "width": min(999, old_pages), "max_pages": old_pages,
+            "assets": flag("assets", True),
+            "allow_private": hosts("allow_private"),
+            "allow_proxy": flag("allow_proxy", False),
+            "run": limits,
+            "fixed": {"max_unpacked_mb": 200, "max_memory_mb": 512, "max_crawl_delay": 5,
+                      "max_convert_files": 500, "max_convert_minutes": 30},
+            "pages": pages}
+
+
+# ---------------------------------------------------------------- robots.txt
+
+ROBOTS_UA = "AuroraStudio/1.0 (+local knowledge base)"
+ROBOTS_TTL = 3600
+MAX_CRAWL_DELAY = 5.0
+
+
+def _robots_regex(pattern: str):
+    """Шаблон robots (`*`, `$`) → регулярное выражение по пути с query."""
+    anchored = pattern.endswith("$")
+    if anchored:
+        pattern = pattern[:-1]
+    rx = ""
+    for ch in pattern:
+        rx += ".*" if ch == "*" else re.escape(ch)
+    return re.compile("^" + rx + ("$" if anchored else ""))
+
+
+def parse_robots(text: str) -> dict:
+    """{agent: {"rules": [(allow, pattern)], "delay": float}} — группы по User-Agent."""
+    groups: dict = {}
+    agents, rules, delay = [], [], 0.0
+
+    def flush():
+        nonlocal agents, rules, delay
+        for a in agents or ["*"]:
+            g = groups.setdefault(a, {"rules": [], "delay": 0.0})
+            g["rules"].extend(rules)
+            if delay:
+                g["delay"] = max(g["delay"], delay)
+        agents, rules, delay = [], [], 0.0
+
+    for raw in (text or "").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key, value = key.strip().lower(), value.strip()
+        if key == "user-agent":
+            if rules or delay:            # новая группа после правил
+                flush()
+            agents.append(value.lower())
+        elif key in ("allow", "disallow"):
+            if not agents:
+                continue
+            if value:
+                rules.append((key == "allow", value))
+        elif key == "crawl-delay":
+            try:
+                delay = max(0.0, float(value.replace(",", ".")))
+            except ValueError:
+                pass
+    if agents or rules or delay:
+        flush()
+    return groups
+
+
+def robots_allows(groups: dict, path: str):
+    """(allow, delay). Longest match; Allow побеждает на равной длине."""
+    chosen = groups.get("aurorastudio") or groups.get(ROBOTS_UA.lower()) or groups.get("*")
+    if not chosen:
+        return True, 0.0
+    best = None
+    for allow, pattern in chosen["rules"]:
+        if _robots_regex(pattern).match(path):
+            key = (len(pattern), allow)
+            if best is None or key > best[0]:
+                best = (key, allow)
+    return (True if best is None else best[1]), float(chosen.get("delay") or 0)
+
+
+class Robots:
+    """Кэш robots на прогон: origin → (правила, загружено по `_now`)."""
+
+    def __init__(self):
+        self.cache: dict = {}
+
+    def fetch(self, origin: str, fetch_fn) -> dict:
+        hit = self.cache.get(origin)
+        if hit and _now() - hit[1] < ROBOTS_TTL:
+            return hit[0]
+        groups: dict = {}
+        try:
+            data, _enc, err = fetch_fn(origin.rstrip("/") + "/robots.txt")
+        except Exception:
+            data, err = b"", "network"
+        if err.startswith("HTTP 404") or err.startswith("HTTP 410"):
+            groups = {}
+        elif err.startswith("HTTP 401") or err.startswith("HTTP 403"):
+            groups = {"*": {"rules": [(False, "/")], "delay": 0.0}}
+        elif err:
+            groups = {"*": {"rules": [(False, "/")], "delay": 0.0}}
+        else:
+            body = data.decode("utf-8", errors="replace")
+            low = body.lstrip().lower()
+            if low.startswith("<!doctype html") or low.startswith("<html"):
+                groups = {"*": {"rules": [(False, "/")], "delay": 0.0}}
+            else:
+                groups = parse_robots(body)
+        self.cache[origin] = (groups, _now())
+        return groups
+
+    def check(self, url: str, fetch_fn) -> tuple:
+        """(allow, delay) для URL; origin берётся из него."""
+        o = url_origin(url)
+        if not o:
+            return False, 0.0
+        origin = origin_text(o)
+        groups = self.fetch(origin, fetch_fn)
+        sp = urllib.parse.urlsplit(url)
+        path = (sp.path or "/") + (("?" + sp.query) if sp.query else "")
+        return robots_allows(groups, path)
+
+
+class Stop(Exception):
+    """Прогон остановлен лимитом; `reason` — `source-*`/`run-*`/`disk-budget`."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class Budget:
+    """Счётчики прогона и источника. Один Stop на прогон; побеждает первый исчерпанный."""
+
+    def __init__(self, run: dict, source: dict, allow_private=(), start=None):
+        self.run = dict(run)
+        self.source = dict(source)
+        self.pages = self.assets = self.requests = 0
+        self.bytes = 0
+        self.src_pages = self.src_assets = 0
+        self.src_bytes = 0
+        self.t0 = start if start is not None else _now()
+        self.allow_private = list(allow_private)
+        self.stop = ""
+
+    def _hit(self, reason: str):
+        if not self.stop:
+            self.stop = reason
+        raise Stop(self.stop)
+
+    def page(self, source: bool = True):
+        self.pages += 1
+        self.src_pages += 1
+        lim = self.source.get("max_pages", 0)
+        if source and lim and self.src_pages > lim:
+            self._hit("source-pages")
+        lim = self.run.get("max_pages", 0)
+        if lim and self.pages > lim:
+            self._hit("run-pages")
+
+    def asset(self, source: bool = True):
+        self.assets += 1
+        self.src_assets += 1
+        lim = self.source.get("max_assets", 0)
+        if source and lim and self.src_assets > lim:
+            self.stop = self.stop or "source-assets"
+            raise Stop(self.stop)
+        lim = self.run.get("max_assets", 0)
+        if lim and self.assets > lim:
+            self.stop = self.stop or "run-assets"
+            raise Stop(self.stop)
+
+    def request(self):
+        self.requests += 1
+        lim = self.run.get("max_requests", 0)
+        if lim and self.requests > lim:
+            self._hit("run-requests")
+
+    def add_bytes(self, n: int):
+        self.bytes += max(0, int(n or 0))
+        self.src_bytes += max(0, int(n or 0))
+        lim = self.source.get("max_total_mb", 0)
+        if lim and self.src_bytes > lim * 1024 * 1024:
+            self._hit("source-bytes")
+        lim = self.run.get("max_total_mb", 0)
+        if lim and self.bytes > lim * 1024 * 1024:
+            self._hit("run-bytes")
+
+    def time_check(self):
+        lim = self.source.get("max_minutes", 0)
+        if lim and _now() - self.t0 > lim * 60:
+            self._hit("source-time")
+        lim = self.run.get("max_minutes", 0)
+        if lim and _now() - self.t0 > lim * 60:
+            self._hit("run-time")
+
+    def remaining_bytes(self) -> int:
+        caps = [x * 1024 * 1024 for x in
+                (self.source.get("max_total_mb", 0), self.run.get("max_total_mb", 0)) if x]
+        return max(0, min(caps) - self.bytes) if caps else PAGE_MAX_BYTES
+
+    def new_source(self, limits: dict):
+        self.source = dict(limits)
+        self.src_pages = self.src_assets = self.src_bytes = 0
+
+
+class Lock:
+    """Один писатель: `.aurora/state/web-sync.lock` (PID, хост, время); старый > 6 ч снимается."""
+
+    def __init__(self, path: str = LOCK_FILE):
+        self.path = path
+        self.held = False
+
+    def acquire(self) -> bool:
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        except OSError:
+            return False
+        try:
+            if os.path.exists(self.path):
+                age = time.time() - os.path.getmtime(self.path)
+                if age < 6 * 3600:
+                    return False
+                os.remove(self.path)
+        except OSError:
+            pass
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"pid": os.getpid(), "host": socket.gethostname(),
+                           "at": int(time.time())}, f)
+            self.held = True
+            return True
+        except OSError:
+            return False
+
+    def release(self) -> None:
+        if self.held:
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+            self.held = False
+
+
+# ---------------------------------------------------------------- дерево и транзакция
+
+def _atomic_write(root: str, rel: str, data, binary: bool = False) -> bool:
+    """temp+`os.replace` внутри `root`; перед create/replace — `real_inside`."""
+    full = real_inside(root, rel)
+    if not full:
+        return False
+    try:
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+    except OSError:
+        return False
+    if not real_inside(root, rel):
+        return False
+    tmp = full + ".part"
+    try:
+        if binary:
+            with open(tmp, "wb") as f:
+                f.write(data)
+        else:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(data)
+        os.replace(tmp, full)
+        return True
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def _asset_dirs(root: str) -> list:
+    """Все `_files` дерева: корневой shared и папки страниц."""
+    out = []
+    if not os.path.isdir(root):
+        return out
+    for cur, dirs, _files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ASSET_DIR and not d.startswith(".")]
+        if os.path.isdir(os.path.join(cur, ASSET_DIR)):
+            out.append(os.path.relpath(os.path.join(cur, ASSET_DIR), root).replace(os.sep, "/"))
+    return sorted(out)
+
+
+def _page_dirs(root: str) -> list:
+    """Папки страниц (`index.md`) без `_files`; корень — особая пустая строка."""
+    out = []
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ASSET_DIR and not d.startswith(".")]
+        if "index.md" in files:
+            out.append(os.path.relpath(cur, root).replace(os.sep, "/"))
+    return sorted(out)
+
+
+def _one_line(value: str, limit: int = 300) -> str:
+    return head_value(" ".join((value or "").split()))[:limit]
+
+
+def page_header(rec: dict) -> str:
+    """Шапка `index.md` по RFC §4.2. Query только хешем, полный URL — только в кэше."""
+    lines = [
+        f'title: "{_one_line(rec.get("title") or rec.get("url") or "").replace(chr(34), chr(39))}"',
+        f'url: {rec.get("url", "")}',
+    ]
+    if rec.get("requested_url") and rec["requested_url"] != rec.get("url"):
+        lines.append(f'requested_url: {rec["requested_url"]}')
+    lines += [
+        f'id: {rec.get("id", "")}',
+        f'id_scheme: {rec.get("id_scheme", "1")}',
+        f'status: {rec.get("status", "complete")}',
+        f'parent_id: {rec.get("parent_id") or ""}',
+        f'seed: {rec.get("seed", "")}',
+        f'trusted: {"true" if rec.get("trusted") else "false"}',
+        'source_kind: web',
+        f'content_sha256: {rec.get("content_sha256") or "pending"}',
+    ]
+    if rec.get("feed"):
+        lines.append("feed: true")
+    for key in ("seed_query_sha256", "requested_query_sha256", "query_sha256",
+                "superseded_by"):
+        if rec.get(key):
+            lines.append(f"{key}: {rec[key]}")
+    return "---\n" + "\n".join(lines) + "\n---\n\n"
+
+
+def asset_href(page_dir: str, name: str) -> str:
+    """Ссылка на вложение из папки страницы: `_files/<имя>` (или путь к общему корню)."""
+    return f"{ASSET_DIR}/{name}" if page_dir else f"{ASSET_DIR}/{name}"
+
+
+def page_text(rec: dict, body: str, assets: list) -> str:
+    tail = ""
+    if assets:
+        tail = ("\n\n## Вложения\n\n"
+                + "\n".join(f"- [{n}]({ASSET_DIR}/{n})" for n in sorted(assets)) + "\n")
+    title = _one_line(rec.get("title") or rec.get("url") or "")
+    return page_header(rec) + f"# {title}\n\n{body}\n{tail}"
+
+
+def content_hash(body: str, assets: dict) -> str:
+    h = hashlib.sha256()
+    h.update((body or "").encode("utf-8"))
+    for name in sorted(assets or {}):
+        h.update(b"\0")
+        h.update(name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(str((assets[name] or {}).get("sha256", "")).encode("ascii"))
+    return h.hexdigest()
+
+
+def load_manifest(root: str, page_dir: str) -> dict:
+    rel = f"{page_dir}/{ASSET_DIR}/manifest.json" if page_dir else f"{ASSET_DIR}/manifest.json"
+    full = real_inside(root, rel)
+    if not full or not os.path.isfile(full):
+        return {"version": 2, "shared": False, "assets": {}}
+    try:
+        with open(full, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not isinstance(data.get("assets"), dict):
+            return {"version": 2, "shared": False, "assets": {}}
+        data.setdefault("version", 2)
+        data.setdefault("shared", False)
+        return data
+    except (OSError, ValueError):
+        return {"version": 2, "shared": False, "assets": {}}
+
+
+def save_manifest(root: str, page_dir: str, manifest: dict) -> bool:
+    rel = f"{page_dir}/{ASSET_DIR}/manifest.json" if page_dir else f"{ASSET_DIR}/manifest.json"
+    return _atomic_write(root, rel, json.dumps(manifest, ensure_ascii=False, indent=1) + "\n")
+
+
+def _cache3(data) -> dict:
+    """Старый кэш (плоский) и новый (version 3) — один вид в памяти."""
+    if isinstance(data, dict) and isinstance(data.get("pages"), dict):
+        out = dict(data)
+        out.setdefault("version", 3)
+        out.setdefault("seeds", {})
+        return out
+    return {"version": 3, "pages": data if isinstance(data, dict) else {}, "seeds": {}}
+
+
+def load_cache() -> dict:
+    try:
+        with open(PAGE_CACHE, encoding="utf-8") as f:
+            return _cache3(json.load(f))
+    except (OSError, ValueError):
+        return {"version": 3, "pages": {}, "seeds": {}}
+
+
+def save_cache(data: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(PAGE_CACHE), exist_ok=True)
+        tmp = PAGE_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, PAGE_CACHE)
+    except OSError:
+        pass
+
+
+def tree_usage(root: str) -> int:
+    """Байты зеркала без `.git`; hardlink считается один раз по inode."""
+    seen, total = set(), 0
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ".git" and not d.startswith(".")]
+        for f in files:
+            full = os.path.join(dirpath, f)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen:
+                continue
+            seen.add(key)
+            total += st.st_size
+    return total
+
+
+def _status_for_error(err: str) -> str:
+    if err.startswith("HTTP 401") or err.startswith("HTTP 403"):
+        return "auth"
+    if err.startswith("HTTP 404") or err.startswith("HTTP 410"):
+        return "gone"
+    if "forbidden-domain" in err or "запрещено границами" in err:
+        return "forbidden-domain"
+    if err.startswith("таймаут") or "timed out" in err.lower():
+        return "error"
+    return "error"
+
+
+def _domain_policy(seed_full: str, mode: str):
+    """Функция `host, port -> bool` для источника; `registrable` считает PSL."""
+    seed_host = (urllib.parse.urlsplit(seed_full).hostname or "").lower()
+    seed_suffix = public_suffix(seed_host)
+    exact = bool(seed_suffix) and is_public_suffix(seed_host)
+    seed_reg = registrable_domain(seed_host)
+
+    def ok(host: str, port: int = 0) -> bool:
+        h = (host or "").lower().rstrip(".")
+        if not h:
+            return False
+        if mode == "any":
+            return True
+        if mode == "same_origin":
+            so = url_origin(seed_full)
+            if not so or h != so[1]:
+                return False
+            if not port or port == so[2]:
+                return True
+            return bool(so[0] == "http" and so[2] == 80 and port == 443)
+        if exact:
+            return h == seed_host
+        return bool(seed_reg and registrable_domain(h) == seed_reg)
+    return ok
+
+
+def _make_resolve(policy):
+    """Резолвер с проверкой домена: запрещённый хост отказывает ДО соединения."""
+    def resolve(host: str, port: int):
+        if not policy(host, port):
+            raise _common.EgressRefused("forbidden-domain")
+        fn = getattr(_common, "EGRESS_RESOLVE", None)
+        if fn is not None:
+            return list(fn(host, port))
+        return [i[4][0] for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    return resolve
+
+
+def old_flat_layout(root: str) -> list:
+    """Старое плоское зеркало: `.md` в корне без `id`/`id_scheme` (кроме promoted)."""
+    out = []
+    if not os.path.isdir(root):
+        return out
+    for name in sorted(os.listdir(root)):
+        if not name.endswith(".md") or name == "update_log.md":
+            continue
+        full = os.path.join(root, name)
+        if not os.path.isfile(full):
+            continue
+        head, state = file_head(full)
+        head = head or ""
+        if head_scalar(head, "source_kind") == "web-document":
+            continue
+        if head_scalar(head, "url") and not head_scalar(head, "id"):
+            out.append(name)
+    return out
+
+
+class TreeRun:
+    """Прогон дерева: seed → страницы → вложения, с лимитами, robots и транзакцией."""
+
+    def __init__(self, a, opt, mirror, key, seeds, token="", env=None, hosts=(), learn=False):
+        self.a = a
+        self.opt = opt
+        self.mirror = mirror
+        self.key = key
+        self.seeds = seeds
+        self.token = token
+        self.env = env or {}
+        self.hosts = list(hosts or [])
+        self.learn = learn
+        self.cache = {"version": 3, "pages": {}, "seeds": dict(seeds)}
+        self.old_cache = load_cache()
+        self.robots = Robots()
+        self.rows = []
+        self.tree = {}
+        self.asset_seen = {}
+        self.asset_stop = ""
+        self.stop = ""
+        self.next_seed = ""
+        self.seed_cycle_complete = False
+        self.failed = 0
+        self.files_total = 0
+        self.unchanged = 0
+        self.attempted = 0
+        self.tried = set()
+        self.answered = set()
+        self.budget = Budget(opt["run"], {"max_pages": 0, "max_assets": 0,
+                                          "max_total_mb": 0, "max_minutes": 0},
+                             opt["allow_private"])
+        self.tmp_backup = os.path.join(".aurora", "tmp", "web-prev")
+        self.policy = lambda host, port=0: True
+        self._resolve = None
+
+    def _robots_fetch(self, url):
+        self.budget.request()
+        self.budget.time_check()
+        data, enc, err = _get(url, "", TIMEOUT, max_bytes=ROBOTS_MAX_BYTES,
+                              resolve=self._resolve)
+        if not err:
+            self.budget.add_bytes(len(data))
+        return data, enc, err
+
+    def _status(self, rec):
+        self.rows.append(rec)
+        return rec
+
+    def run(self):
+        out = self.mirror.out
+        try:
+            os.makedirs(out, exist_ok=True)
+        except OSError as e:
+            print(f"web_export: зеркало {out} не создаётся: {e}")
+            return 2
+        self.mirror.load_tree()
+        self.tree = dict(self.mirror._tree or {})
+        by_id = {k: v for k, v in self.tree.items() if not k.startswith("path:")}
+        old = old_flat_layout(out)
+        if old:
+            print(f"web_export: старое плоское зеркало ({len(old)} стр.); "
+                  "перенос: `--migrate-layout --apply` (RFC §3.2, код 2)")
+            return 2
+        pages = self.opt["pages"]
+        if not pages:
+            print("web_export: веб-страниц в конфиге нет — выгружать нечего")
+            return 0
+        print(f"# Веб-страницы — выгрузка\n\nАдресов в списке: **{len(pages)}** · "
+              f"схема: **{self.opt['schema']}** · вложения: "
+              f"**{'скачиваем' if self.opt['assets'] else 'нет'}**\n")
+        cursor = 0 if _VERIFY else load_cursor()
+        n = len(pages)
+        cycle = False
+        try:
+            for off in range(n):
+                idx = (cursor + off) % n
+                entry = pages[idx]
+                self.budget.new_source(entry["limits"])
+                self.budget.time_check()
+                self._seed(entry, by_id)
+                self.attempted += 1
+                nxt = (idx + 1) % n
+                self.next_seed = redact_url(pages[nxt]["url"]) if nxt else ""
+                if nxt == 0:
+                    cycle = True
+                if self.stop:
+                    break
+        except Stop as e:
+            self.stop = e.reason
+        except KeyboardInterrupt:
+            self.stop = "interrupted"
+            return 130
+        self.seed_cycle_complete = cycle and not self.stop
+        if cycle:
+            self.next_seed = ""
+        self.stop = self.stop or self.asset_stop
+        if self.stop:
+            print(f"\n⏹ Stop: {self.stop}" + (" · курсор сохранён" if self.next_seed else ""))
+        elif cycle:
+            print("\n✅ цикл seed завершён")
+        return 1 if self.failed else 0
+
+    def _seed(self, entry, by_id):
+        raw = entry["url"]
+        red = redact_url(raw)
+        if not red:
+            self.failed += 1
+            self._status({"id": "", "url": raw, "query": "-", "trusted": False, "depth": 0,
+                          "parent": "-", "rel": "—", "status": "error"})
+            print(f"  ✗ {raw} — адрес не http(s) или содержит логин/пароль")
+            return False
+        qh = query_sha256(raw, self.key) if url_query(raw) else ""
+        if entry.get("extra", {}).get("seed_query_sha256"):
+            qh = str(entry["extra"]["seed_query_sha256"])
+        if qh and not self.key:
+            self.failed += 1
+            self._status({"id": "", "url": red, "query": qh[:16], "trusted": entry["trusted"],
+                          "depth": 0, "parent": "-", "rel": "—",
+                          "status": "seed-secret-missing"})
+            print(f"  ✗ {red} — seed-secret-missing: нет ключа {QUERY_KEY}")
+            return False
+        full = resolve_seed(red, qh, self.key, self.seeds)
+        if not full:
+            self.failed += 1
+            self._status({"id": "", "url": red, "query": qh[:16], "trusted": entry["trusted"],
+                          "depth": 0, "parent": "-", "rel": "—",
+                          "status": "seed-secret-missing"})
+            print(f"  ✗ {red} — seed-secret-missing: полного адреса нет в {SEEDS_CACHE}")
+            return False
+        if qh and self.a.apply and not _VERIFY:
+            self.seeds[seed_key(full, self.key)] = full
+            self.cache["seeds"][seed_key(full, self.key)] = full
+        self.policy = _domain_policy(full, entry["domain"])
+        self._resolve = _make_resolve(self.policy)
+        if not url_origin(full):
+            self.failed += 1
+            return False
+        host = urllib.parse.urlsplit(full).hostname or ""
+        if is_public_suffix(host):
+            print(psl_warning() or f"⚠️  {host} — публичный суффикс: граница домена сужается до хоста")
+        print(f"## {red} · {'доверенная' if entry['trusted'] else 'недоверенная'}"
+              f" · глубина {entry['depth']} · ширина {entry['width']}")
+        why = token_refusal(full, full, self.token, self.hosts, self.env) if self.token else ""
+        if why:
+            print(f"  ⚠️  токен не отправляется: {why}")
+        queue = [(full, 0, "")]
+        seen = {normalize_url(full)}
+        parents = {}
+        while queue:
+            if self.stop:
+                break
+            try:
+                url, depth, parent_id = queue.pop(0)
+                self.budget.time_check()
+                rec = self._page(url, depth, parent_id, entry, by_id)
+                if rec and parent_id:
+                    st = parents.get(parent_id)
+                    if st:
+                        st["inflight"] = max(0, st["inflight"] - 1)
+                        if rec.get("_new"):
+                            st["accepted"] += 1
+                        self._pump(parent_id, parents, queue, seen, by_id)
+                if rec and rec.get("_links") and depth < entry["depth"] and entry["width"] > 0:
+                    parents[rec["id"]] = {"dir": rec["dir"], "depth": depth,
+                                          "candidates": rec["_links"][:2000],
+                                          "idx": 0, "accepted": 0, "inflight": 0,
+                                          "width": entry["width"]}
+                    self._pump(rec["id"], parents, queue, seen, by_id)
+            except Stop as e:
+                self.stop = e.reason
+                break
+        if self.learn and self.tried:
+            stored = remember_hosts("WEB", self.answered) if self.answered else None
+            print(bind_report(self.tried, self.answered, stored,
+                              trusted_hosts("WEB") if stored is False else ()))
+        return True
+
+    def _pump(self, pid, parents, queue, seen, by_id):
+        st = parents.get(pid)
+        if not st:
+            return
+        while st["inflight"] < st["width"] and st["idx"] < len(st["candidates"]):
+            url = st["candidates"][st["idx"]]
+            st["idx"] += 1
+            full = normalize_url(url)
+            if not full or full in seen:
+                continue
+            host = urllib.parse.urlsplit(full).hostname or ""
+            if not self.policy(host, urllib.parse.urlsplit(full).port or 0):
+                continue
+            seen.add(full)
+            st["inflight"] += 1
+            queue.append((full, st["depth"] + 1, pid))
+
+    def _page(self, url, depth, parent_id, entry, by_id):
+        red = redact_url(url)
+        if not self.policy(urllib.parse.urlsplit(url).hostname or "",
+                           urllib.parse.urlsplit(url).port or 0):
+            self._status(self._row(url, "", entry, depth, parent_id, "forbidden-domain"))
+            return None
+        try:
+            allow, delay = self.robots.check(url, self._robots_fetch)
+        except Stop:
+            raise
+        except Exception:
+            allow, delay = False, 0
+        if not allow:
+            st = "robots-seed" if depth == 0 else "robots"
+            self._status(self._row(url, "", entry, depth, parent_id, st))
+            print(f"  ⛔ {red} — {st}")
+            return None
+        if delay > MAX_CRAWL_DELAY:
+            self._status(self._row(url, "", entry, depth, parent_id, "robots-crawl-delay"))
+            print(f"  ⛔ {red} — robots-crawl-delay {delay:g} с")
+            return None
+        if delay:
+            time.sleep(delay)
+        known = None
+        if not getattr(self.a, "force", False):
+            known = self.old_cache["pages"].get(url)
+            if known and not self._cache_ok(known, entry, depth, parent_id):
+                known = None
+        self.budget.request()
+        self.budget.time_check()
+        meta = {}
+        sent = token_for(url, entry["url"], self.token, self.hosts, self.env) if self.token else ""
+        if self.learn and sent:
+            o = url_origin(url)
+            if o and not is_loopback_host(o[1]):
+                self.tried.add(origin_text(o))
+        html, err = fetch(url, sent, known, meta, max_bytes=min(
+            PAGE_MAX_BYTES, max(1, self.budget.remaining_bytes())), resolve=self._resolve)
+        if meta.get("_bytes"):
+            self.budget.add_bytes(meta["_bytes"])
+        final = normalize_url(meta.get("final_url") or url)
+        if final and not self.policy(urllib.parse.urlsplit(final).hostname or "",
+                                     urllib.parse.urlsplit(final).port or 0):
+            self._status(self._row(final, "", entry, depth, parent_id, "forbidden-domain"))
+            print(f"  ✗ {red} — forbidden-domain")
+            return None
+        if self.learn and sent and host_answered(err):
+            o = url_origin(url)
+            if o and not is_loopback_host(o[1]):
+                self.answered.add(origin_text(o))
+        if err == NOT_MODIFIED and known:
+            pid = known.get("id") or page_id(final)
+            rec = dict(known)
+            rec.update({"id": pid, "url": redact_url(final), "parent_id": parent_id,
+                        "depth": depth, "trusted": entry["trusted"] and rec.get("trusted", True),
+                        "status": "unchanged", "_new": False,
+                        "_links": known.get("links") or []})
+            self.unchanged += 1
+            self._status(self._row(final, pid, entry, depth, parent_id, "unchanged"))
+            self.cache["pages"][url] = dict(known, at=utc_today())
+            print(f"  ✅ {red} → {known.get('path')} · не менялась (304)", flush=True)
+            return rec
+        if err:
+            st = _status_for_error(err)
+            self.failed += 1
+            self._status(self._row(url, "", entry, depth, parent_id, st))
+            print(f"  ✗ {red} — {err}")
+            return None
+        title, body, links, assets = to_markdown(html, final)
+        if not body:
+            why = ("нет beautifulsoup4/markdownify: `pip install beautifulsoup4 markdownify`"
+                   if not HAVE_PARSER else "страница пришла без текста")
+            self.failed += 1
+            self._status(self._row(final, "", entry, depth, parent_id,
+                                   "no-text" if HAVE_PARSER else "error"))
+            print(f"  ✗ {red} — {why}")
+            return None
+        pid = page_id(final)
+        existing = by_id.get(pid)
+        if existing and existing.get("dir") is not None:
+            page_dir = existing.get("dir", "")
+            slug_name = page_dir.rsplit("/", 1)[-1] if page_dir else ""
+        else:
+            parent_dir = ""
+            if parent_id:
+                prec = self.tree.get(parent_id) or by_id.get(parent_id)
+                if prec:
+                    parent_dir = prec.get("dir", "")
+            taken = self._siblings(parent_dir, by_id)
+            slug_name = unique_slug(slug_from_url(final), pid, taken)
+            page_dir = f"{parent_dir}/{slug_name}" if parent_dir else slug_name
+        rec = {
+            "id": pid, "dir": page_dir, "slug": slug_name,
+            "url": redact_url(final), "requested_url": redact_url(url),
+            "title": title, "seed": redact_url(entry["url"]),
+            "seed_query_sha256": query_sha256(entry["url"], self.key) if url_query(entry["url"]) else "",
+            "query_sha256": query_sha256(final, self.key),
+            "requested_query_sha256": query_sha256(url, self.key) if url != final else "",
+            "parent_id": parent_id, "depth": depth,
+            "trusted": bool(entry["trusted"] and self.policy(
+                urllib.parse.urlsplit(final).hostname or "",
+                urllib.parse.urlsplit(final).port or 0)),
+            "feed": bool(entry["feed"]) if entry["feed"] is not None else is_feed(final),
+            "status": "incomplete", "id_scheme": "1", "content_sha256": "pending",
+            "_links": links, "_new": existing is None, "_assets": assets,
+        }
+        if not self._write_page(rec, body, assets, entry):
+            return None
+        return rec
+
+    def _siblings(self, parent_dir, by_id):
+        taken = {"_files", "index.md", "manifest.json"}
+        prefix = (parent_dir + "/") if parent_dir else ""
+        for rec in by_id.values():
+            d = rec.get("dir") or ""
+            if d == parent_dir:
+                continue
+            if prefix and d.startswith(prefix) and "/" not in d[len(prefix):]:
+                taken.add(d[len(prefix):].casefold())
+            elif not prefix and d and "/" not in d:
+                taken.add(d.casefold())
+        return taken
+
+    def _cache_ok(self, known, entry, depth, parent):
+        try:
+            if known.get("conv") != CONVERTER:
+                return False
+            if known.get("id_scheme", "1") != "1":
+                return False
+            if known.get("status", "complete") != "complete":
+                return False
+            if bool(known.get("trusted")) != bool(entry["trusted"]):
+                return False
+            if known.get("parent_id", "") != parent:
+                return False
+            if known.get("depth") != depth:
+                return False
+            full = known.get("seed") or ""
+            if full and redact_url(full) != redact_url(entry["url"]):
+                return False
+            return bool(known.get("etag") or known.get("modified"))
+        except Exception:
+            return False
+
+    def _write_page(self, rec, body, assets, entry):
+        root = self.mirror.out
+        page_dir = rec["dir"]
+        idx_rel = f"{page_dir}/index.md"
+        full_idx = real_inside(root, idx_rel)
+        if not full_idx:
+            self.failed += 1
+            self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
+                                   rec["parent_id"], "unsafe-path"))
+            print(f"  ✗ {rec['url']} — unsafe-path")
+            return False
+        backup = None
+        if os.path.isfile(full_idx):
+            backup = os.path.join(self.tmp_backup, rec["id"][:16])
+            try:
+                os.makedirs(backup, exist_ok=True)
+                shutil.copy2(full_idx, os.path.join(backup, "index.md"))
+                man = real_inside(root, f"{page_dir}/{ASSET_DIR}/manifest.json")
+                if man and os.path.isfile(man):
+                    shutil.copy2(man, os.path.join(backup, "manifest.json"))
+            except OSError:
+                backup = None
+        manifest = load_manifest(root, page_dir)
+        manifest["assets"] = {}
+        manifest["version"] = 2
+        manifest["shared"] = False
+        rec_incomplete = dict(rec, status="incomplete", content_sha256="pending")
+        if not _atomic_write(root, idx_rel, page_text(rec_incomplete, body, [])):
+            self.failed += 1
+            self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
+                                   rec["parent_id"], "path-too-long"))
+            print(f"  ✗ {rec['url']} — путь не помещается")
+            return False
+        saved_urls = {}
+        saved_entries = {}
+        try:
+            if self.opt["assets"]:
+                for src, label in assets:
+                    try:
+                        name, ent, aerr = self._asset(src, label, rec, manifest)
+                    except Stop as e:
+                        self.asset_stop = self.asset_stop or e.reason
+                        break
+                    if name:
+                        saved_urls[src] = name
+                        saved_entries[name] = ent
+                    elif aerr:
+                        print(f"     ! вложение {redact_url(src)} — {aerr[:70]}")
+            body2 = redact_markdown(local_links(body, rec["url"], saved_urls))
+            rec2 = dict(rec, status="complete",
+                        content_sha256=content_hash(body2, saved_entries))
+            if not _atomic_write(root, idx_rel, page_text(rec2, body2, sorted(saved_entries))):
+                raise OSError("index")
+            if not save_manifest(root, page_dir, manifest):
+                raise OSError("manifest")
+        except OSError:
+            if backup:
+                try:
+                    shutil.copy2(os.path.join(backup, "index.md"), full_idx)
+                    if os.path.isfile(os.path.join(backup, "manifest.json")):
+                        shutil.copy2(os.path.join(backup, "manifest.json"),
+                                     os.path.join(root, page_dir, ASSET_DIR, "manifest.json"))
+                except OSError:
+                    pass
+            self.failed += 1
+            self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
+                                   rec["parent_id"], "error"))
+            print(f"  ✗ {rec['url']} — транзакция не завершена, прежняя копия восстановлена")
+            return False
+        finally:
+            if backup:
+                shutil.rmtree(backup, ignore_errors=True)
+        rec.update(rec2)
+        rec["_assets"] = sorted(saved_entries)
+        self.tree[rec["id"]] = {"id": rec["id"], "dir": page_dir, "rel": idx_rel,
+                                "url": rec["url"], "trusted": rec["trusted"],
+                                "status": "complete", "title": rec["title"],
+                                "depth": rec["depth"], "parent": rec["parent_id"],
+                                "query": rec["query_sha256"] or rec["seed_query_sha256"]}
+        try:
+            self.budget.page()
+        except Stop as e:
+            self.stop = e.reason
+            self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
+                                   rec["parent_id"], "complete · " + self.stop))
+            return True
+        self.files_total += len(saved_entries)
+        self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
+                               rec["parent_id"], "new" if rec.get("_new") else "updated"))
+        print(f"  ✅ {rec['url']} → {idx_rel}"
+              + (f" · вложений {len(saved_entries)}" if saved_entries else ""), flush=True)
+        key_url = rec["url"] + (("?" + url_query(rec["url"])) if url_query(rec["url"]) else "")
+        self.cache["pages"][key_url] = {
+            "id": rec["id"], "path": idx_rel, "title": rec["title"],
+            "trusted": rec["trusted"], "feed": rec["feed"],
+            "parent_id": rec["parent_id"], "depth": rec["depth"],
+            "seed": entry["url"], "etag": "", "modified": "",
+            "links": rec.get("_links") or [], "links_truncated": False,
+            "content_sha256": rec["content_sha256"], "conv": CONVERTER,
+            "at": utc_today(), "id_scheme": "1", "status": "complete"}
+        return True
+
+    def _row(self, url, pid, entry, depth, parent, status):
+        return {"id": pid, "url": redact_url(url), "query": (
+            query_sha256(url, self.key)[:16] if self.key and url_query(url) else "-"),
+            "trusted": bool(entry["trusted"]), "depth": depth,
+            "parent": parent, "rel": "", "status": status}
+
+    def _asset(self, url, label, rec, manifest):
+        red = redact_url(url)
+        if not red:
+            return "", {}, "адрес вложения не http(s)"
+        ext = os.path.splitext(urllib.parse.urlsplit(red).path)[1].lower()
+        if ext in ASSET_DENIED:
+            return "", {}, "запрещённый тип"
+        if ext and ext not in ASSET_ALLOWED:
+            return "", {}, "не в allowlist"
+        host = urllib.parse.urlsplit(url).hostname or ""
+        if not self.policy(host, urllib.parse.urlsplit(url).port or 0):
+            return "", {}, "чужой домен"
+        if red in self.asset_seen:
+            owner = self.asset_seen[red]
+            name = owner["name"]
+            src = os.path.join(self.mirror.out, owner["dir"], ASSET_DIR, name)
+            dst_dir = os.path.join(self.mirror.out, rec["dir"], ASSET_DIR)
+            if os.path.isfile(src):
+                try:
+                    os.makedirs(dst_dir, exist_ok=True)
+                    dst = os.path.join(dst_dir, name)
+                    if not os.path.exists(dst):
+                        try:
+                            os.link(src, dst)
+                        except OSError:
+                            shutil.copy2(src, dst)
+                    ent = dict(owner["entry"])
+                    ent["stored"] = "link"
+                    ent["owner_page"] = owner["page"]
+                    manifest["assets"][name] = ent
+                    return name, ent, ""
+                except OSError:
+                    pass
+            return "", {}, "прежняя копия недоступна"
+        try:
+            allow, _delay = self.robots.check(url, self._robots_fetch)
+        except Exception:
+            allow = False
+        if not allow:
+            return "", {}, "robots"
+        self.budget.asset()
+        self.budget.request()
+        self.budget.time_check()
+        meta = {}
+        data, _enc, err = _get(url, "", ASSET_TIMEOUT,
+                               max_bytes=min(ASSET_MAX_BYTES,
+                                             max(1, self.budget.remaining_bytes())),
+                               meta=meta, resolve=self._resolve)
+        if meta.get("_bytes"):
+            self.budget.add_bytes(meta["_bytes"])
+        if err:
+            return "", {}, err
+        ctype = (meta.get("content_type") or "").lower()
+        if ctype in DENIED_TYPES:
+            return "", {}, "запрещённый Content-Type"
+        if not ext:
+            ext = _ext_for_type(ctype)
+            if not ext or ctype in ("", "application/octet-stream"):
+                return "", {}, "тип не определён"
+        sha = _sha256_bytes(data)
+        name = asset_name(red, label)
+        base, e = os.path.splitext(name)
+        if e.lower() != ext:
+            name = f"{base}{ext}"
+        if not _atomic_write(self.mirror.out, f"{rec['dir']}/{ASSET_DIR}/{name}",
+                             data, binary=True):
+            return "", {}, "путь не помещается"
+        ent = {"url": red, "query_sha256": query_sha256(url, self.key) or None,
+               "sha256": sha, "bytes": len(data), "content_type": ctype,
+               "etag": meta.get("etag") or "", "modified": meta.get("modified") or "",
+               "stored": "copy", "owner_page": rec["id"]}
+        manifest["assets"][name] = ent
+        self.asset_seen[red] = {"name": name, "dir": rec["dir"], "page": rec["id"],
+                                "entry": dict(ent)}
+        return name, ent, ""
+
 class _PathLost(Exception):
     """Страница не записана: путь не помещается в эту систему."""
 
@@ -391,7 +1769,7 @@ def _read_body(r, limit: int, deadline: float) -> bytes:
 
 
 def _get(url: str, token: str, timeout: int, headers: dict | None = None,
-         meta: dict | None = None, max_bytes: int | None = None) -> tuple:
+         meta: dict | None = None, max_bytes: int | None = None, resolve=None) -> tuple:
     """(байты, кодировка, ошибка) с повтором при обрыве связи.
 
     Повторяем ровно то, что лечится ожиданием: таймаут и сброс соединения. Ответ «404»
@@ -408,7 +1786,7 @@ def _get(url: str, token: str, timeout: int, headers: dict | None = None,
     if tracer is not None:
         _RUN_STATS["calls_total"] = int(_RUN_STATS.get("calls_total") or 0) + 1
     for attempt in range(1, RETRIES + 1):
-        data, enc, err, info = _attempt(req, timeout, limit, meta, bool(headers))
+        data, enc, err, info = _attempt(req, timeout, limit, meta, bool(headers), resolve)
         planned = RETRY_WAIT * attempt * 1000 if info.get("retry") and attempt < RETRIES else 0
         info["attempt"] = attempt
         info["retry_wait_ms"] = planned
@@ -643,7 +2021,8 @@ def decode_page(raw: bytes, header_charset: str = "") -> tuple:
 
 
 def fetch(url: str, token: str = "", known: dict | None = None,
-          meta: dict | None = None) -> tuple:
+          meta: dict | None = None, max_bytes: int | None = None,
+          resolve=None) -> tuple:
     """(html, ошибка). Страницу читаем как есть: разбор — ниже и детерминированный.
 
     `known` — запомненные ETag и Last-Modified: сервер, у которого страница не менялась,
@@ -659,7 +2038,8 @@ def fetch(url: str, token: str = "", known: dict | None = None,
     started = _now()
     with _Span(_TRACER, "call", "http.fetch", service="web",
                operation="fetch") as span:
-        raw, enc, err = _get(url, token, TIMEOUT, cond or None, probe)
+        raw, enc, err = _get(url, token, TIMEOUT, cond or None, probe,
+                             max_bytes=max_bytes, resolve=resolve)
         latency = round(max(0.0, (_now() - started) * 1000.0), 3)
         status = probe.get("_status") or ("unknown" if err else "ok")
         reason = (probe.get("_reason") or "unknown") if err and err != NOT_MODIFIED \
@@ -751,14 +2131,13 @@ def to_markdown(html: str, base_url: str = "") -> tuple:
     main = soup.find("main") or soup.find("article") or soup.body or soup
 
     def ours(full: str) -> str:
-        # Тот же источник (схема, хост, порт), что у страницы; иначе пусто. Ссылка с
-        # https-страницы на `http://` того же хоста поднимается до `https://`
-        # (`upgrade_same_host`). Чужой хост или порт — пусто; адрес с логином и паролем
-        # (`user:pw@хост`) тоже: urllib его не откроет, а секрет чужой страницы попал бы в отчёт.
+        # Ссылки сохраняются ВСЕ (в т.ч. чужие): решение о домене принимает обход по
+        # `domain`, а не разбор HTML. Адрес с логином и паролем отбрасывается: urllib
+        # его не откроет, а секрет чужой страницы попал бы в отчёт.
         if "@" in urllib.parse.urlsplit(full).netloc:
             return ""
         full = upgrade_same_host(full, base_url)
-        return full if same_origin(full, base_url) else ""
+        return full if full.startswith(("http://", "https://")) else ""
 
     links, assets = [], []
     for a in main.find_all("a", href=True):
@@ -978,11 +2357,27 @@ def local_links(md: str, base_url: str, saved: dict) -> str:
     return re.sub(r"(!?\[[^\]]*\])\(([^)\s]+)[^)]*\)", repl, md)
 
 
+def redact_markdown(md: str) -> str:
+    """Убрать query/fragment у http(s)-ссылок сохранённого тела (RFC §3.4, §3.6).
+
+    Query не хранится нигде, кроме `.aurora/cache`; вместо неё в шапке `query_sha256`.
+    Ссылки на уже скачанные вложения (`_files/...`) не трогаются.
+    """
+    def repl(m):
+        target = m.group(2).strip()
+        if not target.startswith(("http://", "https://")):
+            return m.group(0)
+        red = redact_url(target)
+        return f"{m.group(1)}({red})" if red else m.group(0)
+    return re.sub(r"(!?\[[^\]]*\])\(([^)\s]+)[^)]*\)", repl, md)
+
+
 SUPERSEDED: list = []          # (старая расшифровка, новая) — для вывода после подъёма
 VERSION_TAIL_RE = re.compile(r"-[0-9a-f]{8}$")
 
 
-def convert_documents(out_dir: str, apply: bool) -> int:
+def convert_documents(out_dir: str, apply: bool, max_files: int = 500,
+                      max_minutes: int = 30) -> int:
     """Скачанный документ сразу получает текст. → сколько переведено (или будет).
 
     Перевод в текст делал отдельный шаг `kb:ingest-office`, и только для `Raw/`. Документ,
@@ -991,8 +2386,8 @@ def convert_documents(out_dir: str, apply: bool) -> int:
     же конвертером; сканы без текстового слоя не распознаём — это дорого и медленно, их берёт
     `kb:ingest-office`.
     """
-    files_dir = os.path.join(out_dir, ASSET_DIR)
-    if not os.path.isdir(files_dir):
+    dirs = _asset_dirs(out_dir)
+    if not dirs:
         return 0
     try:
         import office_ingest as OI                                   # noqa: PLC0415
@@ -1000,27 +2395,32 @@ def convert_documents(out_dir: str, apply: bool) -> int:
     except Exception:                                                # noqa: BLE001
         return 0
     made = 0
-    for name in sorted(os.listdir(files_dir)):
-        src = os.path.join(files_dir, name)
-        if not os.path.isfile(src) or os.path.splitext(name)[1].lower() not in OI.SUPPORTED:
-            continue
-        dst = OI.transcript_path(src)
-        digest = file_hash(src)
-        if OI.existing_hash(dst) == digest:
-            continue
-        if not apply:
+    started = _now()
+    for rel in dirs:
+        files_dir = os.path.join(out_dir, rel)
+        for name in sorted(os.listdir(files_dir)):
+            src = os.path.join(files_dir, name)
+            if not os.path.isfile(src) or os.path.splitext(name)[1].lower() not in OI.SUPPORTED:
+                continue
+            dst = OI.transcript_path(src)
+            digest = file_hash(src)
+            if OI.existing_hash(dst) == digest:
+                continue
+            if made >= max_files or (_now() - started) > max_minutes * 60:
+                print(f"     ! конвертация остановлена бюджетом: {made} файлов, "
+                      f"{int(_now() - started)} с")
+                return made
+            if not apply:
+                made += 1
+                continue
+            text, conv, reason = OI.run_guarded(src, "auto", use_ocr=False)
+            if not text:
+                print(f"     ! документ {name} не переведён в текст: "
+                      f"{reason or conv or 'нет конвертера'}")
+                continue
+            with open(dst, "w", encoding="utf-8") as fh:
+                fh.write(OI.render(src, text, conv, digest))
             made += 1
-            continue
-        try:
-            text, conv = OI.convert(src, "auto", use_ocr=False)
-        except Exception as e:                                       # noqa: BLE001
-            text, conv = None, f"{e}"
-        if not text:
-            print(f"     ! документ {name} не переведён в текст: {conv or 'нет конвертера'}")
-            continue
-        with open(dst, "w", encoding="utf-8") as fh:
-            fh.write(OI.render(src, text, conv, digest))
-        made += 1
     return made
 
 
@@ -1033,102 +2433,109 @@ def promote_documents(out_dir: str, apply: bool) -> int:
     знания из него нет.
 
     Поэтому расшифровку поднимаем в корень зеркала отдельной страницей. Провенанс —
-    адрес самого документа, доверие наследуется от страницы, которая на него сослалась:
-    решение о доверии человек принял для страницы, и документ с неё им же и накрыт.
+    адрес самого документа, доверие наследуется от страницы, которая на него сослалась,
+    но только внутри registrable domain seed: cross-domain документ всегда недоверенный.
     """
     made = 0
     SUPERSEDED.clear()
-    files_dir = os.path.join(out_dir, ASSET_DIR)
-    if not os.path.isdir(files_dir):
+    files_dirs = _asset_dirs(out_dir)
+    if not files_dirs:
         return 0
     # какая страница на какое вложение ссылается и с каким доверием
     owner: dict = {}
-    for name in sorted(os.listdir(out_dir)):
-        if not name.endswith(".md"):
+    for page_dir in _page_dirs(out_dir):
+        idx = os.path.join(out_dir, page_dir, "index.md") if page_dir else \
+            os.path.join(out_dir, "index.md")
+        if not os.path.isfile(idx):
             continue
-        text = open(os.path.join(out_dir, name), encoding="utf-8", errors="ignore").read()
+        text = open(idx, encoding="utf-8", errors="ignore").read()
         # Доверие — поле шапки, а не подстрока в ней: заголовок `Отзывы, trusted: true` в одну
         # строку иначе делал доверенными расшифровки всех вложений чужой страницы. Шапку
         # читаем тем же `file_head`, что и `kb:trust`: оборванная или незакрытая шапка
         # (подложная черта в заголовке прежнего файла) доверия не даёт.
-        head, state = file_head(os.path.join(out_dir, name))
+        head, state = file_head(idx)
         head = head or ""
         trusted = state == "ok" and head_flag(head)
         page_url = (head_scalar(head, "url") or "").split(" ")[0]
-        for m in re.finditer(rf"\({re.escape(ASSET_DIR)}/([^)]+)\)", text):
-            owner.setdefault(m.group(1), (trusted, page_url))
+        page_seed = (head_scalar(head, "seed") or page_url).split(" ")[0]
+        man = load_manifest(out_dir, page_dir)
+        for m in re.finditer(rf"\((?:\.\./)*{re.escape(ASSET_DIR)}/([^)]+)\)", text):
+            asset_url = ((man.get("assets") or {}).get(m.group(1)) or {}).get("url") or ""
+            owner.setdefault(m.group(1), (trusted, page_url, asset_url, page_seed))
 
-    for name in sorted(os.listdir(files_dir)):
-        if not name.endswith(".md"):
-            continue
-        stem = name[:-3]
-        binary = next((f for f in os.listdir(files_dir)
-                       if f.startswith(stem) and not f.endswith(".md")), "")
-        dest = os.path.join(out_dir, f"{stem}.md")
-        superseded = ""
-        if binary in owner:
-            trusted, page_url = owner[binary]
-        else:
-            # Страница больше не ссылается на этот файл. Чаще всего это новая версия: сайт
-            # выложил документ под тем же именем с другим хвостом, и страница ведёт уже на
-            # него. Решение о доверии принято для страницы и накрывает обе версии, а старая
-            # получает отметку, чем заменена. Раньше она молча становилась «не доверять» с
-            # пустым адресом, и карточки падали в черновики с основанием «галочка не стоит».
-            family = VERSION_TAIL_RE.sub("", stem)
-            newer = sorted(f for f in owner
-                           if VERSION_TAIL_RE.sub("", os.path.splitext(f)[0]) == family)
-            prev_head, prev_state = file_head(dest) if os.path.isfile(dest) else (None, "none")
-            prev_head = prev_head or ""
-            # Прежнюю расшифровку, шапка которой оборвана или не закрыта, не «отмываем» в
-            # доверенную: решение о доверии из неё не читается — False, а не None.
-            torn = prev_state in ("open", "split", "quote")
-            was_trusted = False if torn else head_trust(prev_head)
-            was_url = None if torn else head_scalar(prev_head, "url")
-            if newer:
-                trusted, page_url = owner[newer[-1]]
-                superseded = os.path.splitext(newer[-1])[0] + ".md"
-                SUPERSEDED.append((f"{stem}.md", superseded))
-            elif was_trusted is not None:
-                # Страницы нет, но решение о доверии уже было принято — сохраняем его.
-                trusted = was_trusted
-                page_url = (was_url or "").split(" ")[0]
+    for rel in files_dirs:
+        files_dir = os.path.join(out_dir, rel)
+        for name in sorted(os.listdir(files_dir)):
+            if not name.endswith(".md"):
+                continue
+            stem = name[:-3]
+            binary = next((f for f in os.listdir(files_dir)
+                           if f.startswith(stem) and not f.endswith(".md")), "")
+            if not binary:
+                continue
+            document_rel = f"{rel}/{binary}"
+            dest = os.path.join(out_dir, f"{stem}.md")
+            superseded = ""
+            trusted = False
+            page_url = ""
+            if binary in owner:
+                trusted, page_url, asset_url, page_seed = owner[binary]
+                if (trusted and asset_url and page_seed
+                        and registrable_domain(asset_url) != registrable_domain(page_seed)):
+                    trusted = False
             else:
-                trusted, page_url = False, ""
-        src = open(os.path.join(files_dir, name), encoding="utf-8", errors="ignore").read()
-        body = body_of(src).strip()
-        title = re.sub(r"-[0-9a-f]{8}$", "", stem).replace("-", " ").strip()
-        text = ("---\n"
-                f'title: "{title}"\n'
-                f"url: {page_url}\n"
-                f"trusted: {'true' if trusted else 'false'}\n"
-                "source_kind: web-document\n"
-                + (f"superseded_by: {superseded}\n" if superseded else "")
-                + f"document: {ASSET_DIR}/{binary}\n"
-                "---\n\n"
-                f"# {title}\n\n"
-                f"> Текст документа, снятый машиной с `{binary}`. Истина — оригинал; "
-                "при верификации цитировать следует его.\n\n"
-                f"{body}\n")
-        was = open(dest, encoding="utf-8").read() if os.path.isfile(dest) else None
-        if was != text:
-            made += 1
-            if apply:
-                open(dest, "w", encoding="utf-8").write(text)
+                # Страница больше не ссылается на этот файл. Чаще всего это новая версия: сайт
+                # выложил документ под тем же именем с другим хвостом, и страница ведёт уже на
+                # него. Решение о доверии принято для страницы и накрывает обе версии, а старая
+                # получает отметку, чем заменена. Раньше она молча становилась «не доверять» с
+                # пустым адресом, и карточки падали в черновики с основанием «галочка не стоит».
+                family = VERSION_TAIL_RE.sub("", stem)
+                newer = sorted(f for f in owner
+                               if VERSION_TAIL_RE.sub("", os.path.splitext(f)[0]) == family)
+                prev_head, prev_state = file_head(dest) if os.path.isfile(dest) else (None, "none")
+                prev_head = prev_head or ""
+                # Прежнюю расшифровку, шапка которой оборвана или не закрыта, не «отмываем» в
+                # доверенную: решение о доверии из неё не читается — False, а не None.
+                torn = prev_state in ("open", "split", "quote")
+                was_trusted = False if torn else head_trust(prev_head)
+                was_url = None if torn else head_scalar(prev_head, "url")
+                if newer:
+                    trusted, page_url, asset_url, page_seed = owner[newer[-1]]
+                    if (trusted and asset_url and page_seed
+                            and registrable_domain(asset_url) != registrable_domain(page_seed)):
+                        trusted = False
+                    superseded = os.path.splitext(newer[-1])[0] + ".md"
+                    SUPERSEDED.append((f"{stem}.md", superseded))
+                elif was_trusted is not None:
+                    # Страницы нет, но решение о доверии уже было принято — сохраняем его.
+                    trusted = was_trusted
+                    page_url = (was_url or "").split(" ")[0]
+                else:
+                    trusted, page_url = False, ""
+            src = open(os.path.join(files_dir, name), encoding="utf-8", errors="ignore").read()
+            body = body_of(src).strip()
+            title = re.sub(r"-[0-9a-f]{8}$", "", stem).replace("-", " ").strip()
+            text = ("---\n"
+                    f'title: "{title}"\n'
+                    f"url: {page_url}\n"
+                    f"trusted: {'true' if trusted else 'false'}\n"
+                    "source_kind: web-document\n"
+                    + (f"superseded_by: {superseded}\n" if superseded else "")
+                    + f"document: {document_rel}\n"
+                    "---\n\n"
+                    f"# {title}\n\n"
+                    f"> Текст документа, снятый машиной с `{binary}`. Истина — оригинал; "
+                    "при верификации цитировать следует его.\n\n"
+                    f"{body}\n")
+            was = open(dest, encoding="utf-8").read() if os.path.isfile(dest) else None
+            if was != text:
+                made += 1
+                if apply:
+                    _atomic_write(out_dir, f"{stem}.md", text)
     return made
 
 
-class WebMirror(BoardMirror):
-    banner = "Web sync state — генерируется web_export.py, не править руками"
-    count_label = "Pages"
-    columns = ("#", "URL", "Trusted", "Local Path", "Status")
-
-    def __init__(self, out: str):
-        super().__init__(out)
-        self.rows: list = []          # (url, trusted, rel, статус)
-
-    def state_rows(self) -> list:
-        return [f"| {i} | {url} | {'да' if tr else 'нет'} | {rel} | {st} |"
-                for i, (url, tr, rel, st) in enumerate(sorted(self.rows, key=lambda r: r[2]), 1)]
+WebMirror = SiteMirror
 
 
 def run(a) -> int:
@@ -1158,234 +2565,475 @@ def run(a) -> int:
         _TRACER = old
 
 
+def _validate_opt(opt):
+    for e in opt["pages"]:
+        if not (0 <= e["depth"] <= 999):
+            return "depth-invalid"
+        if not (0 <= e["width"] <= 999):
+            return "width-invalid"
+        if e["domain"] not in ("same_origin", "registrable", "any"):
+            return "domain-invalid"
+        for v in list(e["limits"].values()) + list(opt["run"].values()):
+            if v < 0:
+                return "limit-invalid"
+    if opt["run"]["max_requests"] > 1_000_000:
+        return "limit-invalid"
+    return ""
+
+
+def _write_journal(mirror, stop="", next_seed="", attachments=0):
+    mirror.write_state()
+    path = mirror.state_path
+    try:
+        text = open(path, encoding="utf-8").read()
+    except OSError:
+        return
+    extra = []
+    if attachments:
+        extra.append(f"**Attachments:** {attachments}")
+    extra.append(f"**Stop:** {stop or '-'}")
+    if next_seed:
+        extra.append(f"**Next:** {next_seed}")
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("**Pages:**"):
+            lines[i + 1:i + 1] = extra
+            break
+    else:
+        lines[1:1] = extra
+    _atomic_write(os.path.dirname(path) or ".", os.path.basename(path),
+                  "\n".join(lines) + "\n")
+
+
+def share_assets(root: str) -> int:
+    """Вложение, на которое ссылаются две и более страницы, — в корневой `_files`.
+
+    Скачивание уникально за прогон, но раскладка зависит от числа владельцев: один
+    владелец держит файл у себя (`copy`/`link`), общий — в корневом `_files`, чтобы
+    обновление одной страницы не рвало ссылку другой. Проход идёт после обхода,
+    когда владельцы уже известны.
+    """
+    pages = _page_dirs(root)
+    if not pages:
+        return 0
+    owners: dict = {}
+    manifests: dict = {}
+    for page_dir in pages:
+        man = load_manifest(root, page_dir)
+        manifests[page_dir] = man
+        for name, ent in (man.get("assets") or {}).items():
+            url = (ent or {}).get("url") or ""
+            if url:
+                owners.setdefault(url, []).append((page_dir, name, ent))
+    shared = {u: rows for u, rows in owners.items() if len(rows) >= 2}
+    if not shared:
+        return 0
+    root_man = load_manifest(root, "")
+    root_man["shared"] = True
+    moved = 0
+    for url, rows in sorted(shared.items()):
+        first_dir, first_name, first_ent = rows[0]
+        src = os.path.join(root, first_dir, ASSET_DIR, first_name)
+        if not os.path.isfile(src):
+            continue
+        sha = first_ent.get("sha256") or _sha256_file(src)
+        name = first_name
+        dst = os.path.join(root, ASSET_DIR, name)
+        if os.path.isfile(dst) and _sha256_file(dst) != sha:
+            base, ext = os.path.splitext(first_name)
+            name = f"{base}-{sha[:8]}{ext}"
+            dst = os.path.join(root, ASSET_DIR, name)
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.normcase(src) != os.path.normcase(dst):
+                if os.path.exists(dst):
+                    try:
+                        os.link(dst, dst + ".keep")
+                        os.replace(src, dst)
+                        os.remove(dst + ".keep")
+                    except OSError:
+                        shutil.copy2(src, dst)
+                else:
+                    os.replace(src, dst)
+        except OSError:
+            continue
+        ent = dict(first_ent)
+        ent.update(stored="shared", owner_page=None, shared=True, sha256=sha, name=name)
+        root_man.setdefault("assets", {})[name] = ent
+        moved += 1
+        for page_dir, old_name, old_ent in rows:
+            page_dir_abs = os.path.join(root, page_dir)
+            old = os.path.join(page_dir_abs, ASSET_DIR, old_name)
+            if os.path.normcase(old) != os.path.normcase(dst) and os.path.exists(old):
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+            man = manifests[page_dir]
+            page_ent = dict(old_ent)
+            page_ent.update(stored="shared", owner_page=None, shared=True,
+                            sha256=sha, name=name)
+            man.setdefault("assets", {}).pop(old_name, None)
+            man["assets"][name] = page_ent
+            link = os.path.relpath(os.path.join(root, ASSET_DIR),
+                                   page_dir_abs).replace(os.sep, "/")
+            idx = os.path.join(page_dir_abs, "index.md")
+            try:
+                text = open(idx, encoding="utf-8").read()
+            except OSError:
+                continue
+            new = text.replace(f"]({ASSET_DIR}/{old_name})", f"]({link}/{name})")
+            if new != text:
+                head, _state = file_head(idx)
+                title = head_scalar(head or "", "title") or ""
+                body = body_of(new)
+                prefix = f"# {title}\n\n"
+                if title and body.startswith(prefix):
+                    body = body[len(prefix):]
+                body = body.split("\n\n## Вложения", 1)[0]
+                digest = content_hash(body, man.get("assets") or {})
+                # шапка не меняется, кроме content_sha256: заменяем только эту строку
+                new = re.sub(r"(?m)^content_sha256: .*$",
+                             f"content_sha256: {digest}", new, count=1)
+                _atomic_write(root, f"{page_dir}/index.md", new)
+            save_manifest(root, page_dir, man)
+    if moved:
+        os.makedirs(os.path.join(root, ASSET_DIR), exist_ok=True)
+        save_manifest(root, "", root_man)
+    return moved
+
+
+def _prune_site(mirror, run, apply: bool) -> int:
+    known = {"update_log.md"}
+    unaccounted = []
+    for pid, rec in (run.tree or {}).items():
+        d = rec.get("dir", "")
+        known.add(f"{d}/index.md")
+        known.add(f"{d}/{ASSET_DIR}/manifest.json")
+        man = load_manifest(mirror.out, d)
+        for name in man.get("assets", {}):
+            known.add(f"{d}/{ASSET_DIR}/{name}")
+        files_dir = os.path.join(mirror.out, d, ASSET_DIR)
+        if os.path.isdir(files_dir):
+            for f in os.listdir(files_dir):
+                if f == "manifest.json" or f not in man.get("assets", {}):
+                    unaccounted.append(f"{d}/{ASSET_DIR}/{f}")
+    for name in os.listdir(mirror.out) if os.path.isdir(mirror.out) else []:
+        if name.endswith(".md"):
+            known.add(name)
+    extra = mirror.extra_files(known)
+    foreign = [r for r in extra if r not in unaccounted]
+    if foreign or unaccounted:
+        print("\n⚠️  FOREIGN/неучтённые файлы — --prune их не трогает:")
+        for rel in sorted(foreign + unaccounted)[:50]:
+            print(f"   {rel}")
+        return 1
+    if not extra:
+        return 0
+    cited = mirror.cited_index()
+    live = [r.get("rel", "") for r in run.rows if r.get("status") in ("complete", "new",
+                                                                      "updated", "unchanged")]
+    keep = mirror.keep_set(live=live, cited=cited)
+    if not apply:
+        print(f"\n(dry-run) будет удалено файлов: {len(extra)}")
+        return 0
+    gone = mirror.prune(extra, keep)
+    print(f"\nУдалено файлов снятых ссылок: {gone} (карточками занято: {len(cited)})")
+    return 0
+
+
 def _run_impl(a) -> int:
     cfg = config_text()
-    pages = pages_from_config(cfg)
-    if not pages:
-        # Одна строка, а не образец конфига: шаг стоит в маршруте «Обновить базу», и в
-        # проекте без веб-страниц образец из двенадцати строк печатался на каждом прогоне.
-        # Образец блока — в `--help`.
+    opt = web_config(cfg)
+    if getattr(a, "allow_proxy", False):
+        opt["allow_proxy"] = True
+    bad = _validate_opt(opt)
+    if bad:
+        print(f"web_export: {bad} — исправьте блок web: в aurora.config.yml")
+        return 2
+    if not opt["pages"]:
         print("web_export: веб-страниц в конфиге нет — выгружать нечего "
               "(добавить: «Настройки проекта» → «Веб-страницы»; образец блока — --help)")
         return 0
-    opt = settings_from_config(cfg)
+    if not opt["allow_proxy"] and urllib.request.getproxies():
+        print("web_export: proxy-refused — в окружении есть прокси, а `allow_proxy` не включён; "
+              "разрешить: `allow_proxy: true` (или --allow-proxy)")
+        return 2
     global ALLOW_PRIVATE
     ALLOW_PRIVATE = list(opt["allow_private"])
-    del PATH_LOST[:]
-    # Окружение вместе с файлом машины: при прямом запуске из консоли привязка хостов и
-    # разрешение http из файла иначе молча не действовали бы (в панели их кладёт child_env).
-    env = read_env()
-    token = env.get("WEB_PERSONAL_TOKEN", "") or env.get("WEB_PAT", "")
-    # Привязка токена к хостам: строка машины главнее; без неё — хосты, где токен уже сработал
-    # в первом прогоне (`.aurora/state/trusted-hosts.json`): страница, добавленная в общий
-    # конфиг позже на другом хосте, токен не получит (BL-SEC-05). Диалогов нет (ADR-026).
-    hosts = token_hosts(env)
-    learn = bool(token and not hosts and not trusted_hosts("WEB"))
-    if token and not hosts:
-        hosts = trusted_hosts("WEB")
-    tried: set = set()       # хосты, куда токен реально ушёл (свой компьютер не считается)
-    answered: set = set()    # из них те, что ответили: успех, 304 или любой HTTP-статус
-    mirror = WebMirror(a.out)
-    os.makedirs(mirror.out, exist_ok=True)
-    print(f"# Веб-страницы — выгрузка\n\nАдресов в списке: **{len(pages)}** · "
-          f"глубина обхода: **{opt['depth']}** · вложения: "
-          f"**{'скачиваем' if opt['assets'] else 'нет'}** · "
-          f"потолок страниц на адрес: {opt['max_pages']}\n")
-    failed = files_total = unchanged = 0
-    seen: set = set()
-    today = utc_today()
-    cache = {} if getattr(a, "force", False) else load_page_cache()
-    fresh_cache: dict = {}
-    for seed, trusted, feed in pages:
-        queue = [(seed, 0)]
-        taken = 0
-        print(f"## {seed} · {'доверенная' if trusted else 'недоверенная'}"
-              + (" · лента: карточка только на предмет, не на событие" if feed else ""))
-        why = token_refusal(seed, seed, token, hosts, env)
-        if why:
-            print(f"  ⚠️  токен не отправляется: {why}")
-        while queue and taken < opt["max_pages"]:
-            url, depth = queue.pop(0)
-            if url in seen:
-                continue
-            seen.add(url)
-            known = cache.get(url)
-            if known and not cache_usable(known, mirror.out, trusted, seed, feed, today):
-                known = None
-            meta: dict = {}
-            sent = token_for(url, seed, token, hosts, env)
-            html, err = fetch(url, sent, known, meta)
-            if meta.get("charset_unknown"):
-                print(f"  ⚠️  {url} — кодировка не определена: нечитаемые байты заменены на «�»")
-            o = url_origin(url) if learn and sent else ()
-            if o and not is_loopback_host(o[1]):
-                tried.add(origin_text(o))
-                if host_answered(err):
-                    answered.add(origin_text(o))
-            if err == NOT_MODIFIED and known:
-                rel = known["rel"]
-                unchanged += 1
-                taken += 1
-                fresh_cache[url] = known
-                mirror.rows.append((url, trusted, rel, "без изменений"))
-                print(f"  ✅ [{taken}/{opt['max_pages']}] {url} → {rel} · не менялась (304)",
-                      flush=True)
-                if depth + 1 < opt["depth"]:
-                    queue += [(l, depth + 1) for l in known.get("links", []) if l not in seen]
-                time.sleep(PAUSE)
-                continue
-            if err:
-                failed += 1
-                print(f"  ✗ {url} — {err}")
-                mirror.rows.append((url, trusted, "—", f"ошибка: {err[:60]}"))
-                continue
-            title, body, links, assets = to_markdown(html, url)
-            if not body:
-                failed += 1
-                why = ("нет beautifulsoup4/markdownify: `pip install beautifulsoup4 markdownify`"
-                       if not HAVE_PARSER else
-                       "страница пришла без текста: содержимое рисует JS либо сайт отдал "
-                       "заглушку вместо документа")
-                print(f"  ✗ {url} — {why}")
-                mirror.rows.append((url, trusted, "—",
-                                    "нет библиотек разбора" if not HAVE_PARSER
-                                    else "страница без текста"))
-                continue
-            rel = slug(url, title)
-            path = os.path.join(mirror.out, rel)
+    old_proxies = getattr(_common, "EGRESS_PROXIES", None)
+    if not opt["allow_proxy"]:
+        _common.EGRESS_PROXIES = {}
+    lock = Lock()
+    if a.apply and not _VERIFY and not lock.acquire():
+        print(f"web_export: lock — другой прогон держит {LOCK_FILE}")
+        return 2
+    try:
+        key = load_query_key(create=bool(a.apply and not _VERIFY))
+        seeds = load_seeds()
+        env = read_env()
+        token = env.get("WEB_PERSONAL_TOKEN", "") or env.get("WEB_PAT", "")
+        hosts = token_hosts(env)
+        learn = bool(token and not hosts and not trusted_hosts("WEB"))
+        if token and not hosts:
+            hosts = trusted_hosts("WEB")
+        mirror = SiteMirror(a.out)
+        run = TreeRun(a, opt, mirror, key, seeds, token, env, hosts, learn)
+        if _VERIFY:
+            opt["run"]["max_pages"] = 25
+            opt["run"]["max_assets"] = min(opt["run"]["max_assets"] or 5000, 5000)
+        rc = run.run()
+        mirror.rows = []
+        for row in run.rows:
+            rec = dict(row)
+            t = (run.tree or {}).get(rec.get("id") or "")
+            rec["rel"] = t.get("rel", "—") if t else "—"
+            mirror.rows.append(rec)
+        if a.apply and not _VERIFY:
+            shared = share_assets(mirror.out)
+            if shared:
+                print(f"\nОбщих вложений в корневом _files: {shared}")
+        if a.apply and not _VERIFY:
+            _write_journal(mirror, run.stop if run.stop else "",
+                           run.next_seed if not run.seed_cycle_complete else "",
+                           run.files_total)
+            merged = dict(run.old_cache.get("pages") or {})
+            merged.update(run.cache.get("pages") or {})
+            run.cache["pages"] = merged
+            run.cache["seeds"] = dict(seeds)
+            save_cache(run.cache)
+            save_seeds(seeds)
+            save_cursor(0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
+                                                           % max(1, len(opt["pages"]))))
+        if a.apply and not _VERIFY:
+            converted = convert_documents(mirror.out, True,
+                                          opt["run"].get("max_convert_files", 500),
+                                          opt["run"].get("max_convert_minutes", 30))
+            if converted:
+                print(f"\nДокументов переведено в текст: {converted}")
+            lifted = promote_documents(mirror.out, True)
+            if lifted:
+                print(f"\nРасшифровок документов поднято в источники: {lifted}")
+        if a.prune and not _VERIFY:
+            if not run.seed_cycle_complete and run.stop:
+                print("\n--prune не выполняется: цикл seed не завершён (Stop)")
+            else:
+                prc = _prune_site(mirror, run, a.apply)
+                if prc:
+                    rc = max(rc, prc)
+        print(f"\n{'✅' if a.apply else '(dry-run)'} страниц: {run.rows and sum(1 for r in run.rows if r.get('status') in ('complete', 'new', 'updated', 'unchanged'))} · "
+              f"вложений: {run.files_total} · ошибок: {run.failed} · зеркало: {mirror.out}")
+        if not a.apply:
+            print("Записать: `--apply`")
+        _RUN_STATS["pages"] = run.rows and len(run.rows)
+        _RUN_STATS["attachments"] = run.files_total
+        return 0 if rc == 0 or run.stop else rc
+    finally:
+        if not opt["allow_proxy"]:
+            _common.EGRESS_PROXIES = old_proxies
+        lock.release()
 
-            def store(md: str, files: list, write: bool = True, url=url, title=title,
-                      trusted=trusted, seed=seed, feed=feed, path=path) -> tuple:
-                text = card_text(url, title, trusted, md, seed, files, feed)
-                was = open(path, encoding="utf-8").read() if os.path.isfile(path) else None
-                if a.apply and write and was != text:
-                    try:
-                        open(path, "w", encoding="utf-8").write(text)
-                    except OSError as e:
-                        if not path_overflow(e, path):
-                            raise
-                        raise _PathLost(path) from e
-                return text, was
+def _legacy_head(path):
+    head, state = file_head(path)
+    head = head or ""
+    return {
+        "title": head_scalar(head, "title") or "",
+        "url": (head_scalar(head, "url") or "").split(" ")[0],
+        "trusted": head_trust(head) is True,
+        "feed": head_scalar(head, "feed") == "true",
+        "seed": (head_scalar(head, "seed") or "").split(" ")[0],
+    }, state
 
-            # Новую страницу записываем СРАЗУ, до вложений. Вложений у страницы бывает
-            # полтора десятка, качаются они минуты, и прогон, прерванный посередине,
-            # оставлял на диске картинки без страницы: работа сделана, а записи о ней нет.
-            # Ссылки в этом первом варианте ведут на сайт; после вложений текст
-            # перезаписывается с локальными.
-            # Страница, что уже лежит на диске, с локальными ссылками, так не пишется:
-            # вариант со ссылками на сайт стёрся бы ровно на время загрузки вложений и
-            # вернулся бы к локальным, то есть файл дважды за прогон менялся туда и обратно
-            # (дифф в git, смена времени файла) ради текста, которого никто не прочтёт.
-            # Её пишем один раз, когда вложения уже скачаны.
-            will_fetch = bool(opt["assets"] and assets)
-            try:
-                text, was = store(body, [], write=not (will_fetch and os.path.isfile(path)))
-            except _PathLost:
-                lose_path(PATH_LOST, f"страница {url}", path)
-                print(f"  ✗ {url} — путь не помещается в эту систему, страница не сохранена")
-                mirror.rows.append((url, trusted, "—", "длинный путь"))
-                continue
-            status = ""
-            if not will_fetch or was is None:
-                status = "без изменений" if was == text else ("обновлена" if was else "новая")
-            # Говорим о странице СРАЗУ. Вложений у неё бывает полтора десятка, качаются
-            # они минуты, и шаг, молчащий всё это время, по логам неотличим от зависшего:
-            # человек видит «## раздел» и тишину, хотя страница уже на диске.
-            print(f"  {'✅' if a.apply else '(dry-run)'} [{taken + 1}/{opt['max_pages']}] "
-                  f"{url} → {rel}" + (f" · {status}" if status else "")
-                  + (f" · вложений к загрузке {len(assets)}" if assets else ""), flush=True)
-            saved: dict = {}
-            if opt["assets"]:
-                for src, label in assets:
-                    name, aerr = fetch_asset(src, mirror.out, a.apply, label)
-                    if name:
-                        saved[src] = name
-                    elif aerr:
-                        print(f"     ! вложение {src} — {aerr[:70]}")
-                if saved:
-                    text, _ = store(local_links(body, url, saved), list(saved.values()))
-                else:
-                    # ни одно вложение не пришло: страницу всё равно обновляем, со
-                    # ссылками на сайт — иначе правка на сайте не дошла бы до зеркала
-                    text, _ = store(body, [])
-                status = "без изменений" if was == text else ("обновлена" if was else "новая")
-            if meta.get("charset_unknown"):
-                # признак доходит до таблицы состояния зеркала, а страница не кэшируется:
-                # иначе следующий прогон ответил бы 304 и предупреждение пропало
-                status = (status or "без изменений") + " · кодировка не определена"
-            mirror.rows.append((url, trusted, rel, status))
-            if a.apply and (meta.get("etag") or meta.get("modified")) \
-                    and not meta.get("charset_unknown"):
-                fresh_cache[url] = {"etag": meta.get("etag", ""), "modified": meta.get("modified", ""),
-                                    "rel": rel, "links": list(links), "trusted": bool(trusted),
-                                    "seed": seed, "feed": bool(feed), "conv": CONVERTER,
-                                    "at": today}
-            files_total += len(saved)
-            taken += 1
-            if saved:
-                print(f"     вложений сохранено: {len(saved)}", flush=True)
-            if depth + 1 < opt["depth"]:
-                queue += [(l, depth + 1) for l in links if l not in seen]
-            time.sleep(PAUSE)
-        if queue:
-            print(f"  … потолок {opt['max_pages']} страниц исчерпан, "
-                  f"в очереди осталось {len(queue)}")
-    # Привязка — из источников (схема+хост+порт), которые ответили: вечно мёртвый адрес в списке
-    # не лишает защиты. Не ответившие в привязку не входят и токена больше не получат, пока
-    # человек не впишет их строкой; итог — одна строка в выводе, молчания нет.
-    if learn and tried:
-        stored = remember_hosts("WEB", answered) if answered else None
-        print(bind_report(tried, answered, stored,
-                          trusted_hosts("WEB") if stored is False else ()))
-    # Расшифровки скачанных документов поднимаем в корень зеркала: их текст — источник
-    # знания наравне со страницей, а из `_files/` разбор его не увидит.
-    converted = convert_documents(mirror.out, a.apply)
-    if converted:
-        print(f"\nДокументов переведено в текст: {converted}")
-    lifted = promote_documents(mirror.out, a.apply)
-    if lifted:
-        print(f"\nРасшифровок документов поднято в источники: {lifted}")
-    for old, new in SUPERSEDED:
-        print(f"  документ заменён новой версией: {old} → {new} — доверие старой сохранено, "
-              "карточки стоит перевести на новую")
-    if a.apply:
-        mirror.write_state()
-        save_page_cache(fresh_cache)
-    keep = {r[2] for r in mirror.rows if r[2] != "—"}
-    extra = [r for r in mirror.disk_rels(only_md=False)
-             if os.path.basename(r) not in keep and not r.startswith(ASSET_DIR)
-             and not is_promoted_document(os.path.join(mirror.out, r))]
-    if extra:
-        cited = cited_by_cards(mirror.out, extra)
-        report_stale("web", extra, mirror.out)
-        lost_pages = sum(1 for r in mirror.rows if r[3] == "длинный путь")
-        if a.prune and a.apply and lost_pages:
-            # страница, которую не удалось записать, не должна унести прежнюю копию того же адреса
-            print(f"\nНе убираю: страниц не записано из-за длины пути ({lost_pages}) — их прежние копии выглядели бы снятыми")
-        elif a.prune and a.apply:
-            gone = 0
-            for rel in extra:
-                if rel in cited:
-                    continue
-                try:
-                    os.remove(os.path.join(mirror.out, rel))
-                    gone += 1
-                except OSError:
-                    pass
-            print(f"\nУдалено файлов снятых ссылок: {gone} "
-                  f"(на {len(cited)} ссылаются карточки — оставлены)")
-    if PATH_LOST:
-        print("\n" + loss_summary(PATH_LOST, "файлов зеркала"))
-    too_long = sum(1 for r in mirror.rows if r[3] == "длинный путь")       # страница не записана: путь
-    print(f"\n{'✅' if a.apply else '(dry-run)'} страниц: {len(seen) - failed - too_long} · "
-          f"вложений: {files_total} · ошибок: {failed} · зеркало: {mirror.out}"
-          + (f" · не менялись (304): {unchanged}" if unchanged else ""))
+
+def _migration_plan(out, key):
+    files = old_flat_layout(out)
+    plan = []
+    seen = {}
+    for name in files:
+        full = os.path.join(out, name)
+        meta, state = _legacy_head(full)
+        url = meta["url"]
+        red = redact_url(url)
+        if not red:
+            continue
+        qh = query_sha256(url, key) if url_query(url) else ""
+        if url_query(url) and not key:
+            return None, "seed-secret-missing"
+        pid = legacy_id(url, key)
+        base = slug_from_url(url)
+        plan.append({"from": name, "url": red, "full": url, "id": pid,
+                     "title": meta["title"], "trusted": meta["trusted"],
+                     "feed": meta["feed"], "seed": redact_url(meta["seed"] or url),
+                     "q": qh, "base": base, "state": state})
+    groups = {}
+    for p in plan:
+        groups.setdefault(p["base"].casefold(), []).append(p)
+    taken = set()
+    for base, items in groups.items():
+        if len(items) > 1:
+            for p in items:
+                p["slug"] = unique_slug(p["base"], p["id"], taken)
+        else:
+            p = items[0]
+            p["slug"] = unique_slug(p["base"], p["id"], taken)
+    return plan, ""
+
+
+def _write_migration_map(records):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = MIGRATION_TMP
+    with gzip.open(tmp, "wt", encoding="utf-8") as f:
+        for r in records:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    os.replace(tmp, MIGRATION_MAP)
+
+
+def _journal(record):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(MIGRATION_JOURNAL, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def migrate_layout(a) -> int:
+    """План/apply/rollback старого плоского зеркала (RFC §3.9, AC-16)."""
+    out = a.out
+    if a.rollback:
+        return _rollback_layout(a)
+    key = load_query_key(create=True)
+    plan, err = _migration_plan(out, key)
+    if err:
+        print(f"web_export: {err} — без ключа id старой страницы с query не вычислить")
+        return 2
+    if plan is None:
+        return 2
+    if not plan:
+        print("web_export: старого плоского зеркала нет — переносить нечего")
+        return 0
     if not a.apply:
-        print("Записать: `--apply`")
-    _RUN_STATS["pages"] = len(seen)
-    _RUN_STATS["attachments"] = files_total
-    return 1 if failed else 0
+        for p in plan:
+            print(f"  {p['from']} → {p['slug']}/index.md  (id {p['id'][:20]}…)")
+        print(f"\n(dry-run) страниц к переносу: {len(plan)}; "
+              f"журнал: {MIGRATION_JOURNAL}, карта: {MIGRATION_MAP}")
+        _write_migration_map([{"step": "plan", "from": p["from"],
+                               "to": f"{p['slug']}/index.md", "id": p["id"]} for p in plan])
+        return 0
+    done = []
+    try:
+        for p in plan:
+            src = os.path.join(out, p["from"])
+            page_dir = p["slug"]
+            target = os.path.join(out, page_dir, "index.md")
+            if real_inside(out, f"{page_dir}/index.md") != os.path.realpath(target):
+                print(f"✗ unsafe-path: {p['from']}")
+                return 2
+            meta, _state = _legacy_head(src)
+            raw = open(src, encoding="utf-8", errors="replace").read()
+            body = body_of(raw)
+            asset_names = re.findall(rf"\({re.escape(ASSET_DIR)}/([^)]+)\)", body)
+            body = re.split(r"\n## Вложения\s*\n", body)[0].rstrip() + "\n"
+            manifest = {"version": 2, "shared": False, "assets": {}}
+            for name in asset_names:
+                old_asset = os.path.join(out, ASSET_DIR, name)
+                if not os.path.isfile(old_asset):
+                    continue
+                data_rel = f"{page_dir}/{ASSET_DIR}/{name}"
+                if not _atomic_write(out, data_rel, open(old_asset, "rb").read(), binary=True):
+                    continue
+                manifest["assets"][name] = {
+                    "url": "", "query_sha256": None,
+                    "sha256": _sha256_file(os.path.join(out, data_rel)),
+                    "bytes": os.path.getsize(os.path.join(out, data_rel)),
+                    "content_type": "", "etag": "", "modified": "",
+                    "stored": "copy", "owner_page": p["id"]}
+            rec = {"id": p["id"], "id_scheme": "legacy", "url": p["url"],
+                   "title": p["title"] or p["url"], "seed": p["seed"],
+                   "parent_id": "", "trusted": p["trusted"], "status": "complete",
+                   "feed": p["feed"], "query_sha256": p["q"],
+                   "content_sha256": content_hash(body, manifest["assets"]),
+                   "dir": page_dir}
+            if not _atomic_write(out, f"{page_dir}/index.md",
+                                 page_text(rec, body, list(manifest["assets"]))):
+                print(f"✗ {p['from']} — путь не помещается")
+                return 2
+            save_manifest(out, page_dir, manifest)
+            st = os.stat(src)
+            _journal({"step": "apply", "from": p["from"],
+                      "to": f"{page_dir}/index.md", "id": p["id"]})
+            done.append({"step": "apply", "from": p["from"],
+                         "to": f"{page_dir}/index.md", "id": p["id"],
+                         "size": st.st_size, "mtime": int(st.st_mtime),
+                         "sha256": _sha256_file(src)})
+            os.remove(src)
+        _write_migration_map(done)
+    finally:
+        try:
+            import resource
+            print(f"max_rss_kb: {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}")
+        except Exception:
+            pass
+    print(f"✅ перенесено страниц: {len(done)}; карта: {MIGRATION_MAP}")
+    return 0
 
+
+def _rollback_layout(a) -> int:
+    if not os.path.isfile(MIGRATION_MAP):
+        print(f"web_export: карты переноса нет ({MIGRATION_MAP}) — откатывать нечего")
+        return 2
+    try:
+        records = [json.loads(line) for line in gzip.open(MIGRATION_MAP, "rt", encoding="utf-8")
+                   if line.strip()]
+    except (OSError, ValueError) as e:
+        print(f"web_export: карта не читается: {e}")
+        return 2
+    moved = 0
+    for r in reversed(records):
+        if r.get("step") != "apply":
+            continue
+        src = os.path.join(a.out, r["to"])
+        dst = os.path.join(a.out, r["from"])
+        if not os.path.isfile(src):
+            continue
+        if not a.deep:
+            st = os.stat(src)
+            if (st.st_size != r.get("size") or int(st.st_mtime) != r.get("mtime")):
+                print(f"✗ {r['to']} изменён после переноса — откат остановлен")
+                return 1
+        elif _sha256_file(src) != r.get("sha256"):
+            print(f"✗ {r['to']} изменён после переноса — откат остановлен")
+            return 1
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.replace(src, dst)
+            _journal({"step": "rollback", "from": r["to"], "to": r["from"]})
+            moved += 1
+        except OSError as e:
+            print(f"✗ {r['to']}: {e}")
+            return 1
+    print(f"✅ откат: возвращено файлов {moved}")
+    return 0
+
+
+def diagnose_tree(a) -> int:
+    """Read-only дерево: страницы, вложения, сироты; без summary/limit."""
+    mirror = SiteMirror(a.out)
+    tree = mirror.load_tree()
+    print(f"# Дерево {a.out}\n")
+    for pid, rec in sorted(tree.items(), key=lambda kv: kv[1].get("rel", "")):
+        print(f"{rec.get('rel')}  id={pid[:16]}…  status={rec.get('status')}  "
+              f"parent={rec.get('parent') or '-'}  trusted={rec.get('trusted')}")
+        d = rec.get("dir", "")
+        man = load_manifest(a.out, d)
+        for name, ent in sorted(man.get("assets", {}).items()):
+            print(f"   {ASSET_DIR}/{name}  {ent.get('stored')}  {ent.get('bytes')}б")
+        files_dir = os.path.join(a.out, d, ASSET_DIR)
+        if os.path.isdir(files_dir):
+            for f in sorted(os.listdir(files_dir)):
+                if f != "manifest.json" and f not in man.get("assets", {}):
+                    print(f"   ⚠ неучтённый {ASSET_DIR}/{f}")
+    known = {r.get("rel", "") for r in tree.values()}
+    for rel in mirror.extra_files(known):
+        print(f"⚠ лишний: {rel}")
+    return 0
 
 def main() -> int:
     global _VERIFY
@@ -1406,7 +3054,21 @@ def main() -> int:
     ap.add_argument("--verify", action="store_true", help="гейт детерминизма: две выгрузки подряд")
     ap.add_argument("--force", action="store_true",
                     help="не спрашивать сервер «не менялась ли»: скачать и разобрать всё заново")
+    ap.add_argument("--deep", action="store_true",
+                    help="rollback: пересчитать содержимое, а не доверять manifest+size+mtime")
+    ap.add_argument("--allow-proxy", action="store_true",
+                    help="разрешить прокси из окружения (по умолчанию sync отказывает)")
+    ap.add_argument("--migrate-layout", action="store_true",
+                    help="план переноса старого плоского зеркала; с --apply — перенос")
+    ap.add_argument("--rollback", action="store_true",
+                    help="откат переноса по карте (--migrate-layout --rollback)")
+    ap.add_argument("--diagnose-tree", action="store_true",
+                    help="read-only: показать дерево страниц, вложений и сирот")
     a = ap.parse_args()
+    if a.migrate_layout:
+        return migrate_layout(a)
+    if a.diagnose_tree:
+        return diagnose_tree(a)
     if a.verify:
         _VERIFY = True
         try:
@@ -1416,6 +3078,38 @@ def main() -> int:
             _VERIFY = False
     return run(a)
 
+
+
+def _ext_for_type(ctype):
+    table = {"application/pdf": ".pdf",
+             "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+             "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+             "text/plain": ".txt", "text/csv": ".csv", "application/zip": ".zip",
+             "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif",
+             "image/webp": ".webp", "video/mp4": ".mp4", "video/webm": ".webm",
+             "audio/mpeg": ".mp3"}
+    return table.get(ctype, "")
+
+
+def load_cursor():
+    try:
+        with open(os.path.join(STATE_DIR, "web_cursor.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        return max(0, int(data.get("next_seed", 0)))
+    except (OSError, ValueError, TypeError):
+        return 0
+
+
+def save_cursor(idx):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = os.path.join(STATE_DIR, "web_cursor.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"next_seed": int(idx)}, f)
+        os.replace(tmp, os.path.join(STATE_DIR, "web_cursor.json"))
+    except OSError:
+        pass
 
 if __name__ == "__main__":
     from sources_core import run_main
