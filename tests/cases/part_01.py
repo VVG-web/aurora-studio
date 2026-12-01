@@ -1723,6 +1723,7 @@ def test_only_neutral_hosts_in_tracked_files(tmp: Path):
              "schemas.openxmlformats.org", "cdn.jsdelivr.net", "openfontlicense.org",
              "raw.githubusercontent.com",   # обновление кита читает VERSION с GitHub (1.124.0)
              "pypi.org",   # надстройки движка сверяют версию, которую поставит pip (1.138.0)
+             "publicsuffix.org",   # источник данных PSL: адрес скачивания записан в docs/dependencies.md
              "pythonhosted.org",   # файлы пакетов PyPI: установка надстроек различает их и частный индекс (BL-SEC-21)
              "bitbucket.org",   # облачный Bitbucket — сервер модуля провайдера Git (1.154.0)
              "purl.org", "schemas.microsoft.com",   # OPC/Office XML namespaces: стандартные пространства имён, не контур заказчика

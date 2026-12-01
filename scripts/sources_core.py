@@ -1027,7 +1027,7 @@ class SiteMirror(Mirror):
             dirs[:] = sorted(d for d in dirs
                              if d != "_files" and not d.startswith("."))
             if "index.md" in files:
-                rel = os.path.relpath(dirpath, self.out).replace("\\", "/")
+                rel = os.path.relpath(dirpath, os.path.abspath(self.out)).replace("\\", "/")
                 out.append("" if rel == "." else rel)
         return sorted(out)
 

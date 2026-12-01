@@ -834,6 +834,10 @@ def test_an_unchanged_web_page_is_not_downloaded_again(tmp: Path):
 
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == "/robots.txt":
+                self.send_response(404)
+                self.end_headers()
+                return
             if self.headers.get("If-None-Match") == state["etag"]:
                 state["cond"] += 1
                 self.send_response(304)
@@ -868,7 +872,7 @@ def test_an_unchanged_web_page_is_not_downloaded_again(tmp: Path):
             W.run(args)
 
     def page() -> Path:
-        return next(p for p in out.glob("*.md") if p.name not in ("update_log.md", "sync_state.md"))
+        return next(p for p in out.rglob("index.md") if W.ASSET_DIR not in p.parts)
 
     try:
         run_once()
@@ -923,24 +927,29 @@ def test_a_mirrored_page_is_not_rewritten_back_and_forth(tmp: Path):
     real_open = open
 
     def counting_open(path, mode="r", *args, **kw):
-        if "w" in mode and str(path).endswith(".md") and "Sources" in str(path):
+        if "w" in mode and str(path).endswith((".md", ".md.part")) and "Sources" in str(path):
             writes.append(str(path))
         return real_open(path, mode, *args, **kw)
 
-    saved_attrs = {k: getattr(W, k) for k in ("config_text", "fetch", "to_markdown",
-                                              "fetch_asset", "PAUSE", "ALLOW_PRIVATE")}
+    saved_attrs = {k: getattr(W, k) for k in ("config_text", "_fetch_page", "_get", "to_markdown",
+                                              "PAUSE", "ALLOW_PRIVATE")}
+    real_asset = W.TreeRun._asset
     W.config_text = lambda: f"web:\n  allow_private: [127.0.0.1]\n  pages:\n    - url: {url}\n      trusted: true\n"
-    W.fetch = lambda u, token, known=None, meta=None: ("<html></html>", "")
+    W._fetch_page = lambda u, token="", known=None, meta=None, **kw: ("<html></html>", "")
+    W._get = lambda u, token="", timeout=0, headers=None, meta=None, **kw: (b"", "", "HTTP 404")
     W.to_markdown = lambda html, u: ("Документы", state["body"], [], [(asset, "Приказ")])
     W.PAUSE = 0
     W.open = counting_open
     fail_assets = {"on": False}
 
-    def fake_asset(src, out_dir, apply, label=""):
+    def fake_asset(self, src, label, rec, manifest):
         if fail_assets["on"]:
-            return "", "сайт не отвечает"
-        return "Приказ-11111111.pdf", ""
-    W.fetch_asset = fake_asset
+            return "", {}, "сайт не отвечает"
+        name = "Приказ-11111111.pdf"
+        ent = {"url": src, "sha256": "0" * 64, "bytes": 1, "stored": "copy"}
+        manifest.setdefault("assets", {})[name] = ent
+        return name, ent, ""
+    W.TreeRun._asset = fake_asset
 
     out = tmp / "Sources" / "Web"
     args = argparse.Namespace(out=str(out), apply=True, prune=False, verify=False)
@@ -949,12 +958,12 @@ def test_a_mirrored_page_is_not_rewritten_back_and_forth(tmp: Path):
         writes.clear()
         with contextlib.redirect_stdout(io.StringIO()):
             W.run(args)
-        page = [p for p in writes if os.path.basename(p) != "update_log.md"]
+        page = [p for p in writes if not os.path.basename(p).startswith(("update_log.md", "sync_state.md"))]
         return len(page)
 
     try:
         first = run_once()
-        pages = [p for p in out.glob("*.md") if p.name not in ("update_log.md", "sync_state.md")]
+        pages = [p for p in out.rglob("index.md")]
         assert len(pages) == 1, f"страница не записана: {list(out.iterdir())}"
         text = pages[0].read_text(encoding="utf-8")
         assert "_files/Приказ-11111111.pdf" in text, f"ссылка не стала локальной:\n{text}"
@@ -972,6 +981,7 @@ def test_a_mirrored_page_is_not_rewritten_back_and_forth(tmp: Path):
     finally:
         for k, v in saved_attrs.items():
             setattr(W, k, v)
+        W.TreeRun._asset = real_asset
         if hasattr(W, "open"):
             del W.open
 

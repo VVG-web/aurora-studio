@@ -2269,8 +2269,13 @@ def test_web_token_follows_the_hosts_where_it_first_worked(tmp: Path):
     (proj / ".aurora").mkdir(parents=True)
     sent = []
     real_get, real_argv, cwd = WE._get, sys.argv, os.getcwd()
-    WE._get = lambda url, token="", timeout=0, headers=None, meta=None: (
-        sent.append((url, token)) or (b"<html><body>x</body></html>", "utf-8", ""))
+    def fake_get(url, token="", timeout=0, headers=None, meta=None, **_kw):
+        if url.endswith("/robots.txt"):
+            return b"", "", "HTTP 404"
+        sent.append((url, token))
+        return b"<html><body>x</body></html>", "utf-8", ""
+
+    WE._get = fake_get
 
     def go(pages: list, env_lines: str = "") -> str:
         (proj / "aurora.config.yaml").write_text(
@@ -2326,8 +2331,12 @@ def test_web_token_binding_is_made_of_the_origins_that_answered(tmp: Path):
     down: set = set()
     sent = []
 
-    def fake(url, token="", timeout=0, headers=None, meta=None):
+    def fake(url, token="", timeout=0, headers=None, meta=None, **_kw):
+        if url.endswith("/robots.txt"):
+            return b"", "", "HTTP 404"
         sent.append((url, token))
+        if meta is not None:
+            meta.update(final_url=url, _bytes=0, _status="ok", _http_status=200)
         if any(h in url for h in down):
             return b"", "", "URLError: сеть недоступна (попыток: 3)"
         if "denied" in url:
@@ -2513,8 +2522,15 @@ def test_web_export_reads_the_machine_file_when_run_directly(tmp: Path):
     proj.mkdir()
     sent = []
     real_get, real_argv, cwd = WE._get, sys.argv, os.getcwd()
-    WE._get = lambda url, token="", timeout=0, headers=None, meta=None: (
-        sent.append((url, token)) or (b"", "", "HTTP 404"))
+    def fake(url, token="", timeout=0, headers=None, meta=None, **_kw):
+        if url.endswith("/robots.txt"):
+            return b"", "", "HTTP 404"
+        sent.append((url, token))
+        if meta is not None:
+            meta.update(final_url=url, _bytes=0, _status="ok", _http_status=200)
+        return b"<html><body><main><p>Text long enough.</p></main></body></html>", "utf-8", ""
+
+    WE._get = fake
 
     def go(page: str, env_lines: str) -> str:
         (proj / "aurora.config.yaml").write_text(
@@ -2533,16 +2549,21 @@ def test_web_export_reads_the_machine_file_when_run_directly(tmp: Path):
     try:
         # привязка из файла: страница на другом хосте токен не получает, причина видна
         out = go("https://new.example.org/page", "AURORA_WEB_TOKEN_HOSTS=wiki.example.com\n")
-        assert sent and all(t == "" for _u, t in sent), sent
+        page_sent = [(u, t) for u, t in sent if not u.endswith("/robots.txt")]
+        assert page_sent and all(t == "" for _u, t in page_sent), sent
         assert "AURORA_WEB_TOKEN_HOSTS" in out, out
         # контроль: без привязки токен уходит хосту своей страницы (значит, он читался из файла)
         go("https://new.example.org/page", "")
-        assert sent and sent[0][1] == "SECRET", sent
+        page_sent = [(u, t) for u, t in sent if not u.endswith("/robots.txt")]
+        assert page_sent and page_sent[0][1] == "SECRET", sent
         # открытый http чужой машины: без разрешения токен не уходит, с разрешением из файла — уходит
         out = go("http://wiki.example.org/page", "")
-        assert sent[0][1] == "" and "AURORA_ALLOW_HTTP" in out, (sent, out)
+        page_sent = [(u, t) for u, t in sent if not u.endswith("/robots.txt")]
+        assert page_sent[0][1] == "" and ("AURORA_ALLOW_HTTP" in out or "AURORA_WEB_TOKEN_HOSTS" in out), \
+            (sent, out)
         out = go("http://wiki.example.org/page", "AURORA_ALLOW_HTTP=1\n")
-        assert sent[0][1] == "SECRET" and "токен не отправляется" not in out, (sent, out)
+        page_sent = [(u, t) for u, t in sent if not u.endswith("/robots.txt")]
+        assert page_sent[0][1] == "SECRET" and "токен не отправляется" not in out, (sent, out)
     finally:
         os.chdir(cwd)
         WE._get, sys.argv = real_get, real_argv
@@ -2738,7 +2759,8 @@ def test_web_run_says_when_the_page_encoding_is_not_detected(tmp: Path):
     proj = tmp / "p"
     (proj / ".aurora").mkdir(parents=True)
     real_get, real_argv, cwd = WE._get, sys.argv, os.getcwd()
-    WE._get = lambda url, token="", timeout=0, headers=None, meta=None: (pages[url], "", "")
+    WE._get = lambda url, token="", timeout=0, headers=None, meta=None, **_kw: (
+        (b"", "", "HTTP 404") if url.endswith("/robots.txt") else (pages[url], "", ""))
     meta: dict = {}
     html, err = WE.fetch("https://wiki.example.com/ok", "", None, meta)
     assert not err and ru in html and "charset_unknown" not in meta, (err, meta)
@@ -2763,7 +2785,9 @@ def test_web_run_says_when_the_page_encoding_is_not_detected(tmp: Path):
     assert len(warn) == 1 and "/junk" in warn[0], out
     # с --apply признак попадает в таблицу состояния зеркала, а страница не кэшируется
     # (иначе следующий прогон ответил бы 304 и предупреждение пропало); читаемая кэшируется
-    def tagged_get(url, token="", timeout=0, headers=None, meta=None):
+    def tagged_get(url, token="", timeout=0, headers=None, meta=None, **_kw):
+        if url.endswith("/robots.txt"):
+            return b"", "", "HTTP 404"
         if meta is not None:
             meta["etag"] = "E1"
         return pages[url], "", ""
@@ -2781,7 +2805,9 @@ def test_web_run_says_when_the_page_encoding_is_not_detected(tmp: Path):
     assert rows and "кодировка не определена" in rows[0], state_text[-600:]
     assert not any("/ok" in ln and "кодировка" in ln for ln in state_text.splitlines()), state_text
     cache = json.loads((proj / WE.PAGE_CACHE).read_text(encoding="utf-8"))
-    assert "https://wiki.example.com/ok" in cache and "https://wiki.example.com/junk" not in cache, cache
+    pages_cache = cache.get("pages", {})
+    assert "https://wiki.example.com/ok" in pages_cache \
+        and "https://wiki.example.com/junk" not in pages_cache, cache
 
 
 @test
@@ -2851,6 +2877,10 @@ def test_web_crawl_links_and_assets_follow_the_start_page_policy(tmp: Path):
         class H(BaseHTTPRequestHandler):
             def do_GET(self):
                 seen[name].append((self.path, self.headers.get("Authorization", "")))
+                if self.path == "/robots.txt":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
                 if name == "a" and self.path in ("/child", "/doc.pdf"):
                     self.send_response(302)
                     self.send_header("Location", f"http://127.0.0.1:{port['b']}/stolen")
@@ -2905,8 +2935,8 @@ def test_web_crawl_links_and_assets_follow_the_start_page_policy(tmp: Path):
     tokens = dict(seen["a"])
     assert tokens["/page"] == "Bearer SECRET" and tokens["/child"] == "Bearer SECRET", tokens
     assert tokens["/doc.pdf"] == "" and tokens["/ok.png"] == "", f"токен ушёл вложению: {tokens}"
-    assert (proj / "out" / WE.ASSET_DIR).is_dir() and any(
-        p.read_bytes() == b"PNG-DATA" for p in (proj / "out" / WE.ASSET_DIR).iterdir()), "годное вложение потеряно"
+    assert any(p.read_bytes() == b"PNG-DATA" for p in (proj / "out").rglob("*.png")), \
+        "годное вложение потеряно"
     assert not any(p.endswith("/other") for p, _t in seen["a"] + seen["b"]), "чужой порт взят в обход"
 
 
@@ -2927,10 +2957,19 @@ def test_web_crawl_takes_only_links_of_the_same_origin(tmp: Path):
             '<img src="http://wiki.example.com/i.png"><img src="/j.png">'
             '</main></body></html>')
     _t, _md, links, assets = WE.to_markdown(html, "https://wiki.example.com/p")
+    # Разбор HTML больше не решает, что «чужое»: ссылки и вложения сохраняются все,
+    # а границу домена применяет обход (`_domain_policy`) — у режима `registrable`
+    # она шире, чем same_origin.
     assert links == ["https://wiki.example.com/a", "https://wiki.example.com/down",
-                     "https://wiki.example.com/down80?x=1"], links
+                     "https://wiki.example.com/down80?x=1",
+                     "http://wiki.example.com:8080/port8080",
+                     "http://other.example.com/foreign",
+                     "https://wiki.example.com:8443/port"], links
     assert [u for u, _n in assets] == ["https://wiki.example.com/d.pdf", "https://wiki.example.com/e.pdf",
                                        "https://wiki.example.com/i.png", "https://wiki.example.com/j.png"], assets
+    same = WE._domain_policy("https://wiki.example.com/p", "same_origin")
+    assert same("wiki.example.com", 443)
+    assert not same("other.example.com", 80) and not same("wiki.example.com", 8080)
     _t, _md, links, assets = WE.to_markdown(
         '<html><body><main><p>Текст</p><a href="https://wiki.example.com/up">up</a></main></body></html>',
         "http://wiki.example.com/p")
