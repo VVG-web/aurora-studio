@@ -88,6 +88,7 @@ import bots as BOTS                              # noqa: E402 — боты пр�
 import path_budget as PB                         # noqa: E402 — длина путей на Windows, macOS и Linux
 import mcp_tokens as MT                          # noqa: E402 — реестр токенов MCP
 import aurora_guard as G                         # noqa: E402 — вход, права, пределы частоты, аудит
+import aurora_setup as AS                        # noqa: E402 — настройка проекта: чтение, редакция web seed
 
 # Токен сессии. Страница его не получает «просто так»: он выдаётся в обмен на одноразовый
 # код (`issue_launch_code`), а дальше идёт заголовком `X-Aurora-Token`. Переданный новому
@@ -5032,6 +5033,11 @@ def read_text(path: str, limit: int = 400_000) -> str:
 FORM_SCALARS = ("name", "slug", "base_url", "space", "project_key", "default_jql",
                 "scrub", "verified_threshold_pct")
 
+# Отказы формы настройки, которые RFC 0019 §4.11 называет машинными кодами.
+# Панель отвечает 400 и отдаёт `code`; запись конфига при этом не происходит.
+SETUP_INVALID_CODES = ("url-invalid", "depth-invalid", "width-invalid", "domain-invalid",
+                       "limit-invalid", "seed-secret-missing")
+
 
 def config_value(text: str, key: str, default: str = "") -> str:
     """Скаляр конфига — общим правилом движка."""
@@ -5050,6 +5056,28 @@ def config_values(text: str) -> dict:
         out["confluence_" + key] = yaml_word(conf, key, "") if conf else ""
     jira = text.split("\n  jira:", 1)[1].split("\n  auth:", 1)[0] if "\n  jira:" in text else ""
     out["jira_base_url"] = config_value(jira, "base_url") if jira else ""
+    # Веб-настройки: форма получает значения схемы 2 в том же виде, что пишет
+    # `aurora_setup`; полный seed с query не отдаётся — только редактированный URL
+    # и `seed_query_sha256`. `web_source_max_disk_mb` — умолчание новой записи,
+    # а не ключ конфига: у каждой страницы свой `max_disk_mb`.
+    web = AS.read_config_text(text)
+    for name in ("web_schema", "web_assets", "web_allow_private"):
+        out[name] = str(web.get(name, ""))
+    for name in AS.WEB_RUN_LIMITS:
+        out["web_" + name] = str(web.get("web_" + name, ""))
+    out["web_source_max_disk_mb"] = str(AS.WEB_SOURCE_LIMITS["max_disk_mb"])
+    out["web_allow_proxy"] = "true" if web.get("web_allow_proxy") else "false"
+    out["web_pages"] = [{"url": row.get("url", ""), "trusted": bool(row.get("trusted")),
+                         "seed_query_sha256": row.get("seed_query_sha256") or None}
+                        for row in web.get("web_page_rows", [])]
+    out["web_page_options"] = {}
+    for row in web.get("web_page_rows", []):
+        qhash = str(row.get("seed_query_sha256") or "")
+        key = f'{row.get("url", "")}#{qhash[:16]}' if qhash else str(row.get("url", ""))
+        out["web_page_options"][key] = {
+            **{name: row.get(name) for name in AS.WEB_PAGE_KEYS},
+            "seed_query_sha256": qhash or None,
+        }
     return out
 
 
@@ -9493,7 +9521,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._known(project):
                 return
             cfg_text = read_text(os.path.join(project, "aurora.config.yaml"))
-            self.send_json({"text": cfg_text, "path": "aurora.config.yaml",
+            # Полный seed с query живёт только в `.aurora/cache/web_seeds.json`;
+            # странице, ответам и логам достаётся `scheme://host/path`.
+            self.send_json({"text": AS.redact_config_text(cfg_text), "path": "aurora.config.yaml",
                             "values": config_values(cfg_text)})
         elif u.path == "/api/paths":
             project = q.get("project", [""])[0]
@@ -10387,7 +10417,8 @@ class Handler(BaseHTTPRequestHandler):
             project = payload.get("project", "")
             if not self._known(project):
                 return
-            self.send_json(self._write_config(project, payload.get("text", "")))
+            res = self._write_config(project, payload.get("text", ""))
+            self.send_json(res, 400 if res.get("code") else 200)
             return
         if u.path == "/api/report/forget":
             project = payload.get("project", "")
@@ -10516,7 +10547,8 @@ class Handler(BaseHTTPRequestHandler):
             project = payload.pop("project", "")
             if not self._known(project):
                 return
-            self.send_json(self._run_setup(project, payload))
+            res = self._run_setup(project, payload)
+            self.send_json(res, 400 if res.get("code") in SETUP_INVALID_CODES else 200)
             return
         if u.path == "/api/sources":
             project = payload.get("project", "")
@@ -11018,7 +11050,16 @@ class Handler(BaseHTTPRequestHandler):
             return {"error": "слишком большой файл"}
         if "project:" not in text:
             return {"error": "в тексте нет блока project: — это не похоже на конфиг Авроры"}
-        new = text if text.endswith("\n") else text + "\n"
+        # Редактор мог получить уже редактированную копию: полный seed с query живёт
+        # только в кэше и в ключе. `prepare_config_text` прячет query, считает
+        # `seed_query_sha256` и оставляет файл пользователя тем же, если менять нечего.
+        try:
+            new = AS.prepare_config_text(project, text)
+        except AS.WebConfigError as e:
+            return {"error": e.message, "code": e.code}
+        except Exception as e:
+            return {"error": f"не удалось записать: {e}"}
+        new = new if new.endswith("\n") else new + "\n"
         # То же правило, что у `mcp_write`: сохранение без правок не трогает ни файл, ни копию «до».
         if os.path.isfile(path) and read_text(path) == new:
             return {"ok": True, "unchanged": True, "path_findings": path_findings(project),
@@ -11027,7 +11068,9 @@ class Handler(BaseHTTPRequestHandler):
             if os.path.isfile(path):
                 backup = path + ".bak"
                 with open(backup, "w", encoding="utf-8") as f:
-                    f.write(read_text(path))
+                    # Копия «до» не должна вернуть в git полный seed с query:
+                    # он уже перенесён в `.aurora/cache/web_seeds.json`.
+                    f.write(AS.redact_config_text(read_text(path)))
             with open(path, "w", encoding="utf-8") as f:
                 f.write(new)
         except Exception as e:
@@ -11174,6 +11217,11 @@ class Handler(BaseHTTPRequestHandler):
         bad = attachment_answers_error(answers, read_text(os.path.join(project, "aurora.config.yaml")))
         if bad:
             return {"error": bad}
+        # Проверка до запуска: код ошибки RFC 0019 (`depth-invalid` и т. п.)
+        # возвращается панели, а конфиг при отказе не переписывается вовсе.
+        code, why = AS.validate_web_answers(project, answers)
+        if code:
+            return {"error": why, "code": code}
         try:
             p = subprocess.run([python_executable(), path, "--target", project, "--json", "-"],
                                input=json.dumps(answers, ensure_ascii=False),
@@ -11181,7 +11229,14 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return {"error": str(e)}
         if p.returncode != 0:
-            return {"error": (p.stderr or p.stdout)[-500:]}
+            err = (p.stderr or p.stdout)[-500:]
+            # Скрипт вернул отказ уже сам: код берём из его текста, чтобы панель
+            # показала причину, а не общий «настройка не записалась».
+            code = next((c for c in SETUP_INVALID_CODES if c in err), "")
+            out = {"error": err}
+            if code:
+                out["code"] = code
+            return out
         return {"ok": True, "log": (p.stdout or "").splitlines()[-8:], "path_findings": path_findings(project)}
 
     def _edit_roots(self, payload: dict) -> dict:

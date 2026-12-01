@@ -19,8 +19,9 @@
 либо ответы подаются в stdin построчно.
 """
 from __future__ import annotations
-import argparse, re, sys
+import argparse, hashlib, hmac, json, os, re, secrets, subprocess, sys, tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 # ---------- лёгкий разбор нашего фиксированного YAML (без PyYAML) ----------
@@ -32,8 +33,526 @@ from aurora_common import (ATTACH_MAX_MB, ATTACH_MODES, attachment_answers_probl
                            config_hosts, confluence_block, yaml_scalar, yaml_str, yaml_word)
 
 
-def read_config(path: Path) -> dict:
+# ---------- веб-настройки: схема 2, редакция URL, ключ query и кэш seed ----------
+
+# Схема блока `web:` (RFC 0019 §4.1). Глубина и ширина — свойства ссылки, поэтому
+# живут в записи страницы; лимиты прогона остаются на блоке. Старый плоский конфиг
+# (`depth`, `max_pages` без схемы) читается с приведением к этим значениям, а не
+# угадывается: `depth: 3` означал «два уровня ниже seed», `max_pages: 60` — ширину
+# и потолок источника.
+WEB_SCHEMA = 2
+WEB_RUN_LIMITS = {"max_pages": 1000, "max_assets": 5000, "max_total_mb": 2048,
+                  "max_minutes": 120, "max_requests": 5000, "max_disk_mb": 16384,
+                  "max_convert_files": 500, "max_convert_minutes": 30,
+                  "max_unpacked_mb": 200, "max_memory_mb": 512, "max_crawl_delay": 5}
+WEB_SOURCE_LIMITS = {"max_pages": 200, "max_assets": 2000, "max_total_mb": 512,
+                     "max_minutes": 60, "max_disk_mb": 16384}
+WEB_LEGACY_SOURCE_LIMITS = {"max_pages": 60, "max_assets": 500, "max_total_mb": 512,
+                            "max_minutes": 60, "max_disk_mb": 16384}
+WEB_FIXED_LIMITS = {"max_unpacked_mb": 200, "max_memory_mb": 512, "max_crawl_delay": 5}
+WEB_MAX_REQUESTS_CAP = 1_000_000
+WEB_PAGE_KEYS = ("depth", "width", "domain", "feed", "max_pages", "max_assets",
+                 "max_total_mb", "max_disk_mb", "max_minutes")
+WEB_GLOBAL_KEYS = ("assets", "max_pages", "max_assets", "max_total_mb", "max_minutes",
+                   "max_requests", "max_disk_mb", "max_convert_files", "max_convert_minutes",
+                   "max_unpacked_mb", "max_memory_mb", "max_crawl_delay", "allow_proxy")
+WEB_DOMAINS = ("same_origin", "registrable", "any")
+WEB_BAD_URL = "адрес должен быть http(s), без логина и пароля"
+
+
+class WebConfigError(Exception):
+    """Отказ веб-настройки с кодом из RFC §4.11 (form/setup)."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _url_parts(url: str):
+    """`urlsplit` для http(s) без userinfo или None. Ошибка разбора — тоже None."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            return None
+        if parts.username is not None or parts.password is not None:
+            return None
+        parts.port                       # нечисловой порт бросает ValueError
+    except ValueError:
+        return None
+    return parts
+
+
+def url_problem(url: str) -> str:
+    """Причина отказа адреса или пустая строка. Полный URL сюда приходит только на входе."""
+    text = str(url or "").strip()
+    if not text or any(ch.isspace() or ord(ch) < 32 for ch in text):
+        return WEB_BAD_URL
+    parts = _url_parts(text)
+    if parts is None:
+        return WEB_BAD_URL
+    return ""
+
+
+def redact_url(url: str) -> str:
+    """`scheme://host/path`: query отбрасывается целиком, userinfo и fragment не попадают."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+        if not parts.scheme or not parts.hostname:
+            return ""
+        parts.port                       # нечисловой порт — не URL
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").rstrip(".").lower()
+    try:
+        # Синк (`web_export.py`) канонизирует хост в IDNA и без точки в конце;
+        # ключ кэша seed должен совпасть с его `redact_url`.
+        host = host.encode("idna").decode("ascii")
+    except (UnicodeError, UnicodeDecodeError):
+        pass
+    if ":" in host:
+        host = f"[{host}]"
+    port = parts.port
+    if port is not None and not ((parts.scheme.lower() == "http" and port == 80)
+                                 or (parts.scheme.lower() == "https" and port == 443)):
+        host = f"{host}:{port}"
+    path = parts.path or "/"
+    return f"{parts.scheme.lower()}://{host}{path}"
+
+
+def _redacted_url(url: str) -> str:
+    """Редактированный URL; у неразбираемого адреса userinfo не остаётся наружу."""
+    redacted = redact_url(url)
+    if redacted:
+        return redacted
+    raw = str(url or "").strip().split("?", 1)[0]
+    return "" if "@" in raw else raw
+
+
+def _web_query_key_path(project) -> Path:
+    return Path(project) / ".aurora" / "state" / "web_query.key"
+
+
+def _win_user() -> str:
+    return os.environ.get("USERNAME") or os.environ.get("USER") or ""
+
+
+def _win_restrict(path: Path, directory: bool = False) -> bool:
+    """DACL только текущего пользователя (Windows). Ошибка — False, ключ не создаётся.
+
+    На POSIX ничего не делает: права задаёт `chmod`. Аргументы передаются списком, без
+    shell: имя пользователя из окружения, а не литерал `%USERNAME%` в командной строке.
+    """
+    if os.name != "nt":
+        return True
+    user = _win_user()
+    if not user:
+        return False
+    try:
+        r = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            return False
+        q = subprocess.run(["icacls", str(path)], capture_output=True, text=True, timeout=30)
+        if q.returncode != 0:
+            return False
+        grants = [ln for ln in q.stdout.splitlines()
+                  if user.casefold() in ln.casefold() and "(F)" in ln]
+        if len(grants) != 1 or "(" + "I" + ")" in grants[0]:
+            return False
+        # `Get-Acl` подтверждает, что FullControl не унаследован и принадлежит только user.
+        acl = ("$a=Get-Acl -LiteralPath $env:AURORA_ACL_PATH; "
+               "$a.Access | ForEach-Object { \"$($_.IdentityReference)|$($_.FileSystemRights)|"
+               "$($_.IsInherited)\" }")
+        g = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", acl],
+                           capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "AURORA_ACL_PATH": str(path)})
+        lines = [ln.strip() for ln in (g.stdout or "").splitlines() if ln.strip()]
+        if g.returncode != 0 or len(lines) != 1:
+            return False
+        who, rights, inherited = (part.strip() for part in lines[0].split("|"))
+        return (who.casefold().endswith(user.casefold()) and "FullControl" in rights
+                and inherited.casefold() == "false")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def load_web_query_key(project, create: bool = False):
+    """32 байта ключа HMAC из `.aurora/state/web_query.key` или None.
+
+    Ключ не пересоздаётся при чтении: потеря ключа делает прежние `query_sha256`
+    нечитаемыми, и синк обязан сказать `seed-secret-missing`, а не молча начать
+    с нового ключа. Создание — только явное (`create=True`) и только атомарной
+    записью; на POSIX файл 0600 и каталог 0700, на Windows DACL до записи.
+    """
+    path = _web_query_key_path(project)
+    if path.is_file():
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return None
+        if len(data) != 32:
+            return None
+        if os.name != "nt":
+            # Каталог состояния — тоже секрет: 0755 показывает имена, а ключ
+            # должен лежать в 0700. Старый каталог чиним, а не принимаем молча.
+            try:
+                if (path.parent.stat().st_mode & 0o777) != 0o700:
+                    os.chmod(path.parent, 0o700)
+            except OSError:
+                return None
+        # Ключ, который кто-то сделал читаемым для всех, больше не секрет: старые
+        # хеши всё равно нечем подтвердить, поэтому отказ, а не молчаливое доверие.
+        if os.name == "nt":
+            return data if _win_restrict(path) else None
+        return data if (path.stat().st_mode & 0o777) == 0o600 else None
+    if not create:
+        return None
+    try:
+        state = path.parent
+        state.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            if not _win_restrict(state, directory=True):
+                return None
+        else:
+            os.chmod(state, 0o700)
+        data = secrets.token_bytes(32)
+        fd, tmp = tempfile.mkstemp(prefix=".web_query.", dir=str(state))
+        try:
+            os.chmod(tmp, 0o600)
+            if os.name == "nt" and not _win_restrict(Path(tmp)):
+                raise OSError("DACL")
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            os.chmod(path, 0o600)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return data
+    except OSError:
+        return None
+
+
+def query_sha256(url: str, key: bytes) -> str:
+    """HMAC-SHA256 query-части URL (без `?`); пустой query — пустая строка."""
+    parts = _url_parts(url)
+    if parts is None or not parts.query:
+        return ""
+    return hmac.new(key, parts.query.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _qhash(value) -> str:
+    """`seed_query_sha256` из YAML/JSON: только 64 hex, `null`/пусто — пустая строка."""
+    word = str(value if value is not None else "").strip()
+    return word if re.fullmatch(r"[0-9a-f]{64}", word) else ""
+
+
+def web_seed_key(redacted: str, qhash: str) -> str:
+    return f"{redacted}#{qhash or '-'}"
+
+
+def _web_seed_cache_path(project) -> Path:
+    return Path(project) / ".aurora" / "cache" / "web_seeds.json"
+
+
+def load_web_seed_cache(project) -> dict:
+    """Кэш `web_seeds.json`: `{редактированный URL#hash: полный seed}`.
+
+    Чужой или повреждённый файл не роняет настройку: известным остаётся пустой
+    словарь, а новые seed пишутся поверх атомарно. Полный URL здесь — единственное
+    место его хранения; наружу он не отдаётся. Синк (`web_export.py`) читает этот
+    файл плоским словарём, поэтому обёртку `{"version": 3, "seeds": {...}}` из
+    ранней редакции принимаем при чтении, но пишем уже плоскую форму.
+    """
+    path = _web_seed_cache_path(project)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    if isinstance(data.get("seeds"), dict):
+        data = data["seeds"]
+    return {str(key): str(value) for key, value in data.items()
+            if isinstance(key, str) and "#" in key and isinstance(value, str)}
+
+
+def save_web_seed_cache(project, cache: dict) -> bool:
+    path = _web_seed_cache_path(project)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(path.parent, 0o700)
+        text = json.dumps(cache, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        fd, tmp = tempfile.mkstemp(prefix=".web_seeds.", dir=str(path.parent))
+        try:
+            os.chmod(tmp, 0o600)
+            if os.name == "nt" and not _win_restrict(Path(tmp)):
+                raise OSError("DACL")
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            if os.name == "nt" and not _win_restrict(path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                raise OSError("DACL")
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        return False
+    return True
+
+
+def web_block(text: str) -> str:
+    """Тело блока `web:` от заголовка до следующего ключа того же отступа."""
+    lines = (text or "").splitlines()
+    start, indent = None, 0
+    for i, line in enumerate(lines):
+        m = re.match(r"^([ \t]*)web\s*:\s*(?:#.*)?$", line)
+        if m:
+            start, indent = i, len(m.group(1).expandtabs(2))
+            break
+    if start is None:
+        return ""
+    body = [lines[start]]
+    for line in lines[start + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            body.append(line)
+            continue
+        cur = len(line[:len(line) - len(line.lstrip())].expandtabs(2))
+        if cur <= indent:
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+def _line_value(line: str, key: str) -> str:
+    """Скаляр из одной строки YAML: кавычки снимаются, комментарий справа терпится."""
+    m = re.match(rf"""^\s*(?:-\s*)?{re.escape(key)}\s*:\s*(.*?)\s*$""", line)
+    if not m:
+        return ""
+    value = re.sub(r"\s+#.*$", "", m.group(1)).strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1]
+    return value.strip()
+
+
+def _as_bool(value, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    word = str(value if value is not None else "").strip().lower()
+    if word in ("true", "yes", "да", "1", "on"):
+        return True
+    if word in ("false", "no", "нет", "0", "off"):
+        return False
+    return default
+
+
+def _int_or(value, default: int = 0) -> int:
+    """Целое из конфига; всё нечисловое — умолчание (старый конфиг не повод падать)."""
+    word = str(value if value is not None else "").strip()
+    return int(word) if re.fullmatch(r"-?\d+", word) else default
+
+
+def parse_web_rows(text: str) -> list:
+    """Записи `web.pages[]` с сырыми значениями и неизвестными ключами.
+
+    `_extra` хранит строки ключей, которых схема не знает: форма обязана вернуть их
+    на место, иначе первое сохранение стирает чужую настройку внутри записи.
+    """
+    rows, cur, row_indent = [], None, 2
+    for raw in web_block(text).splitlines()[1:]:
+        indent = len(raw) - len(raw.lstrip(" "))
+        m = re.match(r"^(\s*)-\s*([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$", raw)
+        if m and indent >= 2:
+            cur = {"values": {}, "_extra": []}
+            row_indent = indent
+            rows.append(cur)
+            cur["values"][m.group(2)] = _line_value(raw, m.group(2))
+            continue
+        if cur is None:
+            continue
+        if not raw.strip():
+            continue
+        if raw.lstrip().startswith("#"):
+            if indent > row_indent:
+                cur["_extra"].append(raw)
+            continue
+        # Ключ на отступе записи или выше — уже не поле страницы. Иначе чужой
+        # ключ верхнего уровня (`custom_global`) уезжал внутрь последней записи
+        # и при следующей записи ломал YAML.
+        if indent <= row_indent:
+            cur = None
+            continue
+        mk = re.match(r"^(\s*)([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$", raw)
+        if mk:
+            key = mk.group(2)
+            if key in ("url", "trusted", "seed_query_sha256") or key in WEB_PAGE_KEYS:
+                cur["values"][key] = _line_value(raw, key)
+            else:
+                cur["_extra"].append(raw)
+        else:
+            cur["_extra"].append(raw)
+    return rows
+
+
+def web_global_values(text: str) -> dict:
+    """Ключи второго уровня блока `web:` (не записи страниц)."""
+    out = {}
+    for raw in web_block(text).splitlines()[1:]:
+        m = re.match(r"^  ([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$", raw)
+        if m:
+            out[m.group(1)] = _line_value(raw, m.group(1))
+    return out
+
+
+def read_web_settings(text: str, key: bytes | None = None) -> dict:
+    """Веб-настройки в терминах схемы 2: глобальные лимиты + записи страниц.
+
+    Старый конфиг без `schema` даёт: глубину `max(0, depth-1)`, ширину
+    `min(999, max_pages)`, `domain: same_origin`, лимиты источника 60/500/512/60.
+    Конфиг со `schema: 2` и без поля страницы — новые умолчания и `registrable`.
+    `feed` записи не теряется; глобальный `feed` старого конфига переходит в записи.
+    """
+    block = web_block(text)
+    globals_ = web_global_values(text)
+    known_globals = set(WEB_GLOBAL_KEYS) | {"schema", "pages", "allow_private",
+                                            "depth", "feed", "other_domains", "robots"}
+    base = len(block.splitlines()[0]) - len(block.splitlines()[0].lstrip()) if block else 0
+    global_extra = []
+    block_lines = block.splitlines()[1:]
+    i = 0
+    while i < len(block_lines):
+        raw = block_lines[i]
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            i += 1
+            continue
+        m = re.match(r"^(\s*)([A-Za-z_][\w-]*)\s*:", raw)
+        if not (m and len(m.group(1).expandtabs(2)) == base + 2
+                and m.group(2) not in known_globals):
+            i += 1
+            continue
+        # Чужой ключ может быть скаляром, а может — списком/словарём: переносим
+        # весь блок до следующего ключа того же уровня, иначе вложенные строки
+        # теряются, хотя верхний ключ форма честно вернула на место.
+        global_extra.append(raw)
+        i += 1
+        while i < len(block_lines):
+            nxt = block_lines[i]
+            if not nxt.strip() or nxt.lstrip().startswith("#"):
+                global_extra.append(nxt)
+                i += 1
+                continue
+            nxt_indent = len(nxt[:len(nxt) - len(nxt.lstrip())].expandtabs(2))
+            if nxt_indent <= base + 2:
+                break
+            global_extra.append(nxt)
+            i += 1
+    schema = (globals_.get("schema") or "").strip()
+    legacy = schema == ""
+    # Прежний движок читал отсутствующие depth/max_pages как 1 и 60. Без этих
+    # умолчаний старое зеркало после сохранения формы молча перестало бы
+    # ходить по ссылкам (width: 0); явный ноль остаётся нулём.
+    old_depth = _int_or(globals_.get("depth"), 1) if legacy else 0
+    old_pages = _int_or(globals_.get("max_pages"), 60) if legacy else 0
+    # `feed` и `other_domains` были глобальными в старой схеме; в схеме 2 это
+    # свойства записи (`feed`) и значение `domain: any`. Оставшийся в схеме 2
+    # глобальный ключ не должен менять все страницы молча.
+    old_feed = _as_bool(globals_.get("feed"), False) if legacy else False
+    other_domains = _as_bool(globals_.get("other_domains"), False) if legacy else False
+    rows = []
+    for raw in parse_web_rows(text):
+        values = raw["values"]
+        source_url = str(values.get("url") or "").strip()
+        redacted = _redacted_url(source_url)
+        qhash = query_sha256(source_url, key) if key else ""
+        if not qhash:
+            qhash = _qhash(values.get("seed_query_sha256"))
+        domain = str(values.get("domain") or "").strip()
+        if domain not in WEB_DOMAINS:
+            domain = "same_origin" if legacy else "registrable"
+        if other_domains:
+            domain = "any"
+        if "feed" in values:
+            feed = _as_bool(values.get("feed"), False)
+        else:
+            feed = old_feed
+        depth = _int_or(values.get("depth"), max(0, old_depth - 1) if legacy else 0)
+        width = _int_or(values.get("width"), min(999, old_pages) if legacy else 0)
+        row = {
+            "url": redacted,
+            "trusted": _as_bool(values.get("trusted"), False),
+            "depth": min(999, max(0, depth)),
+            "width": min(999, max(0, width)),
+            "domain": domain,
+            "feed": feed,
+            "seed_query_sha256": qhash,
+            "_extra": list(raw["_extra"]),
+        }
+        source_limits = dict(WEB_LEGACY_SOURCE_LIMITS if legacy else WEB_SOURCE_LIMITS)
+        if legacy:
+            # Прежний потолок страниц был и шириной, и лимитом источника: явные
+            # `max_pages: 10` не должны после сохранения разрешить 60 страниц.
+            source_limits["max_pages"] = min(60, max(0, old_pages))
+        for name, default in source_limits.items():
+            row[name] = max(0, _int_or(values.get(name), default))
+        rows.append(row)
+
+    def run_limit(name: str) -> int:
+        default = WEB_RUN_LIMITS[name]
+        if not schema:
+            return default
+        value = globals_.get(name)
+        got = _int_or(value, default) if value is not None else default
+        return min(got, WEB_MAX_REQUESTS_CAP) if name == "max_requests" else got
+
+    settings = {
+        # Форма и API говорят схемой 2 и для старого конфига: строки уже пересчитаны
+        # в её поля (`domain: same_origin`, лимиты legacy), а пустая строка читалась
+        # бы как «схема не определена» и заставляла клиента угадывать.
+        "web_schema": str(WEB_SCHEMA),
+        "web_assets": "true" if _as_bool(globals_.get("assets"), True) else "false",
+        "web_allow_proxy": _as_bool(globals_.get("allow_proxy"), False),
+        "web_allow_private": ", ".join(
+            h.strip().strip("\"'") for h in config_hosts(block, "allow_private")
+            if h.strip().strip("\"'")),
+        "web_page_rows": rows,
+        "web_pages": [(row["url"], row["trusted"]) for row in rows],
+        # Неизвестные ключи второго уровня: форма их не понимает, но и терять не вправе.
+        "web_global_extra": global_extra,
+    }
+    for name in WEB_RUN_LIMITS:
+        settings["web_" + name] = run_limit(name)
+    for name in WEB_FIXED_LIMITS:
+        if schema and _int_or(globals_.get(name), WEB_FIXED_LIMITS[name]) != WEB_FIXED_LIMITS[name]:
+            settings["web_" + name] = WEB_FIXED_LIMITS[name]
+        else:
+            settings["web_" + name] = (run_limit(name) if schema else WEB_FIXED_LIMITS[name])
+    return settings
+
+
+def read_config(path: Path, key: bytes | None = None) -> dict:
     """Достаёт известные скалярные ключи и sync_roots из aurora.config.yaml."""
+    path = Path(path)
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    return read_config_text(text, key=key)
+
+
+def read_config_text(text: str, key: bytes | None = None) -> dict:
     cfg = {
         "name": "", "slug": "",
         "conf_url": "", "conf_space": "", "sync_roots": [], "web_pages": [],
@@ -43,18 +562,15 @@ def read_config(path: Path) -> dict:
         # записи конфига: панель правит СПИСОК адресов, и перезапись блока целиком
         # стирала всё остальное. На живом проекте так пропала глубина обхода — человек
         # добавил два адреса, а зеркало молча перестало ходить по внутренним ссылкам.
-        "web_depth": "", "web_assets": "", "web_max_pages": "",
-        # Внутренние адреса, разрешённые обходу (`allow_private`): строкой «a, b», как в конфиге.
-        "web_allow_private": "",
         "jira_url": "", "jira_key": "", "jira_jql": "",
         "trust_statuses": "", "assumption_statuses": "",
         "trusted_sources": "", "trusted_branches": "",
         "threshold": "20",
         "keep_questions": "50",
     }
-    if not path.is_file():
+    if not text:
+        cfg.update(read_web_settings("", key))
         return cfg
-    text = path.read_text(encoding="utf-8")
 
     def scalar(key, default=""):
         return yaml_scalar(text, key, default)
@@ -65,23 +581,12 @@ def read_config(path: Path) -> dict:
     cblock = confluence_block(text)
     cfg["conf_url"] = (re.search(r'base_url:\s*"?([^"\n]+)', cblock) or [None, ""])[1].strip() if cblock else ""
     cfg["conf_space"] = (re.search(r'space:\s*"?([^"\n]+)', cblock) or [None, ""])[1].strip() if cblock else ""
-    for key, name in (("conf_attachments", "attachments"), ("conf_attachment_max_mb", "attachment_max_mb")):
+    for field, name in (("conf_attachments", "attachments"),
+                        ("conf_attachment_max_mb", "attachment_max_mb")):
         word = yaml_word(cblock, name, "") if cblock else ""
-        cfg[key] = word if re.fullmatch(r"[A-Za-z0-9.,]+", word) else ""
-    # web: пары url / галочка доверия. Список свой, не смешанный с корнями Confluence:
-    # это разные источники, и доверие у них считается по разным правилам.
-    for m in re.finditer(r"-\s*url\s*:\s*(\S+)\s*\n\s*trusted\s*:\s*(\S+)", text):
-        cfg["web_pages"].append((m.group(1).strip().strip('"\''),
-                                 m.group(2).strip().strip('"\'').lower()
-                                 in ("true", "yes", "да")))
-    wblock = (re.search(r"(?ms)^web:\s*$(.*?)(?=^\S|\Z)", text) or [None, ""])[1]
-    for key, name in (("web_depth", "depth"), ("web_assets", "assets"),
-                      ("web_max_pages", "max_pages")):
-        m = re.search(rf"^\s+{name}\s*:\s*(\S+)", wblock, re.M)
-        if m:
-            cfg[key] = m.group(1).strip().strip('"\'')
-    cfg["web_allow_private"] = ", ".join(
-        h.strip().strip('"\'') for h in config_hosts(wblock, "allow_private") if h.strip().strip('"\''))
+        cfg[field] = word if re.fullmatch(r"[A-Za-z0-9.,]+", word) else ""
+    # web: схема 2, записи страниц и лимиты. Одно чтение на настройку и панель.
+    cfg.update(read_web_settings(text, key))
     # sync_roots: page_id, название и галочка «доверять» — тем же чтением, что у `kb:trust`
     from aurora_common import sync_roots
     cfg["sync_roots"] = [(r["page_id"], r["title"] or f"page {r['page_id']}", r["trusted"])
@@ -274,7 +779,11 @@ def fill_trust_defaults(text: str) -> tuple:
 # Ключи, которые движок больше не читает: форма их не пишет и из прежнего конфига не
 # переносит. `verify.trusted_sections` форма писала, а не читал никто — доверие наследуется
 # от источника, а не от раздела базы (решение 15.09.2026).
-RETIRED = {("verify", "trusted_sections")}
+# Ключи старой схемы `web:`, которые форма прочитала и переписала в записи страниц:
+# в конфиге схемы 2 их быть не должно. `robots` не пишется никогда — robots.txt
+# соблюдается всегда, настройки «не соблюдать» нет.
+RETIRED = {("verify", "trusted_sections"),
+           ("web", "robots"), ("web", "depth"), ("web", "other_domains"), ("web", "feed")}
 
 
 def carry_unmanaged(old: str, new: str) -> str:
@@ -308,6 +817,352 @@ def carry_unmanaged(old: str, new: str) -> str:
     if extra:
         out = out.rstrip("\n") + "\n\n" + "\n\n".join(extra) + "\n"
     return out
+
+
+def _strict_int(value):
+    """(bool, int): значение формы — целое или диапазон; иначе отказ до записи."""
+    word = str(value if value is not None else "").strip()
+    return (True, int(word)) if re.fullmatch(r"-?\d+", word) else (False, 0)
+
+
+def _page_url(item) -> str:
+    if isinstance(item, dict):
+        return str(item.get("url") or "").strip()
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, (list, tuple)) and item:
+        return str(item[0] or "").strip()
+    return ""
+
+
+def _page_trusted(item) -> bool:
+    if isinstance(item, dict):
+        return _as_bool(item.get("trusted"), False)
+    if isinstance(item, (list, tuple)) and len(item) > 1:
+        return _as_bool(item[1], False)
+    return False
+
+
+def validate_web_answers(project, answers: dict) -> tuple:
+    """(код, текст) отказа формы или ("", ""). Код — из RFC §4.11, текст без URL.
+
+    Проверка стоит до записи: `-1`, `1000`, `abc` и фиксированный `max_memory_mb`
+    не должны ни попасть в конфиг, ни создать ключ или кэш. Полный seed при этом
+    принимается: он уйдёт только в `.aurora/cache/web_seeds.json`.
+    """
+    pages = answers.get("web_pages")
+    if pages is not None:
+        if not isinstance(pages, list):
+            return "url-invalid", "Веб-страницы: нужен список ссылок"
+        for item in pages:
+            url = _page_url(item)
+            if not url:
+                continue
+            problem = url_problem(url)
+            if problem:
+                return "url-invalid", f"Веб-страница: {problem}"
+            if isinstance(item, dict) and "seed_query_sha256" in item:
+                value = str(item.get("seed_query_sha256") or "").strip()
+                if value and not re.fullmatch(r"[0-9a-f]{64}", value):
+                    return "limit-invalid", "seed_query_sha256: нужен HMAC-SHA256 (64 hex)"
+
+    options = answers.get("web_page_options")
+    if options is not None:
+        if not isinstance(options, dict):
+            return "limit-invalid", "Параметры веб-страниц: нужен объект по адресам"
+        for row in options.values():
+            if not isinstance(row, dict):
+                return "limit-invalid", "Параметры веб-страницы: нужен объект"
+            for name in ("depth", "width"):
+                if name in row:
+                    ok, value = _strict_int(row[name])
+                    if not ok or not 0 <= value <= 999:
+                        return f"{name}-invalid", f"{name}: целое число 0..999"
+            if "domain" in row and str(row["domain"]).strip() not in WEB_DOMAINS:
+                return "domain-invalid", "domain: same_origin, registrable или any"
+            if "feed" in row and str(row["feed"]).strip().lower() not in (
+                    "true", "false", "yes", "no", "да", "нет", "1", "0"):
+                return "limit-invalid", "feed: true или false"
+            for name in ("max_pages", "max_assets", "max_total_mb", "max_disk_mb", "max_minutes"):
+                if name in row:
+                    ok, value = _strict_int(row[name])
+                    if not ok or value < 0:
+                        return "limit-invalid", f"{name}: целое число от 0"
+
+    if "web_schema" in answers and str(answers["web_schema"]).strip() not in ("2",):
+        return "limit-invalid", "Схема веб-настроек: поддерживается только 2"
+    if "web_assets" in answers and str(answers["web_assets"]).strip().lower() not in (
+            "true", "false", "yes", "no", "да", "нет", "1", "0"):
+        return "limit-invalid", "assets: true или false"
+    for name in ("web_max_pages", "web_max_assets", "web_max_total_mb", "web_max_minutes",
+                 "web_max_disk_mb", "web_source_max_disk_mb", "web_max_convert_files",
+                 "web_max_convert_minutes", "web_max_requests"):
+        if name in answers and str(answers[name] or "").strip() != "":
+            ok, value = _strict_int(answers[name])
+            if not ok or value < 0:
+                return "limit-invalid", f"{name}: целое число от 0"
+            if name == "web_max_requests" and value > WEB_MAX_REQUESTS_CAP:
+                return "limit-invalid", "max_requests: жёсткий предел 1000000"
+    for name, fixed in (("web_max_memory_mb", 512), ("web_max_unpacked_mb", 200),
+                        ("web_max_crawl_delay", 5)):
+        if name in answers and str(answers[name] or "").strip() != "":
+            ok, value = _strict_int(answers[name])
+            if not ok or value != fixed:
+                return "limit-invalid", f"{name[4:]}: фиксировано {fixed}"
+    if "web_allow_proxy" in answers and str(answers["web_allow_proxy"]).strip().lower() not in (
+            "true", "false", "yes", "no", "да", "нет", "1", "0"):
+        return "limit-invalid", "allow_proxy: true или false"
+    if "web_allow_private" in answers:
+        raw_hosts = answers["web_allow_private"]
+        hosts = raw_hosts if isinstance(raw_hosts, list) else str(raw_hosts or "").split(",")
+        for host in hosts:
+            word = str(host or "").strip()
+            if not word:
+                continue          # незаполненное поле формы — не значение
+            # Хосты пишутся в YAML одной строкой списка: перевод строки, `#`
+            # или запятая внутри имени добавили бы новую настройку.
+            if any(ch.isspace() or ch in "#," for ch in word):
+                return "limit-invalid", "allow_private: имена хостов без пробелов, # и запятых"
+
+    # Ключ нужен только полному seed с query. Создаётся после всех проверок формы:
+    # опечатка в глубине не оставляет за собой файл ключа.
+    if any(urlsplit(_page_url(item)).query for item in (pages or [])
+           if _url_parts(_page_url(item))) and load_web_query_key(project, create=True) is None:
+        return "seed-secret-missing", "Полный адрес seed не сохранён: ключ query недоступен"
+    return "", ""
+
+
+def _yaml_url(value: str) -> str:
+    """URL в конфиг: как есть, но с `#` или пробелом — в кавычках."""
+    return yaml_str(value) if re.search(r"[\s#]", value) else value
+
+
+def _render_web(settings: dict, rows: list) -> str:
+    """Блок `web:` схемы 2. Неизвестные ключи записей возвращаются после известных."""
+    allow_raw = settings.get("web_allow_private")
+    allow_private = ", ".join(str(h).strip() for h in allow_raw if str(h).strip()) \
+        if isinstance(allow_raw, (list, tuple)) else str(allow_raw or "").strip()
+    lines = ["web:",
+             f"  schema: {WEB_SCHEMA}",
+             f"  assets: {'true' if _as_bool(settings.get('web_assets'), True) else 'false'}"]
+    for name in ("max_pages", "max_assets", "max_total_mb", "max_minutes", "max_requests",
+                 "max_disk_mb", "max_convert_files", "max_convert_minutes",
+                 "max_unpacked_mb", "max_memory_mb", "max_crawl_delay"):
+        lines.append(f"  {name}: {_int_or(settings.get('web_' + name), WEB_RUN_LIMITS[name])}")
+    lines.append(f"  allow_proxy: {'true' if _as_bool(settings.get('web_allow_proxy'), False) else 'false'}")
+    if allow_private:
+        hosts = [h.strip() for h in allow_private.split(",") if h.strip()]
+        lines.append("  allow_private: [" + ", ".join(hosts) + "]")
+    if not rows:
+        lines.append("  pages: []")
+    else:
+        lines.append("  pages:")
+        for row in rows:
+            url = str(row.get("url") or "").strip()
+            lines.append(f"    - url: {_yaml_url(url)}")
+            lines.append(f"      trusted: {'true' if _as_bool(row.get('trusted'), False) else 'false'}")
+            for name in WEB_PAGE_KEYS:
+                default = WEB_SOURCE_LIMITS.get(name, 0)
+                value = _int_or(row.get(name), default) if name not in ("domain", "feed") else row.get(name)
+                if name == "domain":
+                    value = value if value in WEB_DOMAINS else "registrable"
+                elif name == "feed":
+                    value = "true" if _as_bool(value, False) else "false"
+                lines.append(f"      {name}: {value}")
+            qhash = _qhash(row.get("seed_query_sha256"))
+            lines.append(f"      seed_query_sha256: {qhash or 'null'}")
+            lines.extend(str(raw) for raw in (row.get("_extra") or []))
+    lines.extend(str(raw) for raw in (settings.get("web_global_extra") or []))
+    return "\n".join(lines)
+
+
+def _web_secret_urls(text: str) -> list:
+    """Полные seed-URL с query из блока `web:` — только для переноса в кэш."""
+    out = []
+    for raw in parse_web_rows(text):
+        url = str(raw["values"].get("url") or "").strip()
+        parts = _url_parts(url)
+        if parts is not None and parts.query:
+            out.append(url)
+    return out
+
+
+def migrate_web_seeds(project, texts, key: bytes | None = None):
+    """Перенести полные seed-URL из текстов в `.aurora/cache/web_seeds.json`.
+
+    → (ключ, True) или (None, False). Ключ создаётся только здесь, когда полный seed
+    действительно есть; без него и без кэша синк не сможет проверить seed, поэтому
+    отказ fail-closed — `seed-secret-missing`.
+    """
+    urls = []
+    for text in texts:
+        raw = str(text or "").strip()
+        # Сюда приходят и целые тексты конфига, и отдельные адреса записей:
+        # `write_config` передаёт полный seed из формы, не заворачивая его в YAML.
+        if _url_parts(raw) is not None and urlsplit(raw).query:
+            urls.append(raw)
+        else:
+            urls.extend(_web_secret_urls(raw))
+    if not urls:
+        return key, True
+    if key is None:
+        key = load_web_query_key(project, create=True)
+    if key is None:
+        return None, False
+    cache = load_web_seed_cache(project)
+    for url in urls:
+        redacted = redact_url(url)
+        qhash = query_sha256(url, key)
+        if redacted and qhash:
+            cache[web_seed_key(redacted, qhash)] = url
+    if not save_web_seed_cache(project, cache):
+        return None, False
+    return key, True
+
+
+def _web_span(lines: list):
+    """(начало, конец, отступ) блока `web:`; None — блока нет."""
+    start, indent = None, 0
+    for i, line in enumerate(lines):
+        m = re.match(r"^([ \t]*)web\s*:\s*(?:#.*)?\r?\n?$", line)
+        if m:
+            start, indent = i, len(m.group(1).expandtabs(2))
+            break
+    if start is None:
+        return None
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        raw = lines[i].rstrip("\r\n")
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        cur = len(raw[:len(raw) - len(raw.lstrip())].expandtabs(2))
+        if cur <= indent:
+            end = i
+            break
+    return start, end, indent
+
+
+def _rewrite_web_row(row_lines: list, key: bytes | None, add_hashes: bool,
+                     hash_hints: dict | None = None) -> list:
+    """Одна запись страницы: URL редактируется, `seed_query_sha256` при query дописывается."""
+    text = "".join(row_lines)
+    url = ""
+    qhash = ""
+    for line in row_lines:
+        raw = line.rstrip("\r\n")
+        if re.match(r"^\s*-\s*url\s*:", raw):
+            url = _line_value(raw, "url")
+            break
+    redacted = _redacted_url(url) if url else ""
+    if url and add_hashes and key is not None and _url_parts(url):
+        qhash = query_sha256(url, key)
+    if not qhash and add_hashes and hash_hints is not None:
+        pending = hash_hints.get(redacted) or []
+        qhash = pending.pop(0) if pending else ""
+
+    has_seed_line = any(re.match(r"^\s*(?:-\s+)?seed_query_sha256\s*:", line)
+                        for line in row_lines)
+    out, done_hash, key_indent = [], False, 6
+    for line in row_lines:
+        raw, nl = line.rstrip("\r\n"), line[len(line.rstrip("\r\n")):]
+        m = re.match(r"^(\s*)(?:-\s+)?([A-Za-z_][\w-]*)\s*:", raw)
+        if m:
+            key_indent = len(m.group(1)) + (2 if raw.lstrip().startswith("-") else 0)
+        if m and m.group(2) == "url":
+            out.append(f"{raw[:m.start(2)]}url: {_yaml_url(redacted)}{nl}")
+            continue
+        if m and m.group(2) == "seed_query_sha256":
+            if qhash:
+                out.append(f"{raw[:m.start(2)]}seed_query_sha256: {qhash}{nl}")
+                done_hash = True
+            else:
+                out.append(line)
+                done_hash = True
+            continue
+        out.append(line)
+        if m and m.group(2) == "trusted" and not done_hash and qhash and not has_seed_line:
+            out.append(" " * key_indent + f"seed_query_sha256: {qhash}{nl}")
+            done_hash = True
+    if qhash and not done_hash:
+        out.append(" " * key_indent + f"seed_query_sha256: {qhash}\n")
+    return out
+
+
+def _rewrite_web_text(text: str, key: bytes | None = None, add_hashes: bool = False,
+                      drop_robots: bool = False, hash_hints: dict | None = None) -> str:
+    lines = text.splitlines(keepends=True)
+    span = _web_span(lines)
+    if span is None:
+        return text
+    start, end, indent = span
+    out = lines[:start + 1]
+    i = start + 1
+    while i < end:
+        raw = lines[i].rstrip("\r\n")
+        cur = len(raw[:len(raw) - len(raw.lstrip())].expandtabs(2))
+        m_robot = re.match(r"^(\s*)robots\s*:", raw)
+        if drop_robots and m_robot and cur > indent:
+            base = cur
+            i += 1
+            while i < end:
+                nxt = lines[i].rstrip("\r\n")
+                if not nxt.strip():
+                    i += 1
+                    continue
+                nxt_indent = len(nxt[:len(nxt) - len(nxt.lstrip())].expandtabs(2))
+                if nxt_indent <= base:
+                    break
+                i += 1
+            continue
+        m_row = re.match(r"^(\s*)-\s+[A-Za-z_][\w-]*\s*:", raw)
+        if m_row and cur > indent:
+            row_end = i + 1
+            while row_end < end:
+                nxt = lines[row_end].rstrip("\r\n")
+                if not nxt.strip():
+                    row_end += 1
+                    continue
+                nxt_indent = len(nxt[:len(nxt) - len(nxt.lstrip())].expandtabs(2))
+                if nxt_indent <= cur:
+                    break
+                row_end += 1
+            out.extend(_rewrite_web_row(lines[i:row_end], key, add_hashes, hash_hints))
+            i = row_end
+            continue
+        out.append(lines[i])
+        i += 1
+    out.extend(lines[end:])
+    return "".join(out)
+
+
+def redact_config_text(text: str) -> str:
+    """Текст конфига для отдачи наружу: в `web.pages[].url` остаётся `scheme://host/path`."""
+    return _rewrite_web_text(text, key=None, add_hashes=False, drop_robots=False)
+
+
+def prepare_config_text(project, text: str) -> str:
+    """Сохраняемый текст конфига: полные seed — в кэш, в тексте — редактированный URL.
+
+    Читает прежний файл: полный seed мог быть записан до этой версии и в присланном
+    тексте его уже нет (панель показывает редактированный). Ошибка ключа/кэша —
+    `WebConfigError("seed-secret-missing")`; конфиг в этом случае не пишется.
+    """
+    path = Path(project) / "aurora.config.yaml"
+    old = path.read_text(encoding="utf-8") if path.is_file() else ""
+    key, ok = migrate_web_seeds(project, [old, text])
+    if not ok:
+        raise WebConfigError("seed-secret-missing",
+                             "Полный адрес seed не сохранён: ключ или кэш недоступны")
+    # Панель присылает редактированный URL без query и без хеша. Если старый
+    # конфиг знал `seed_query_sha256`, возвращаем его на место: иначе первое
+    # сохранение текста конфига разорвало бы связь с уже перенесённым в кэш seed.
+    hints = {}
+    for row in read_config_text(old, key=key).get("web_page_rows", []):
+        qhash = str(row.get("seed_query_sha256") or "").strip()
+        if row.get("url") and qhash:
+            hints.setdefault(row["url"], []).append(qhash)
+    return _rewrite_web_text(text, key=key, add_hashes=True, drop_robots=True,
+                             hash_hints=hints)
 
 
 def cards_example(old: str) -> tuple:
@@ -365,21 +1220,73 @@ def write_config(path: Path, c: dict):
                          + (f'\n        url: "{url}"' if url else "")
                          + ("\n        trusted: true" if trusted else ""))
         roots = "\n" + "\n".join(lines)
-    pages = ""
-    for key, name in (("web_depth", "depth"), ("web_assets", "assets"),
-                      ("web_max_pages", "max_pages")):
-        if str(c.get(key) or "").strip():
-            pages += f"\n  {name}: {c[key]}"
-    if str(c.get("web_allow_private") or "").strip():
-        hosts = [h.strip() for h in str(c["web_allow_private"]).split(",") if h.strip()]
-        pages += "\n  allow_private: [" + ", ".join(hosts) + "]"
-    pages += "\n  pages: []"
-    if c.get("web_pages"):
-        rows = "\n".join(f'    - url: {u}\n      trusted: {"true" if tr else "false"}'
-                          for u, tr in c["web_pages"] if str(u).strip())
-        if rows:
-            pages = pages.replace("\n  pages: []", "\n  pages:\n" + rows)
     old_text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    key, ok = migrate_web_seeds(path.parent, [old_text])
+    if not ok:
+        raise WebConfigError("seed-secret-missing",
+                             "Полный адрес seed не сохранён: ключ или кэш недоступны")
+    old = read_config_text(old_text, key=key)
+    rows = c.get("web_page_rows")
+    if rows is None:
+        if "web_pages" in c:
+            rows = []
+            for item in c.get("web_pages") or []:
+                if isinstance(item, dict):
+                    rows.append(dict(item))
+                else:
+                    rows.append({"url": _page_url(item), "trusted": _page_trusted(item)})
+        else:
+            rows = [dict(row) for row in old["web_page_rows"]]
+    else:
+        rows = [dict(row) for row in rows]
+    # Хеши, которые пришли в строках, уже заняты: второй записи с тем же
+    # редактированным URL нельзя отдать тот же хеш, иначе два seed сольются.
+    used_hashes = {_qhash(row.get("seed_query_sha256")) for row in rows
+                   if _qhash(row.get("seed_query_sha256"))}
+    for row in rows:
+        for name, default in WEB_SOURCE_LIMITS.items():
+            row.setdefault(name, default)
+        row.setdefault("depth", 0)
+        row.setdefault("width", 0)
+        row.setdefault("domain", "registrable")
+        row.setdefault("feed", False)
+        # Панель видит только редактированный URL и присылает его без хеша. Хеш
+        # прежней записи берём из уже прочитанного старого конфига (ключ найден
+        # выше), иначе после первого сохранения формы seed перестал бы совпадать
+        # с кэшем, хотя полный URL там остался.
+        if not _qhash(row.get("seed_query_sha256")):
+            same = next((old_row for old_row in old["web_page_rows"]
+                         if old_row.get("url") == row.get("url")
+                         and _qhash(old_row.get("seed_query_sha256"))
+                         and _qhash(old_row.get("seed_query_sha256")) not in used_hashes), None)
+            if same:
+                row["seed_query_sha256"] = _qhash(same.get("seed_query_sha256"))
+                used_hashes.add(row["seed_query_sha256"])
+    # Полный seed с query живёт только в кэше. Перенос до записи конфига: при отказе
+    # ключа/кэша конфиг не меняется, а настройка называет `seed-secret-missing`.
+    key, ok = migrate_web_seeds(path.parent, [old_text] + [str(row.get("url") or "") for row in rows],
+                                key=key)
+    if not ok:
+        raise WebConfigError("seed-secret-missing",
+                             "Полный адрес seed не сохранён: ключ или кэш недоступны")
+    for row in rows:
+        url = str(row.get("url") or "").strip()
+        if key is not None and _url_parts(url) and urlsplit(url).query:
+            qhash = query_sha256(url, key)
+            row["url"] = redact_url(url)
+            row["seed_query_sha256"] = qhash
+    settings = {}
+    for name in WEB_RUN_LIMITS:
+        value = c.get("web_" + name, old.get("web_" + name, WEB_RUN_LIMITS[name]))
+        settings["web_" + name] = value if str(value if value is not None else "").strip() != "" \
+            else WEB_RUN_LIMITS[name]
+    settings["web_assets"] = c.get("web_assets", old.get("web_assets", "true"))
+    settings["web_allow_proxy"] = c.get("web_allow_proxy", old.get("web_allow_proxy", False))
+    settings["web_allow_private"] = (c.get("web_allow_private")
+                                     if c.get("web_allow_private") is not None
+                                     else old.get("web_allow_private", ""))
+    settings["web_global_extra"] = c.get("web_global_extra", old.get("web_global_extra", []))
+    web = _render_web(settings, rows)
     sources, sync_skills = source_sections(path.parent, c["slug"], old_text)
     # Пути зеркал в `paths:` читают выгрузчики (confluence_export, jira_export), а реестр и doctor — `sources:`:
     # путь, который владелец задал сам (`Sources/Wiki (old)`), остаётся тем же в обоих разделах, иначе синк
@@ -444,7 +1351,7 @@ atlassian:
 # Задаче доверие даёт её статус, документу — тот, кто его подключил, поэтому галочка
 # `trusted` стоит у КАЖДОЙ ссылки. Она уходит в шапку сохранённого файла, и `kb:trust`
 # читает её оттуда.
-web:{pages}
+{web}
 
 paths:
   knowledge_db: AuroraKnowledgeDB
@@ -535,6 +1442,10 @@ def run_answers(target: Path, answers: dict) -> int:
     """
     cfg_path = target / "aurora.config.yaml"
     c = read_config(cfg_path)
+    code, problem = validate_web_answers(target, answers)
+    if code:
+        print(f"❌ {code}: {problem}", file=sys.stderr)
+        return 2
     for key in ("name", "slug", "conf_url", "conf_space", "jira_url", "jira_key",
                 "jira_jql", "scrub", "threshold"):
         if key in answers and str(answers[key]).strip():
@@ -594,13 +1505,91 @@ def run_answers(target: Path, answers: dict) -> int:
         # Пустая строка адреса — человек добавил поле и передумал: молча выбрасываем.
         # Галочка приходит как есть: «не отмечено» — это осознанное «не доверять», а не
         # отсутствие ответа, и превращать её в доверие нельзя ни при каких условиях.
-        c["web_pages"] = [(str(w.get("url") or "").strip(), bool(w.get("trusted")))
-                          for w in (answers["web_pages"] or [])
-                          if str(w.get("url") or "").strip()]
+        old_text = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
+        key = load_web_query_key(target, create=False)
+        old_rows = read_config_text(old_text, key=key).get("web_page_rows", [])
+        source_disk = WEB_SOURCE_LIMITS["max_disk_mb"]
+        if str(answers.get("web_source_max_disk_mb") or "").strip() != "":
+            source_disk = _int_or(answers.get("web_source_max_disk_mb"), source_disk)
+        options = answers.get("web_page_options") or {}
+        used, rows = set(), []
+        for item in answers["web_pages"] or []:
+            url = _page_url(item)
+            if not url:
+                continue
+            redacted = redact_url(url)
+            qhash = query_sha256(url, key) if (key and _url_parts(url)
+                                               and urlsplit(url).query) else ""
+            if not qhash and isinstance(item, dict):
+                qhash = str(item.get("seed_query_sha256") or "").strip()
+            found = None
+            for i, old_row in enumerate(old_rows):
+                if i in used or old_row.get("url") != redacted:
+                    continue
+                if not qhash or old_row.get("seed_query_sha256") == qhash:
+                    found = i
+                    break
+            if found is None:
+                found = next((i for i, old_row in enumerate(old_rows)
+                              if i not in used and old_row.get("url") == redacted), None)
+            if found is not None:
+                used.add(found)
+                row = dict(old_rows[found])
+            else:
+                row = {"url": redacted, "trusted": False, "depth": 0, "width": 0,
+                       "domain": "registrable", "feed": False, "seed_query_sha256": "",
+                       "_extra": [], **WEB_SOURCE_LIMITS}
+                row["max_disk_mb"] = source_disk
+            # Полный seed нужен `write_config`, чтобы перенести его в кэш; в конфиг
+            # он не попадёт — там останется редактированный URL и хеш. Панель,
+            # присылающая уже редактированный адрес, сюда query не добавляет.
+            row["url"] = url if (_url_parts(url) and urlsplit(url).query) else redacted
+            row["trusted"] = _page_trusted(item)
+            if qhash:
+                row["seed_query_sha256"] = qhash
+            keys = ([f"{redacted}#{qhash[:16]}", f"{redacted}#{qhash}"] if qhash else []) + [redacted, url]
+            option = next((options[k] for k in keys if isinstance(options.get(k), dict)), None)
+            if option:
+                for name in WEB_PAGE_KEYS:
+                    if name in option:
+                        row[name] = option[name]
+                if "seed_query_sha256" in option:
+                    row["seed_query_sha256"] = option["seed_query_sha256"]
+                for extra_key, extra_value in option.items():
+                    if extra_key in WEB_PAGE_KEYS or extra_key in ("url", "trusted", "seed_query_sha256"):
+                        continue
+                    # Ключ приходит из JSON: перевод строки или двоеточие в имени
+                    # написали бы в YAML новую настройку вместо чужого ключа.
+                    if not re.fullmatch(r"[A-Za-z_][\w-]*", str(extra_key)):
+                        continue
+                    rendered = (yaml_str(extra_value) if isinstance(extra_value, str)
+                                else json.dumps(extra_value, ensure_ascii=False))
+                    row.setdefault("_extra", []).append(
+                        f"      {extra_key}: {rendered}")
+            rows.append(row)
+        c["web_page_rows"] = rows
+        c["web_pages"] = [(redact_url(row["url"]) or row["url"], row["trusted"]) for row in rows]
+        c["web_schema"] = "2"
+    for name in WEB_RUN_LIMITS:
+        field = "web_" + name
+        if field in answers and str(answers[field] if answers[field] is not None else "").strip() != "":
+            c[field] = _int_or(answers[field], WEB_RUN_LIMITS[name])
+    if "web_assets" in answers:
+        c["web_assets"] = "true" if _as_bool(answers["web_assets"], True) else "false"
+    if "web_allow_proxy" in answers:
+        c["web_allow_proxy"] = _as_bool(answers["web_allow_proxy"], False)
+    if "web_allow_private" in answers:
+        raw = answers["web_allow_private"]
+        hosts = raw if isinstance(raw, list) else str(raw or "").split(",")
+        c["web_allow_private"] = ", ".join(str(h).strip() for h in hosts if str(h).strip())
     if c["scrub"] not in ("off", "report", "mask"):
         c["scrub"] = "report"
     reconcile_sync_skills(target, c["slug"])
-    write_config(cfg_path, c)
+    try:
+        write_config(cfg_path, c)
+    except WebConfigError as e:
+        print(f"❌ {e.code}: {e.message}", file=sys.stderr)
+        return 2
     print(f"✅ Записано: {cfg_path}")
     print(f"   Confluence {c['conf_url']} · пространство {c['conf_space']} · "
           f"корней синка {len(c['sync_roots'])}")
