@@ -50,12 +50,12 @@ from aurora_common import http_mapping as _http_mapping
 from aurora_common import body as body_of
 from aurora_common import (allow_cleartext, cleartext_secret_problem, config_hosts,
                            file_head, guarded_urlopen, head_scalar, head_trust, head_value,
-                           is_loopback_host, is_public_suffix, path_problems, portable_name,
+                           is_loopback_host, is_public_suffix, portable_name,
                            psl_warning, public_suffix, real_inside, registrable_domain,
                            same_origin, url_origin, utc_today)
-from sources_core import (SiteMirror, block, cited_by_cards, config_text, loss_summary, lose_path,
+from sources_core import (SiteMirror, block, config_text, loss_summary, lose_path,
                           path_overflow, path_probe, read_env, is_promoted_document,
-                          origin_text, remember_hosts, report_stale, trusted_hosts, verify)
+                          origin_text, remember_hosts, trusted_hosts, verify)
 
 DEFAULT_OUT = "Sources/Web"
 PATH_MODEL = "site"         # папка страницы: index.md, _files, дети — для `path_budget`
@@ -247,8 +247,8 @@ def _attempt(req, timeout: int, limit: int, meta: dict | None,
     info = {"http_status": 0, "bytes": None, "status": "unknown",
             "reason": "unknown", "retry": False, "latency_ms": 0.0}
     try:
-        with guarded_urlopen(req, timeout=timeout, allow_private=ALLOW_PRIVATE,
-                             resolve=resolve) as r:
+        extra = {"resolve": resolve} if resolve is not None else {}
+        with guarded_urlopen(req, timeout=timeout, allow_private=ALLOW_PRIVATE, **extra) as r:
             code = getattr(r, "status", None)
             if not code and hasattr(r, "getcode"):
                 code = r.getcode()
@@ -984,7 +984,8 @@ def _asset_dirs(root: str) -> list:
     for cur, dirs, _files in os.walk(root):
         dirs[:] = [d for d in dirs if d != ASSET_DIR and not d.startswith(".")]
         if os.path.isdir(os.path.join(cur, ASSET_DIR)):
-            out.append(os.path.relpath(os.path.join(cur, ASSET_DIR), root).replace(os.sep, "/"))
+            out.append(os.path.relpath(os.path.join(cur, ASSET_DIR),
+                                       os.path.abspath(root)).replace(os.sep, "/"))
     return sorted(out)
 
 
@@ -994,7 +995,7 @@ def _page_dirs(root: str) -> list:
     for cur, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d != ASSET_DIR and not d.startswith(".")]
         if "index.md" in files:
-            out.append(os.path.relpath(cur, root).replace(os.sep, "/"))
+            out.append(os.path.relpath(cur, os.path.abspath(root)).replace(os.sep, "/"))
     return sorted(out)
 
 
@@ -1213,6 +1214,7 @@ class TreeRun:
         self.rows = []
         self.tree = {}
         self.asset_seen = {}
+        self.asset_index = {}
         self.asset_stop = ""
         self.stop = ""
         self.next_seed = ""
@@ -1233,10 +1235,10 @@ class TreeRun:
     def _robots_fetch(self, url):
         self.budget.request()
         self.budget.time_check()
-        data, enc, err = _get(url, "", TIMEOUT, max_bytes=ROBOTS_MAX_BYTES,
-                              resolve=self._resolve)
+        data, enc, err = _call_get(url, "", TIMEOUT, max_bytes=ROBOTS_MAX_BYTES,
+                                   resolve=self._resolve)
         if not err:
-            self.budget.add_bytes(len(data))
+            self.budget.add_bytes(len(data or b""))
         return data, enc, err
 
     def _status(self, rec):
@@ -1252,6 +1254,12 @@ class TreeRun:
             return 2
         self.mirror.load_tree()
         self.tree = dict(self.mirror._tree or {})
+        for d in [""] + _page_dirs(out):
+            man = load_manifest(out, d)
+            for name, ent in (man.get("assets") or {}).items():
+                u = (ent or {}).get("url") or ""
+                if u and os.path.isfile(os.path.join(out, d, ASSET_DIR, name)):
+                    self.asset_index.setdefault(u, (d, name, ent))
         by_id = {k: v for k, v in self.tree.items() if not k.startswith("path:")}
         old = old_flat_layout(out)
         if old:
@@ -1343,6 +1351,9 @@ class TreeRun:
         queue = [(full, 0, "")]
         seen = {normalize_url(full)}
         parents = {}
+        # Ширина — на уровень, а не на родителя: три ссылки с корня дают три страницы
+        # первого уровня и ещё три второго, а не девять.
+        levels: dict = {0: {"accepted": 0, "inflight": 0}}
         while queue:
             if self.stop:
                 break
@@ -1350,33 +1361,32 @@ class TreeRun:
                 url, depth, parent_id = queue.pop(0)
                 self.budget.time_check()
                 rec = self._page(url, depth, parent_id, entry, by_id)
-                if rec and parent_id:
-                    st = parents.get(parent_id)
-                    if st:
-                        st["inflight"] = max(0, st["inflight"] - 1)
-                        if rec.get("_new"):
-                            st["accepted"] += 1
-                        self._pump(parent_id, parents, queue, seen, by_id)
+                if parent_id:
+                    lvl = levels.setdefault(depth, {"accepted": 0, "inflight": 0})
+                    lvl["inflight"] = max(0, lvl["inflight"] - 1)
+                    if rec:
+                        lvl["accepted"] += 1
+                    self._pump(parent_id, parents, queue, seen, entry, levels)
+                elif rec:
+                    levels[0]["accepted"] = 1
                 if rec and rec.get("_links") and depth < entry["depth"] and entry["width"] > 0:
-                    parents[rec["id"]] = {"dir": rec["dir"], "depth": depth,
+                    parents[rec["id"]] = {"depth": depth,
                                           "candidates": rec["_links"][:2000],
-                                          "idx": 0, "accepted": 0, "inflight": 0,
-                                          "width": entry["width"]}
-                    self._pump(rec["id"], parents, queue, seen, by_id)
+                                          "idx": 0}
+                    self._pump(rec["id"], parents, queue, seen, entry, levels)
             except Stop as e:
                 self.stop = e.reason
                 break
-        if self.learn and self.tried:
-            stored = remember_hosts("WEB", self.answered) if self.answered else None
-            print(bind_report(self.tried, self.answered, stored,
-                              trusted_hosts("WEB") if stored is False else ()))
         return True
 
-    def _pump(self, pid, parents, queue, seen, by_id):
+    def _pump(self, pid, parents, queue, seen, entry, levels):
         st = parents.get(pid)
         if not st:
             return
-        while st["inflight"] < st["width"] and st["idx"] < len(st["candidates"]):
+        depth = st["depth"] + 1
+        lvl = levels.setdefault(depth, {"accepted": 0, "inflight": 0})
+        while lvl["accepted"] + lvl["inflight"] < entry["width"] \
+                and st["idx"] < len(st["candidates"]):
             url = st["candidates"][st["idx"]]
             st["idx"] += 1
             full = normalize_url(url)
@@ -1386,8 +1396,8 @@ class TreeRun:
             if not self.policy(host, urllib.parse.urlsplit(full).port or 0):
                 continue
             seen.add(full)
-            st["inflight"] += 1
-            queue.append((full, st["depth"] + 1, pid))
+            lvl["inflight"] += 1
+            queue.append((full, depth, pid))
 
     def _page(self, url, depth, parent_id, entry, by_id):
         red = redact_url(url)
@@ -1425,8 +1435,11 @@ class TreeRun:
             o = url_origin(url)
             if o and not is_loopback_host(o[1]):
                 self.tried.add(origin_text(o))
-        html, err = fetch(url, sent, known, meta, max_bytes=min(
+        html, err = _fetch_page(url, sent, known, meta, max_bytes=min(
             PAGE_MAX_BYTES, max(1, self.budget.remaining_bytes())), resolve=self._resolve)
+        charset_unknown = bool(meta.get("charset_unknown"))
+        if charset_unknown:
+            print(f"     ⚠️  {red} — кодировка не определена, текст прочитан с заменой")
         if meta.get("_bytes"):
             self.budget.add_bytes(meta["_bytes"])
         final = normalize_url(meta.get("final_url") or url)
@@ -1494,6 +1507,8 @@ class TreeRun:
             "feed": bool(entry["feed"]) if entry["feed"] is not None else is_feed(final),
             "status": "incomplete", "id_scheme": "1", "content_sha256": "pending",
             "_links": links, "_new": existing is None, "_assets": assets,
+            "_etag": meta.get("etag") or "", "_modified": meta.get("modified") or "",
+            "_charset_unknown": charset_unknown,
         }
         if not self._write_page(rec, body, assets, entry):
             return None
@@ -1544,6 +1559,19 @@ class TreeRun:
                                    rec["parent_id"], "unsafe-path"))
             print(f"  ✗ {rec['url']} — unsafe-path")
             return False
+        if not self.a.apply:
+            note = "new" if rec.get("_new") else "updated"
+            if rec.get("_charset_unknown"):
+                note += " · кодировка не определена"
+            self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
+                                   rec["parent_id"], note))
+            self.tree[rec["id"]] = {"id": rec["id"], "dir": page_dir, "rel": idx_rel,
+                                    "url": rec["url"], "trusted": rec["trusted"],
+                                    "status": note, "title": rec["title"],
+                                    "depth": rec["depth"], "parent": rec["parent_id"],
+                                    "query": rec["query_sha256"] or rec["seed_query_sha256"]}
+            print(f"  · {rec['url']} → {idx_rel} (dry-run)")
+            return True
         backup = None
         if os.path.isfile(full_idx):
             backup = os.path.join(self.tmp_backup, rec["id"][:16])
@@ -1560,8 +1588,18 @@ class TreeRun:
         manifest["version"] = 2
         manifest["shared"] = False
         rec_incomplete = dict(rec, status="incomplete", content_sha256="pending")
-        if not _atomic_write(root, idx_rel, page_text(rec_incomplete, body, [])):
-            self.failed += 1
+        is_new = not os.path.isfile(full_idx)
+        old_text = ""
+        if not is_new:
+            try:
+                with open(full_idx, encoding="utf-8") as f:
+                    old_text = f.read()
+            except OSError:
+                is_new = True
+        # Новую страницу пишем сразу: прерванный прогон оставляет её видимой. У лежащей
+        # страницы ждём вложений и сравниваем итог: без изменений файл не трогаем вовсе.
+        if is_new and not _atomic_write(root, idx_rel, page_text(rec_incomplete, body, [])):
+            lose_path(PATH_LOST, f"страница {rec['url']}", idx_rel)
             self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
                                    rec["parent_id"], "path-too-long"))
             print(f"  ✗ {rec['url']} — путь не помещается")
@@ -1584,8 +1622,10 @@ class TreeRun:
             body2 = redact_markdown(local_links(body, rec["url"], saved_urls))
             rec2 = dict(rec, status="complete",
                         content_sha256=content_hash(body2, saved_entries))
-            if not _atomic_write(root, idx_rel, page_text(rec2, body2, sorted(saved_entries))):
-                raise OSError("index")
+            final_text = page_text(rec2, body2, sorted(saved_entries))
+            if is_new or old_text != final_text:
+                if not _atomic_write(root, idx_rel, final_text):
+                    raise OSError("index")
             if not save_manifest(root, page_dir, manifest):
                 raise OSError("manifest")
         except OSError:
@@ -1620,19 +1660,27 @@ class TreeRun:
                                    rec["parent_id"], "complete · " + self.stop))
             return True
         self.files_total += len(saved_entries)
+        note = "new" if rec.get("_new") else "updated"
+        if rec.get("_charset_unknown"):
+            note += " · кодировка не определена"
         self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
-                               rec["parent_id"], "new" if rec.get("_new") else "updated"))
+                               rec["parent_id"], note))
         print(f"  ✅ {rec['url']} → {idx_rel}"
               + (f" · вложений {len(saved_entries)}" if saved_entries else ""), flush=True)
         key_url = rec["url"] + (("?" + url_query(rec["url"])) if url_query(rec["url"]) else "")
-        self.cache["pages"][key_url] = {
-            "id": rec["id"], "path": idx_rel, "title": rec["title"],
-            "trusted": rec["trusted"], "feed": rec["feed"],
-            "parent_id": rec["parent_id"], "depth": rec["depth"],
-            "seed": entry["url"], "etag": "", "modified": "",
-            "links": rec.get("_links") or [], "links_truncated": False,
-            "content_sha256": rec["content_sha256"], "conv": CONVERTER,
-            "at": utc_today(), "id_scheme": "1", "status": "complete"}
+        if rec.get("_charset_unknown"):
+            # Иначе следующий прогон ответит 304 и предупреждение о кодировке пропадёт.
+            self.cache["pages"].pop(key_url, None)
+        else:
+            self.cache["pages"][key_url] = {
+                "id": rec["id"], "path": idx_rel, "rel": idx_rel, "title": rec["title"],
+                "trusted": rec["trusted"], "feed": rec["feed"],
+                "parent_id": rec["parent_id"], "depth": rec["depth"],
+                "seed": entry["url"], "etag": rec.get("_etag") or "",
+                "modified": rec.get("_modified") or "",
+                "links": rec.get("_links") or [], "links_truncated": False,
+                "content_sha256": rec["content_sha256"], "conv": CONVERTER,
+                "at": utc_today(), "id_scheme": "1", "status": "complete"}
         return True
 
     def _row(self, url, pid, entry, depth, parent, status):
@@ -1681,14 +1729,37 @@ class TreeRun:
             allow = False
         if not allow:
             return "", {}, "robots"
+        old = self.asset_index.get(red)
+        if old:
+            old_dir, old_name, old_ent = old
+            src = os.path.join(self.mirror.out, old_dir, ASSET_DIR, old_name)
+            if os.path.isfile(src):
+                dst_dir = os.path.join(self.mirror.out, rec["dir"], ASSET_DIR)
+                try:
+                    os.makedirs(dst_dir, exist_ok=True)
+                    dst = os.path.join(dst_dir, old_name)
+                    if os.path.normcase(src) != os.path.normcase(dst) and not os.path.exists(dst):
+                        try:
+                            os.link(src, dst)
+                        except OSError:
+                            shutil.copy2(src, dst)
+                except OSError:
+                    pass
+                ent = dict(old_ent)
+                ent.update(stored="link" if os.path.normcase(src) != os.path.normcase(dst)
+                           else "copy", owner_page=rec["id"])
+                manifest["assets"][old_name] = ent
+                self.asset_seen[red] = {"name": old_name, "dir": old_dir,
+                                        "page": rec["id"], "entry": dict(ent)}
+                return old_name, ent, ""
         self.budget.asset()
         self.budget.request()
         self.budget.time_check()
         meta = {}
-        data, _enc, err = _get(url, "", ASSET_TIMEOUT,
-                               max_bytes=min(ASSET_MAX_BYTES,
-                                             max(1, self.budget.remaining_bytes())),
-                               meta=meta, resolve=self._resolve)
+        data, _enc, err = _call_get(url, "", ASSET_TIMEOUT,
+                                    max_bytes=min(ASSET_MAX_BYTES,
+                                                  max(1, self.budget.remaining_bytes())),
+                                    meta=meta, resolve=self._resolve)
         if meta.get("_bytes"):
             self.budget.add_bytes(meta["_bytes"])
         if err:
@@ -1768,8 +1839,32 @@ def _read_body(r, limit: int, deadline: float) -> bytes:
         parts.append(chunk)
 
 
+_EGRESS_RESOLVE = None
+
+
 def _get(url: str, token: str, timeout: int, headers: dict | None = None,
-         meta: dict | None = None, max_bytes: int | None = None, resolve=None) -> tuple:
+         meta: dict | None = None, max_bytes: int | None = None,
+         resolve=None) -> tuple:
+    """Публичная сигнатура транспорта: адрес, токен, срок, заголовки, мета, предел тела."""
+    return _get_r(url, token, timeout, headers, meta, max_bytes,
+                  resolve if resolve is not None else _EGRESS_RESOLVE)
+
+
+def _call_get(url: str, token: str, timeout: int, headers: dict | None = None,
+              meta: dict | None = None, max_bytes: int | None = None,
+              resolve=None) -> tuple:
+    """`_get` с проверкой адреса при соединении; подменный `_get` в тестах тоже виден."""
+    global _EGRESS_RESOLVE
+    old = _EGRESS_RESOLVE
+    _EGRESS_RESOLVE = resolve
+    try:
+        return _get(url, token, timeout, headers, meta, max_bytes=max_bytes)
+    finally:
+        _EGRESS_RESOLVE = old
+
+
+def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
+           meta: dict | None = None, max_bytes: int | None = None, resolve=None) -> tuple:
     """(байты, кодировка, ошибка) с повтором при обрыве связи.
 
     Повторяем ровно то, что лечится ожиданием: таймаут и сброс соединения. Ответ «404»
@@ -2021,8 +2116,14 @@ def decode_page(raw: bytes, header_charset: str = "") -> tuple:
 
 
 def fetch(url: str, token: str = "", known: dict | None = None,
-          meta: dict | None = None, max_bytes: int | None = None,
-          resolve=None) -> tuple:
+          meta: dict | None = None) -> tuple:
+    """Публичная сигнатура чтения страницы: без бюджетных и SSRF-параметров."""
+    return _fetch_page(url, token, known, meta)
+
+
+def _fetch_page(url: str, token: str = "", known: dict | None = None,
+                meta: dict | None = None, max_bytes: int | None = None,
+                resolve=None) -> tuple:
     """(html, ошибка). Страницу читаем как есть: разбор — ниже и детерминированный.
 
     `known` — запомненные ETag и Last-Modified: сервер, у которого страница не менялась,
@@ -2038,8 +2139,8 @@ def fetch(url: str, token: str = "", known: dict | None = None,
     started = _now()
     with _Span(_TRACER, "call", "http.fetch", service="web",
                operation="fetch") as span:
-        raw, enc, err = _get(url, token, TIMEOUT, cond or None, probe,
-                             max_bytes=max_bytes, resolve=resolve)
+        raw, enc, err = _call_get(url, token, TIMEOUT, cond or None, probe,
+                                  max_bytes=max_bytes, resolve=resolve)
         latency = round(max(0.0, (_now() - started) * 1000.0), 3)
         status = probe.get("_status") or ("unknown" if err else "ok")
         reason = (probe.get("_reason") or "unknown") if err and err != NOT_MODIFIED \
@@ -2462,6 +2563,21 @@ def promote_documents(out_dir: str, apply: bool) -> int:
         for m in re.finditer(rf"\((?:\.\./)*{re.escape(ASSET_DIR)}/([^)]+)\)", text):
             asset_url = ((man.get("assets") or {}).get(m.group(1)) or {}).get("url") or ""
             owner.setdefault(m.group(1), (trusted, page_url, asset_url, page_seed))
+    # старое плоское зеркало: страницы лежат в корне и читаются как есть
+    for name in sorted(os.listdir(out_dir)):
+        if not name.endswith(".md") or name == "update_log.md":
+            continue
+        full = os.path.join(out_dir, name)
+        head, state = file_head(full)
+        head = head or ""
+        if head_scalar(head, "source_kind") == "web-document":
+            continue
+        text = open(full, encoding="utf-8", errors="ignore").read()
+        trusted = state == "ok" and head_flag(head)
+        page_url = (head_scalar(head, "url") or "").split(" ")[0]
+        page_seed = (head_scalar(head, "seed") or page_url).split(" ")[0]
+        for m in re.finditer(rf"\((?:\.\./)*{re.escape(ASSET_DIR)}/([^)]+)\)", text):
+            owner.setdefault(m.group(1), (trusted, page_url, "", page_seed))
 
     for rel in files_dirs:
         files_dir = os.path.join(out_dir, rel)
@@ -2676,7 +2792,7 @@ def share_assets(root: str) -> int:
             man.setdefault("assets", {}).pop(old_name, None)
             man["assets"][name] = page_ent
             link = os.path.relpath(os.path.join(root, ASSET_DIR),
-                                   page_dir_abs).replace(os.sep, "/")
+                                   os.path.abspath(page_dir_abs)).replace(os.sep, "/")
             idx = os.path.join(page_dir_abs, "index.md")
             try:
                 text = open(idx, encoding="utf-8").read()
@@ -2722,7 +2838,8 @@ def _prune_site(mirror, run, apply: bool) -> int:
         if name.endswith(".md"):
             known.add(name)
     extra = mirror.extra_files(known)
-    foreign = [r for r in extra if r not in unaccounted]
+    foreign = [r for r in extra if r not in unaccounted
+               and not is_promoted_document(os.path.join(mirror.out, r))]
     if foreign or unaccounted:
         print("\n⚠️  FOREIGN/неучтённые файлы — --prune их не трогает:")
         for rel in sorted(foreign + unaccounted)[:50]:
@@ -2743,6 +2860,7 @@ def _prune_site(mirror, run, apply: bool) -> int:
 
 
 def _run_impl(a) -> int:
+    del PATH_LOST[:]
     cfg = config_text()
     opt = web_config(cfg)
     if getattr(a, "allow_proxy", False):
@@ -2783,6 +2901,10 @@ def _run_impl(a) -> int:
             opt["run"]["max_pages"] = 25
             opt["run"]["max_assets"] = min(opt["run"]["max_assets"] or 5000, 5000)
         rc = run.run()
+        if run.learn and run.tried:
+            stored = remember_hosts("WEB", run.answered) if run.answered else None
+            print(bind_report(run.tried, run.answered, stored,
+                              trusted_hosts("WEB") if stored is False else ()))
         mirror.rows = []
         for row in run.rows:
             rec = dict(row)
@@ -2793,6 +2915,8 @@ def _run_impl(a) -> int:
             shared = share_assets(mirror.out)
             if shared:
                 print(f"\nОбщих вложений в корневом _files: {shared}")
+        if PATH_LOST:
+            print("\n" + loss_summary(PATH_LOST, "файлов зеркала"))
         if a.apply and not _VERIFY:
             _write_journal(mirror, run.stop if run.stop else "",
                            run.next_seed if not run.seed_cycle_complete else "",
@@ -2815,13 +2939,18 @@ def _run_impl(a) -> int:
             if lifted:
                 print(f"\nРасшифровок документов поднято в источники: {lifted}")
         if a.prune and not _VERIFY:
-            if not run.seed_cycle_complete and run.stop:
+            if PATH_LOST:
+                print(f"\nНе убираю: страниц не записано из-за длины пути ({len(PATH_LOST)})")
+            elif not run.seed_cycle_complete and run.stop:
                 print("\n--prune не выполняется: цикл seed не завершён (Stop)")
             else:
                 prc = _prune_site(mirror, run, a.apply)
                 if prc:
                     rc = max(rc, prc)
-        print(f"\n{'✅' if a.apply else '(dry-run)'} страниц: {run.rows and sum(1 for r in run.rows if r.get('status') in ('complete', 'new', 'updated', 'unchanged'))} · "
+        pages_ok = sum(1 for r in run.rows
+                       if str(r.get("status", "")).split(" · ")[0]
+                       in ("complete", "new", "updated", "unchanged"))
+        print(f"\n{'✅' if a.apply else '(dry-run)'} страниц: {run.rows and pages_ok} · "
               f"вложений: {run.files_total} · ошибок: {run.failed} · зеркало: {mirror.out}")
         if not a.apply:
             print("Записать: `--apply`")
@@ -2848,7 +2977,6 @@ def _legacy_head(path):
 def _migration_plan(out, key):
     files = old_flat_layout(out)
     plan = []
-    seen = {}
     for name in files:
         full = os.path.join(out, name)
         meta, state = _legacy_head(full)
