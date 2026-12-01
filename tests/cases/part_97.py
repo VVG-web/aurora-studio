@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import textwrap
 
 from harness import KIT, SCRIPTS, make_project, set_home, test  # noqa: F401
 
@@ -117,5 +118,281 @@ def test_the_panel_has_a_read_only_route_for_the_path_check(tmp: Path):
         got = ck.path_findings(str(root))
         assert got["findings"] and got["lines"] == 1
         assert before == sorted(str(p.relative_to(root)) for p in root.rglob("*")), "проверка ничего не пишет"
+    finally:
+        restore()
+
+
+# --- RFC 0019, B3: схема 2 в форме и API -------------------------------------
+
+def _setup(ck, root: Path, answers: dict) -> dict:
+    return ck.Handler._run_setup(None, str(root), answers)
+
+
+def _json_call(ck, tmp: Path, root: Path):
+    from http.server import ThreadingHTTPServer
+    import http.client
+    import threading
+    import urllib.parse
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ck.Handler)
+    srv.roots = [str(tmp)]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def call(method: str, path: str, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=30)
+        headers = {"X-Aurora-Token": ck.TOKEN}
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=data, headers=headers)
+        res = conn.getresponse()
+        raw = res.read().decode("utf-8", "replace")
+        try:
+            return res.status, json.loads(raw)
+        except ValueError:
+            return res.status, {"raw": raw}
+    return srv, call, urllib.parse.urlencode
+
+
+@test
+def test_web_setup_keeps_a_seed_only_in_the_cache_and_answers_redacted(tmp: Path):
+    """Полный URL seed уходит только в `.aurora/cache/web_seeds.json`.
+
+    Ответ формы, лог, конфиг и `GET /api/config` называют лишь `scheme://host/path`
+    и HMAC `seed_query_sha256`; неизвестные ключи записи и блока остаются на месте.
+    """
+    restore = set_home(tmp / "home")
+    try:
+        ck = _ck()
+        root = make_project(tmp)
+        cfg = root / "aurora.config.yaml"
+        cfg.write_text(cfg.read_text(encoding="utf-8")
+                       + "web:\n  schema: 2\n  custom_global: keep\n  pages: []\n",
+                       encoding="utf-8")
+        seed = "https://nds.example.com/dir/doc?access_token=SECRET&x=1#frag"
+        redacted = "https://nds.example.com/dir/doc"
+        r = _setup(ck, root, {
+            "web_pages": [{"url": seed, "trusted": True}],
+            "web_page_options": {redacted: {
+                "depth": 2, "width": 3, "domain": "registrable", "feed": True,
+                "max_pages": 200, "max_assets": 2000, "max_total_mb": 512,
+                "max_disk_mb": 16384, "max_minutes": 60, "custom_page": "keep",
+            }},
+            "web_max_pages": "999", "web_max_assets": "4000", "web_max_total_mb": "1024",
+            "web_max_minutes": "90", "web_max_requests": "7000", "web_max_disk_mb": "12000",
+            "web_max_convert_files": "100", "web_max_convert_minutes": "10",
+            "web_max_unpacked_mb": "200", "web_max_memory_mb": "512",
+            "web_max_crawl_delay": "5", "web_allow_proxy": True,
+            "web_allow_private": ["intra.example"],
+        })
+        assert r.get("ok") and "error" not in r, r
+        text = cfg.read_text(encoding="utf-8")
+        assert "SECRET" not in text and "SECRET" not in "\n".join(r.get("log") or []), r
+        assert f"url: {redacted}" in text and "custom_page:" in text and "keep" in text, text
+        assert "custom_global: keep" in text, "неизвестный ключ блока потерян"
+        assert not re.search(r"^\s*robots\s*:", text, re.M), "ключ robots не должен появиться"
+        for needle in ("max_pages: 999", "max_requests: 7000", "allow_proxy: true",
+                       "allow_private: [intra.example]"):
+            assert needle in text, (needle, text)
+
+        AS = ck.AS
+        row = AS.read_config(cfg)["web_page_rows"][0]
+        assert row["url"] == redacted and row["depth"] == 2 and row["width"] == 3, row
+        assert row["domain"] == "registrable" and row["feed"] is True and row["max_pages"] == 200, row
+        qhash = row["seed_query_sha256"]
+        assert re.fullmatch(r"[0-9a-f]{64}", qhash or ""), qhash
+
+        key_path = root / ".aurora/state/web_query.key"
+        assert key_path.stat().st_size == 32 and (key_path.stat().st_mode & 0o777) == 0o600
+        assert (key_path.parent.stat().st_mode & 0o777) == 0o700
+        cache = json.loads((root / ".aurora/cache/web_seeds.json").read_text(encoding="utf-8"))
+        # Синк читает файл плоским словарём (`web_export.py`), обёртку не понимает.
+        assert cache[AS.web_seed_key(redacted, qhash)] == seed, cache
+        if os.name != "nt":
+            os.chmod(key_path, 0o644)
+            assert AS.load_web_query_key(root, create=False) is None, "ключ 0644 принят"
+    finally:
+        restore()
+
+
+@test
+def test_web_seed_without_query_keeps_null_hash_and_survives_repeat_save(tmp: Path):
+    """Seed без query: в конфиге `seed_query_sha256: null`, повторная запись не плодит «null»-хеш."""
+    restore = set_home(tmp / "home")
+    try:
+        ck = _ck()
+        root = make_project(tmp)
+        cfg = root / "aurora.config.yaml"
+        r = _setup(ck, root, {"web_pages": [{"url": "https://b.example/plain", "trusted": True}]})
+        assert r.get("ok"), r
+        text = cfg.read_text(encoding="utf-8")
+        assert "url: https://b.example/plain" in text, text
+        assert "seed_query_sha256: null" in text, text
+        row = ck.AS.read_config(cfg)["web_page_rows"][0]
+        assert row["url"] == "https://b.example/plain" and not row["seed_query_sha256"], row
+        assert ck.config_values(text)["web_pages"][0]["seed_query_sha256"] is None
+        r = _setup(ck, root, {"web_pages": [{"url": "https://b.example/plain", "trusted": True}]})
+        assert r.get("ok"), r
+        saved = cfg.read_text(encoding="utf-8")
+        assert saved.count("seed_query_sha256: null") == 1 and "null" not in \
+            str(ck.AS.read_config(cfg)["web_page_rows"][0]["seed_query_sha256"]), saved
+        assert not (root / ".aurora/cache/web_seeds.json").exists(), "seed без query не пишется в кэш"
+    finally:
+        restore()
+
+
+@test
+def test_web_setup_refuses_bad_values_without_touching_config(tmp: Path):
+    """`-1`, `1000`, `abc`, чужой domain и фиксированный memory — код RFC и 400, без записи."""
+    restore = set_home(tmp / "home")
+    try:
+        ck = _ck()
+        root = make_project(tmp)
+        cfg = root / "aurora.config.yaml"
+        before = cfg.read_bytes()
+        cases = [
+            ({"web_pages": [{"url": "ftp://a.example/x"}]}, "url-invalid"),
+            ({"web_pages": [{"url": "https://a.example/x"}],
+              "web_page_options": {"https://a.example/x": {"depth": -1}}}, "depth-invalid"),
+            ({"web_pages": [{"url": "https://a.example/x"}],
+              "web_page_options": {"https://a.example/x": {"width": 1000}}}, "width-invalid"),
+            ({"web_pages": [{"url": "https://a.example/x"}],
+              "web_page_options": {"https://a.example/x": {"max_pages": "abc"}}}, "limit-invalid"),
+            ({"web_pages": [{"url": "https://a.example/x"}],
+              "web_page_options": {"https://a.example/x": {"domain": "origin"}}}, "domain-invalid"),
+            ({"web_max_memory_mb": "2048"}, "limit-invalid"),
+            ({"web_pages": [{"url": "https://user:pw@a.example/x"}]}, "url-invalid"),
+        ]
+        for answers, code in cases:
+            r = _setup(ck, root, answers)
+            assert r.get("code") == code and not r.get("ok"), (code, r)
+            assert cfg.read_bytes() == before, f"отказ {code} изменил конфиг"
+        assert not (root / ".aurora/state/web_query.key").exists(), "отказ создал ключ"
+
+        real = ck.AS.load_web_query_key
+        ck.AS.load_web_query_key = lambda project, create=True: None
+        try:
+            r = _setup(ck, root, {"web_pages": [{"url": "https://a.example/x?token=SECRET"}]})
+            assert r.get("code") == "seed-secret-missing" and not r.get("ok"), r
+            assert cfg.read_bytes() == before
+            text = cfg.read_text(encoding="utf-8") + "\nweb:\n  schema: 2\n  pages:\n" \
+                "    - url: https://a.example/x?token=SECRET\n      trusted: true\n"
+            r = ck.Handler._write_config(None, str(root), text)
+            assert r.get("code") == "seed-secret-missing" and not r.get("ok"), r
+            assert cfg.read_bytes() == before, "отказ ключа записал конфиг"
+        finally:
+            ck.AS.load_web_query_key = real
+    finally:
+        restore()
+
+
+@test
+def test_web_old_schema_round_trip_redacts_and_keeps_unknown_keys(tmp: Path):
+    """Старый `depth: 3/max_pages: 60` открывается как 2/60/same_origin и переживает сохранение формы."""
+    restore = set_home(tmp / "home")
+    try:
+        ck = _ck()
+        root = make_project(tmp)
+        cfg = root / "aurora.config.yaml"
+        cfg.write_text(cfg.read_text(encoding="utf-8") + textwrap.dedent("""\
+            web:
+              depth: 3
+              max_pages: 60
+              feed: true
+              robots: false
+              custom_global: keep
+              pages:
+                - url: https://a.example:443/x?token=SECRET
+                  trusted: true
+                  custom: keep
+            """), encoding="utf-8")
+        old = cfg.read_text(encoding="utf-8")
+        values = ck.config_values(old)
+        options = values["web_page_options"]["https://a.example/x"]
+        assert values["web_schema"] == "2" and options["depth"] == 2, options
+        assert options["width"] == 60 and options["domain"] == "same_origin", options
+        assert options["feed"] is True and options["max_pages"] == 60, options
+        redacted = ck.AS.redact_config_text(old)
+        assert "SECRET" not in redacted and "https://a.example/x" in redacted, redacted
+        prepared = ck.AS.prepare_config_text(root, redacted)
+        assert re.search(r"seed_query_sha256: [0-9a-f]{64}", prepared), prepared
+
+        srv, call, enc = _json_call(ck, tmp, root)
+        try:
+            st, got = call("GET", "/api/config?" + enc({"project": str(root)}))
+            assert st == 200 and "SECRET" not in got["text"], (st, got)
+            assert got["values"]["web_page_options"]["https://a.example/x"]["depth"] == 2, got["values"]
+
+            st, bad = call("POST", "/api/setup", {
+                "project": str(root),
+                "web_pages": [{"url": "https://a.example/x"}],
+                "web_page_options": {"https://a.example/x": {"depth": -1}},
+            })
+            assert st == 400 and bad.get("code") == "depth-invalid", (st, bad)
+            assert cfg.read_text(encoding="utf-8") == old, "400 изменил конфиг"
+
+            st, saved = call("POST", "/api/setup", {
+                "project": str(root),
+                "web_pages": [{"url": "https://a.example/x", "trusted": True}],
+            })
+            assert st == 200 and saved.get("ok"), (st, saved)
+            text = cfg.read_text(encoding="utf-8")
+            assert "SECRET" not in text and "url: https://a.example/x" in text, text
+            assert "depth: 2" in text and "width: 60" in text and "domain: same_origin" in text, text
+            assert "max_pages: 60" in text and "custom: keep" in text, text
+            assert "custom_global: keep" in text and "robots:" not in text, text
+            assert re.search(r"seed_query_sha256: [0-9a-f]{64}", text), text
+
+            st, got = call("GET", "/api/config?" + enc({"project": str(root)}))
+            assert st == 200 and "SECRET" not in got["text"], (st, got)
+            assert got["values"]["web_page_options"][
+                next(k for k in got["values"]["web_page_options"] if k.startswith("https://a.example/x#"))
+            ]["depth"] == 2
+
+            full = text.replace("https://a.example/x", "https://a.example/x?token=SECRET2", 1)
+            st, wrote = call("POST", "/api/config", {"project": str(root), "text": full})
+            assert st == 200 and wrote.get("ok"), (st, wrote)
+            text = cfg.read_text(encoding="utf-8")
+            assert "SECRET2" not in text and "url: https://a.example/x" in text, text
+            st, got = call("GET", "/api/config?" + enc({"project": str(root)}))
+            assert st == 200 and "SECRET2" not in got["text"], (st, got)
+            cache = json.loads((root / ".aurora/cache/web_seeds.json").read_text(encoding="utf-8"))
+            assert any("SECRET2" in url for url in cache.values()), cache
+        finally:
+            srv.shutdown()
+    finally:
+        restore()
+
+
+@test
+def test_web_setup_keeps_two_seeds_with_the_same_redacted_url_apart(tmp: Path):
+    """Два seed с одним путём и разным query — две записи и два ключа кэша, не одна."""
+    restore = set_home(tmp / "home")
+    try:
+        ck = _ck()
+        root = make_project(tmp)
+        cfg = root / "aurora.config.yaml"
+        cfg.write_text(cfg.read_text(encoding="utf-8")
+                       + "web:\n  schema: 2\n  pages: []\n", encoding="utf-8")
+        redacted = "https://a.example/x"
+        seed_a, seed_b = redacted + "?token=A", redacted + "?token=B"
+        key = ck.AS.load_web_query_key(root, create=True)
+        qa, qb = ck.AS.query_sha256(seed_a, key), ck.AS.query_sha256(seed_b, key)
+        r = _setup(ck, root, {
+            "web_pages": [{"url": seed_a, "trusted": True}, {"url": seed_b, "trusted": False}],
+            "web_page_options": {
+                f"{redacted}#{qa[:16]}": {"depth": 1},
+                f"{redacted}#{qb[:16]}": {"depth": 2},
+            },
+        })
+        assert r.get("ok"), r
+        rows = ck.AS.read_config(cfg)["web_page_rows"]
+        assert len(rows) == 2 and {row["url"] for row in rows} == {redacted}, rows
+        assert {row["seed_query_sha256"] for row in rows} == {qa, qb}, rows
+        assert {row["depth"] for row in rows} == {1, 2}, rows
+        cache = json.loads((root / ".aurora/cache/web_seeds.json").read_text(encoding="utf-8"))
+        assert set(cache.values()) == {seed_a, seed_b}, cache
+        assert "token=" not in cfg.read_text(encoding="utf-8")
     finally:
         restore()
