@@ -21,6 +21,9 @@ PRJ-A», «проект заказчика»; решения по конкрет
 | ADR-060 | [Политика зависимостей](ADR-060-dependency-policy.md) | proposed |
 | ADR-066 | [Политика версий и выпусков](ADR-066-version-and-release-policy.md) | proposed |
 | ADR-069 | [Разделение локальных и общих данных Aurora Studio](ADR-069-local-and-shared-storage.md) | accepted |
+| ADR-070 | [Вид зеркала `site` и иерархическая раскладка web-страницы](ADR-070-hierarchical-web-mirror.md) | accepted |
+| ADR-071 | [Граница домена web-обхода: registrable domain по Public Suffix List](ADR-071-web-domain-boundary.md) | accepted |
+| ADR-072 | [`robots.txt` по умолчанию: соблюдать, без обхода](ADR-072-robots-policy.md) | accepted |
 
 Номера сквозные: они взяты из предложений глобального ревью 08.10.2026, чтобы ссылки из бэклога
 не терялись. Пропуски в нумерации — это записи, которых ещё нет в каталоге.
