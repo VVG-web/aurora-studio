@@ -55,7 +55,7 @@ for _s in (sys.stdin, sys.stdout, sys.stderr):
 CONFIG = "aurora.config.yaml"
 PROJECT_DIR = ".aurora/connectors"    # манифесты, скопированные в проект
 KIT_DIR = "connectors"                  # манифесты в самом kit'е
-KINDS = ("wiki", "board")
+KINDS = ("wiki", "board", "site")
 # Роль зеркала в доверии. `tasks` — трекер: статус задачи решает, доверять ли артефакту.
 # `artifacts` — документы, доверие которых вычисляется по связям с задачами. `raw` —
 # первоисточник (договор, ТЗ): правда по определению, доказывать нечего.
