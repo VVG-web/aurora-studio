@@ -2063,6 +2063,8 @@ def registrable_domain(host: str) -> str:
 
 def is_public_suffix(host: str) -> bool:
     """Сам хост — публичный суффикс (seed на нём доверия вниз не наследует)."""
+    if _is_ip_literal((host or "").strip("[]")):
+        return False
     try:
         h = canon_domain(host)
     except ValueError:
