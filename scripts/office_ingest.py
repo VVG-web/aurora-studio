@@ -590,7 +590,6 @@ def _worker_main(argv: list) -> int:
             res = {"ok": state == "ok", "state": state, "why": _pdf_why(state)}
         else:
             import contextlib
-            buf = []
             with contextlib.redirect_stdout(sys.stderr):
                 text, conv = convert(src, prefer, use_ocr)
             res = {"ok": text is not None, "text": text, "conv": conv, "why": LAST_WHY}
