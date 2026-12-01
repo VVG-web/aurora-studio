@@ -100,6 +100,8 @@ def redact_url(url: str) -> str:
         parts = urlsplit(str(url or "").strip())
         if not parts.scheme or not parts.hostname:
             return ""
+        if parts.username is not None or parts.password is not None:
+            return ""
         parts.port                       # нечисловой порт — не URL
     except ValueError:
         return ""
@@ -412,11 +414,16 @@ def parse_web_rows(text: str) -> list:
 
 def web_global_values(text: str) -> dict:
     """Ключи второго уровня блока `web:` (не записи страниц)."""
+    block = web_block(text)
+    if not block:
+        return {}
+    lines = block.splitlines()
+    base = len(lines[0]) - len(lines[0].lstrip())
     out = {}
-    for raw in web_block(text).splitlines()[1:]:
-        m = re.match(r"^  ([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$", raw)
-        if m:
-            out[m.group(1)] = _line_value(raw, m.group(1))
+    for raw in lines[1:]:
+        m = re.match(r"^(\s*)([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$", raw)
+        if m and len(m.group(1).expandtabs(2)) == base + 2:
+            out[m.group(2)] = _line_value(raw, m.group(2))
     return out
 
 
@@ -1135,9 +1142,13 @@ def _rewrite_web_text(text: str, key: bytes | None = None, add_hashes: bool = Fa
     return "".join(out)
 
 
-def redact_config_text(text: str) -> str:
-    """Текст конфига для отдачи наружу: в `web.pages[].url` остаётся `scheme://host/path`."""
-    return _rewrite_web_text(text, key=None, add_hashes=False, drop_robots=False)
+def redact_config_text(text: str, key: bytes | None = None) -> str:
+    """Текст конфига для отдачи наружу: в `web.pages[].url` остаётся `scheme://host/path`.
+
+    Если передан ключ, у полного seed с query появляется `seed_query_sha256`: копия
+    «до» остаётся пригодной для отката, но сам query в неё не возвращается.
+    """
+    return _rewrite_web_text(text, key=key, add_hashes=key is not None, drop_robots=False)
 
 
 def prepare_config_text(project, text: str) -> str:

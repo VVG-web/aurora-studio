@@ -405,3 +405,38 @@ def test_web_setup_keeps_two_seeds_with_the_same_redacted_url_apart(tmp: Path):
         assert "token=" not in cfg.read_text(encoding="utf-8")
     finally:
         restore()
+
+
+@test
+def test_web_config_editor_round_trip_keeps_the_seed_hash(tmp: Path):
+    """Текст из `GET /api/config` (уже без query) можно сохранить: хеш вернётся, seed останется в кэше."""
+    restore = set_home(tmp / "home")
+    try:
+        ck = _ck()
+        root = make_project(tmp)
+        cfg = root / "aurora.config.yaml"
+        seed = "https://example.com/dir/doc?token=SECRET3"
+        redacted = "https://example.com/dir/doc"
+        cfg.write_text(cfg.read_text(encoding="utf-8")
+                       + "web:\n  pages:\n"
+                         f"    - url: {seed}\n      trusted: true\n", encoding="utf-8")
+        # Так выглядит ответ GET: полного query в тексте нет.
+        shown = ck.AS.redact_config_text(cfg.read_text(encoding="utf-8"))
+        assert "SECRET3" not in shown and f"url: {redacted}" in shown, shown
+        r = ck.Handler._write_config(None, str(root), shown)
+        assert r.get("ok"), r
+        text = cfg.read_text(encoding="utf-8")
+        key = ck.AS.load_web_query_key(root, create=False)
+        qhash = ck.AS.query_sha256(seed, key)
+        assert "SECRET3" not in text and f"seed_query_sha256: {qhash}" in text, text
+        cache = json.loads((root / ".aurora/cache/web_seeds.json").read_text(encoding="utf-8"))
+        assert cache.get(f"{redacted}#{qhash}") == seed, cache
+        bak = Path(str(cfg) + ".bak").read_text(encoding="utf-8")
+        assert "SECRET3" not in bak and qhash in bak, bak
+        # Повторное сохранение того же редактированного текста хеш не теряет и не дублирует.
+        r = ck.Handler._write_config(None, str(root), ck.AS.redact_config_text(text))
+        assert r.get("ok"), r
+        after = cfg.read_text(encoding="utf-8")
+        assert after.count("seed_query_sha256:") == 1 and qhash in after, after
+    finally:
+        restore()
