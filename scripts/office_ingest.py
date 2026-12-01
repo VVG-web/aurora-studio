@@ -49,8 +49,12 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import time
+import zlib
 
 import diagram_text as DG
 import docx_text as DT
@@ -80,6 +84,18 @@ MAX_XLSX_ROWS = 20_000               # строк xlsx в транскрипте
 HEAD_CHARS = 1500                    # сколько знаков шапки читается за хешем и полями
 SKIPPED = EXTRACTED + "/.skipped.json"   # {путь оригинала: хеш} файлов, из которых транскрипта не вышло
 LAST_WHY = ""                        # почему последний `convert` отказал (для отчёта)
+
+# Контракт web-загрузки (RFC 0019 §3.5): конвертер и PDF-прескан идут в отдельном
+# killable-процессе. 512 МБ — предел ОДНОГО процесса: Linux `RLIMIT_AS`, Windows Job
+# Object; macOS жёсткого предела не имеет, только сторож (остаточный риск R-32).
+# Сторож группы останавливает группу при сумме RSS > 576 МБ, но общим жёстким пределом
+# не является. 120 с — потолок одного файла, 200 МБ — распаковка.
+MAX_CONVERT_SECONDS = 120
+MAX_UNPACKED_MB = 200
+MAX_MEMORY_MB = 512
+GROUP_STOP_MB = 576
+WATCHDOG_INTERVAL = 0.2
+PDF_READ_LIMIT = 50 * 1024 * 1024
 
 
 def have(tool: str) -> bool:
@@ -433,6 +449,13 @@ def convert(src: str, prefer: str, use_ocr: bool = True) -> tuple:
         LAST_WHY = why
         return None, None
     ext = os.path.splitext(src)[1].lower()
+    if ext == ".pdf" and os.path.realpath(src) not in _PDF_CHECKED:
+        # Прескан обязателен для ЛЮБОГО PDF: активные действия и неразрешимые
+        # object streams не должны дойти до конвертера (RFC 0019 §3.5).
+        state = pdf_precheck(src)
+        if state != "ok":
+            LAST_WHY = _pdf_why(state)
+            return None, None
     if ext == ".svg":
         text = conv_svg(src)
         return (text, "svg") if text else (None, None)
@@ -453,6 +476,432 @@ def convert(src: str, prefer: str, use_ocr: bool = True) -> tuple:
             # моделью: «ocr-glm-ocr» говорит человеку больше, чем просто «ocr».
             return text, (_OCR_NOTE or name) if name == "ocr" else name
     return None, None
+
+
+# ------------------------------------------------ killable-конвертер и PDF-прескан
+#
+# Всё ниже — граница недоверенного файла. Конвертер и прескан запускаются отдельным
+# процессом, который можно убить группой; родитель не разбирает файл сам.
+
+_PDF_CHECKED: set = set()
+_PDF_ACTIVE = (b"/JS", b"/JavaScript", b"/OpenAction", b"/Launch", b"/EmbeddedFile",
+               b"/XFA", b"/RichMedia")
+_PDF_NAME_RE = None
+_PDF_ACTION_RE = re.compile(rb"/(?:A|AA)(?=[\s<>\[\]()/{}%])")
+_PDF_HEX_RE = re.compile(rb"#([0-9A-Fa-f]{2})")
+
+
+def _pdf_why(state: str) -> str:
+    if state == "pdf-active-content":
+        return "PDF с активным содержимым (JavaScript/OpenAction/встроенный файл) не конвертируется"
+    if state == "pdf-unverified":
+        return "PDF не прошёл прескан: активные действия не исключены (object stream/шифрование)"
+    return ""
+
+
+def _streams(data: bytes):
+    """Потоки PDF: (начало, конец) между `stream` и `endstream`."""
+    pos = 0
+    while True:
+        i = data.find(b"stream", pos)
+        if i < 0:
+            return
+        j = i + len(b"stream")
+        if data[j:j + 2] == b"\r\n":
+            j += 2
+        elif data[j:j + 1] in (b"\n", b"\r"):
+            j += 1
+        end = data.find(b"endstream", j)
+        if end < 0:
+            return
+        yield j, end
+        pos = end + len(b"endstream")
+
+
+def pdf_precheck(path: str) -> str:
+    """`ok` | `pdf-active-content` | `pdf-unverified`.
+
+    Читается не больше 50 МБ (хвост большего файла не проверить — значит, `unverified`).
+    Имена проверяются и в сыром виде, и после `#XX`; потоки распаковываются с пределом
+    200 МБ. Любой `/A`/`/AA`, `/Encrypt`, нераспакованный `/ObjStm` — `unverified`:
+    лучше пропустить документ, чем исполнить действие.
+    """
+    try:
+        size = os.path.getsize(path)
+        if size > PDF_READ_LIMIT:
+            return "pdf-unverified"
+        with open(path, "rb") as f:
+            data = f.read(PDF_READ_LIMIT + 1)
+    except OSError:
+        return "pdf-unverified"
+    if not data.startswith(b"%PDF"):
+        return "pdf-unverified"
+    plain = _PDF_HEX_RE.sub(lambda m: bytes([int(m.group(1), 16)]), data)
+    for name in _PDF_ACTIVE:
+        if re.search(re.escape(name) + rb"(?=[\s<>\[\]()/{}%]|$)", plain):
+            return "pdf-active-content"
+    if b"/Encrypt" in plain:
+        return "pdf-unverified"
+    if _PDF_ACTION_RE.search(plain):
+        return "pdf-unverified"
+    object_streams = b"/ObjStm" in plain
+    inflated_total = 0
+    inflated_any = False
+    for start, end in _streams(plain):
+        chunk = plain[start:end]
+        if not chunk:
+            continue
+        try:
+            d = zlib.decompressobj()
+            out = d.decompress(chunk, MAX_UNPACKED_MB * 1024 * 1024 + 1)
+            if d.unconsumed_tail or len(out) > MAX_UNPACKED_MB * 1024 * 1024:
+                return "pdf-unverified"
+            inflated_total += len(out)
+            if inflated_total > MAX_UNPACKED_MB * 1024 * 1024:
+                return "pdf-unverified"
+        except zlib.error:
+            continue
+        if not out:
+            continue
+        inflated_any = True
+        for name in _PDF_ACTIVE:
+            if re.search(re.escape(name) + rb"(?=[\s<>\[\]()/{}%]|$)", out):
+                return "pdf-active-content"
+        if _PDF_ACTION_RE.search(out):
+            return "pdf-unverified"
+    if object_streams and not inflated_any:
+        # `/ObjStm` есть, а разрешить его нечем: активное содержимое могло быть внутри.
+        return "pdf-unverified"
+    return "ok"
+
+
+def _worker_main(argv: list) -> int:
+    """Точка входа дочернего процесса: читает файл и печатает один JSON в stdout."""
+    mode = argv[0] if argv else "convert"
+    src = argv[1] if len(argv) > 1 else ""
+    prefer = argv[2] if len(argv) > 2 else "auto"
+    use_ocr = (argv[3] if len(argv) > 3 else "1") != "0"
+    real_stdout = sys.stdout
+    try:
+        if mode == "pdf-scan":
+            state = pdf_precheck(src)
+            if state == "ok":
+                _PDF_CHECKED.add(os.path.realpath(src))
+            res = {"ok": state == "ok", "state": state, "why": _pdf_why(state)}
+        else:
+            import contextlib
+            buf = []
+            with contextlib.redirect_stdout(sys.stderr):
+                text, conv = convert(src, prefer, use_ocr)
+            res = {"ok": text is not None, "text": text, "conv": conv, "why": LAST_WHY}
+    except MemoryError:
+        res = {"ok": False, "error": "memory", "why": "нехватка памяти"}
+    except BaseException as e:                       # noqa: BLE001 — граница процесса
+        res = {"ok": False, "error": "exception", "why": f"{type(e).__name__}: {e}"}
+    try:
+        real_stdout.write(json.dumps(res, ensure_ascii=False))
+        real_stdout.flush()
+    except Exception:
+        return 3
+    return 0
+
+
+def _temp_guard() -> str:
+    """Приватный временный каталог конвертера; на Windows — DACL только текущему пользователю."""
+    d = tempfile.mkdtemp(prefix="aurora-conv-")
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    if os.name == "nt":
+        user = os.environ.get("USERNAME") or ""
+        try:
+            cp = subprocess.run(["icacls", d, "/inheritance:r", "/grant:r", f"{user}:F"],
+                                capture_output=True, timeout=15)
+            if cp.returncode != 0 or not user:
+                raise OSError("icacls")
+        except Exception:
+            shutil.rmtree(d, ignore_errors=True)
+            raise
+    return d
+
+
+def _dir_bytes(path: str) -> int:
+    total = 0
+    for dirpath, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, f))
+            except OSError:
+                pass
+    return total
+
+
+def _group_rss_kb(pid: int, pgid: int, job=None) -> int:
+    if job is not None:
+        try:
+            return _win_job_memory(job) // 1024
+        except Exception:
+            return 0
+    if os.name != "posix":
+        return 0
+    if sys.platform.startswith("linux"):
+        total = 0
+        stack = [pid]
+        seen = set()
+        while stack:
+            p = stack.pop()
+            if p in seen:
+                continue
+            seen.add(p)
+            try:
+                with open(f"/proc/{p}/statm", encoding="ascii") as f:
+                    total += int(f.read().split()[1]) * (os.sysconf("SC_PAGE_SIZE") // 1024)
+                with open(f"/proc/{p}/task/{p}/children", encoding="ascii") as f:
+                    stack.extend(int(x) for x in f.read().split())
+            except (OSError, ValueError, IndexError):
+                continue
+        return total
+    try:
+        cp = subprocess.run(["ps", "-o", "rss=,pgid=", "-ax"], capture_output=True,
+                            text=True, timeout=5)
+        total = 0
+        for line in cp.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[-1] == str(pgid):
+                total += int(parts[0])
+        return total
+    except Exception:
+        return 0
+
+
+def _kill_tree(p, pgid: int) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+    else:
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                           capture_output=True, timeout=10)
+        except Exception:
+            pass
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
+def _win_job_start(p):
+    """Назначить процесс Job Object с пределом 512 МБ и возобновить его.
+
+    Процесс создаётся `CREATE_SUSPENDED`: между созданием и назначением в job он не
+    успевает ничего сделать. Ошибка любого шага — исключение, родитель процесс убивает.
+    """
+    import ctypes
+    from ctypes import wintypes as w
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [("ReadOperationCount", ctypes.c_ulonglong),
+                    ("WriteOperationCount", ctypes.c_ulonglong),
+                    ("OtherOperationCount", ctypes.c_ulonglong),
+                    ("ReadTransferCount", ctypes.c_ulonglong),
+                    ("WriteTransferCount", ctypes.c_ulonglong),
+                    ("OtherTransferCount", ctypes.c_ulonglong)]
+
+    class BASIC(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong),
+                    ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", w.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", w.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", w.DWORD),
+                    ("SchedulingClass", w.DWORD)]
+
+    class EXTENDED(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", BASIC),
+                    ("IoInfo", IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    job = k32.CreateJobObjectW(None, None)
+    if not job:
+        raise OSError(ctypes.get_last_error(), "CreateJobObject")
+    info = EXTENDED()
+    info.BasicLimitInformation.LimitFlags = 0x100 | 0x200   # PROCESS_MEMORY | JOB_MEMORY
+    limit = MAX_MEMORY_MB * 1024 * 1024
+    info.ProcessMemoryLimit = limit
+    info.JobMemoryLimit = limit
+    if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+        k32.CloseHandle(job)
+        raise OSError(ctypes.get_last_error(), "SetInformationJobObject")
+    handle = k32.OpenProcess(0x1F0FFF, False, p.pid)
+    if not handle or not k32.AssignProcessToJobObject(job, handle):
+        k32.CloseHandle(job)
+        raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject")
+    try:
+        ctypes.WinDLL("ntdll").NtResumeProcess(ctypes.c_void_p(handle))
+    except Exception:
+        k32.TerminateProcess(handle, 1)
+        k32.CloseHandle(job)
+        k32.CloseHandle(handle)
+        raise
+    return job, handle
+
+
+def _win_job_memory(job) -> int:
+    import ctypes
+    from ctypes import wintypes as w
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_ulonglong) for _ in range(6)]
+
+    class BASIC(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_longlong), ("b", ctypes.c_longlong),
+                    ("c", w.DWORD), ("d", ctypes.c_size_t), ("e", ctypes.c_size_t),
+                    ("f", w.DWORD), ("g", ctypes.c_size_t), ("h", w.DWORD), ("i", w.DWORD)]
+
+    class EXTENDED(ctypes.Structure):
+        _fields_ = [("Basic", BASIC), ("IoInfo", IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+    info = EXTENDED()
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not k32.QueryInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info), None):
+        return 0
+    return int(info.PeakJobMemoryUsed)
+
+
+def run_guarded(src: str, prefer: str = "auto", use_ocr: bool = True,
+                mode: str = "convert") -> tuple:
+    """Конвертация/прескан в killable-процессе.
+
+    Возвращает `(text, conv, reason)`: при успехе `reason == ""`, иначе один из
+    `convert-memory`, `convert-limit`, `convert-skipped`, `pdf-active-content`,
+    `pdf-unverified`. Родитель не читает файл сам и не разбирает его.
+    """
+    tmp = None
+    try:
+        tmp = _temp_guard()
+    except Exception:
+        return None, None, "convert-skipped"
+    env = dict(os.environ)
+    env.update({"TMPDIR": tmp, "TEMP": tmp, "TMP": tmp,
+                "PYTHONIOENCODING": "utf-8"})
+    argv = [sys.executable, os.path.abspath(__file__), "--worker", mode, src, prefer,
+            "1" if use_ocr else "0"]
+    kwargs = {}
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+        if sys.platform.startswith("linux"):
+            def _limit():
+                try:
+                    import resource
+                    cap = MAX_MEMORY_MB * 1024 * 1024
+                    resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+                except Exception:
+                    pass
+            kwargs["preexec_fn"] = _limit
+    else:
+        kwargs["creationflags"] = 0x00000004 | 0x00000200   # CREATE_SUSPENDED | NEW_PROCESS_GROUP
+    job = None
+    handle = None
+    p = None
+    try:
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, cwd=os.path.dirname(
+                                 os.path.abspath(__file__)), env=env, **kwargs)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None, None, "convert-skipped"
+    if os.name == "nt":
+        try:
+            job, handle = _win_job_start(p)
+        except Exception:
+            _kill_tree(p, 0)
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                pass
+            shutil.rmtree(tmp, ignore_errors=True)
+            return None, None, "convert-skipped"
+    pgid = p.pid if os.name == "posix" else 0
+    t0 = time.monotonic()
+    reason = ""
+    try:
+        while True:
+            try:
+                p.wait(timeout=WATCHDOG_INTERVAL)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if time.monotonic() - t0 > MAX_CONVERT_SECONDS:
+                reason = "convert-limit"
+                break
+            rss = _group_rss_kb(p.pid, pgid, job)
+            if rss > GROUP_STOP_MB * 1024:
+                reason = "convert-memory"
+                break
+            if _dir_bytes(tmp) > MAX_UNPACKED_MB * 1024 * 1024:
+                reason = "convert-limit"
+                break
+    finally:
+        if reason:
+            _kill_tree(p, pgid)
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                pass
+        try:
+            out = p.stdout.read() if p.stdout else b""
+        except Exception:
+            out = b""
+        if p.stdout:
+            p.stdout.close()
+        if job is not None:
+            try:
+                import ctypes
+                ctypes.WinDLL("kernel32").CloseHandle(job)
+                ctypes.WinDLL("kernel32").CloseHandle(handle)
+            except Exception:
+                pass
+        shutil.rmtree(tmp, ignore_errors=True)
+    if reason:
+        return None, None, reason
+    text = out.decode("utf-8", errors="replace").strip()
+    res = {}
+    for line in reversed(text.splitlines()):
+        try:
+            res = json.loads(line)
+            break
+        except ValueError:
+            continue
+    if not res:
+        # Процесс убит пределом ОС или упал до ответа. Linux RLIMIT_AS даёт MemoryError
+        # и `error: memory`; жёсткий OOM-киллер ответа не оставляет — считаем его
+        # memory, иначе причина «лимит» скрыла бы настоящую.
+        code = p.returncode
+        if code is not None and code < 0:
+            return None, None, "convert-memory" if code in (-9, -6) else "convert-limit"
+        return None, None, "convert-skipped"
+    if res.get("error") == "memory":
+        return None, None, "convert-memory"
+    if mode == "pdf-scan":
+        state = res.get("state") or ("ok" if res.get("ok") else "pdf-unverified")
+        return None, None, "" if state == "ok" else state
+    if not res.get("ok"):
+        why = res.get("why") or ""
+        for tag in ("pdf-active-content", "pdf-unverified"):
+            if tag in why:
+                return None, None, tag
+        return None, None, "convert-skipped"
+    return res.get("text"), res.get("conv"), ""
 
 
 # ------------------------------------------------------------------ обход
@@ -1106,4 +1555,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--worker":
+        sys.exit(_worker_main(sys.argv[2:]))
     sys.exit(main())
