@@ -54,7 +54,12 @@ function mirrorCard(ctx, inst, m, src, p){
   const key = Object.keys(m).find(k => k.toLowerCase() === inst.id.toLowerCase());
   const data = m[key], man = src.installed.find(x => x.id === inst.module) || {};
   const tokenOk = !inst.env_prefix || (p.tokens || []).includes(inst.env_prefix);
-  const bad = data && (data.no_state || data.missing || data.orphan || data.dup_head);
+  const site = siteCounts(data && data.site);
+  const incomplete = Array.isArray(data && data.incomplete) ? data.incomplete.length
+    : (Number(data && data.incomplete) || 0);
+  const siteBad = !!site && ["orphan", "missing", "collision", "parent", "bad_parent"]
+    .some(k => site[k] > 0);
+  const bad = data && (data.no_state || data.missing || data.orphan || data.dup_head || siteBad);
   // зеркало без файла состояния сверить не с чем: показываем это прямо, а не нулями
   const numbers = data && data.no_state
     ? el("div", {class:"row"},
@@ -64,8 +69,10 @@ function mirrorCard(ctx, inst, m, src, p){
         el("span", {class:"chip " + (data.missing ? "bad" : "ok")}, "MISSING " + data.missing),
         el("span", {class:"chip " + (data.orphan ? "bad" : "ok")}, "ORPHAN " + data.orphan),
         data.dup_head ? el("span", {class:"chip bad"}, t("mirrors.dup_head", {n: data.dup_head})) : null,
+        incomplete ? el("span", {class:"chip warn"}, t("mirrors.incomplete", {n: incomplete})) : null,
         data.age_days != null ? el("span", {class:"chip"}, t("mirrors.age", {n: data.age_days})) : null)
     : el("div", {class:"chip"}, t("mirrors.empty"));
+  const findings = siteChips(ctx, site);
   // Дерево страниц с числом детей и отказами сервера — у команды, которая умеет `--diagnose-tree`
   // (список флагов читается из самой команды, имени модуля здесь нет).
   const cmdRow = (ctx.state.commands || []).find(c => c.cmd === inst.command);
@@ -77,6 +84,7 @@ function mirrorCard(ctx, inst, m, src, p){
     el("p", {class:"muted", style:"font-size:13px;margin:10px 0"},
       (man.what || "") + " " + t("mirrors.folder", {path: inst.path})),
     numbers,
+    findings ? el("div", {class:"row", style:"margin-top:8px", title: t("mirrors.site_hint")}, findings) : null,
     el("div", {class:"row", style:"margin-top:14px"},
       inst.command ? el("button", {class:"btn sm primary", disabled: tokenOk ? null : "",
         onclick: () => ctx.openRun(inst.command)}, t("mirrors.sync")) : null,
@@ -87,6 +95,54 @@ function mirrorCard(ctx, inst, m, src, p){
       inst.kind ? null : el("span", {class:"chip bad"}, t("mirrors.not_installed"))));
 }
 
+// Аудит сайта отдаёт семь видов находок; сумма и список — две формы одного ответа.
+// Считаем здесь, а не в ядре: панель показывает то, что пришло, и не выдумывает ноль.
+function siteCounts(raw){
+  if (!raw) return null;
+  const items = Array.isArray(raw) ? raw
+    : Array.isArray(raw.findings) && raw.findings.length ? raw.findings
+    : (raw.summary && typeof raw.summary === "object") ? raw.summary : raw;
+  const out = {};
+  if (Array.isArray(items)){
+    for (const f of items){
+      const kind = String((f && (f.kind || f.type || f.code))
+        || (typeof f === "string" ? f : "")).toLowerCase();
+      if (kind) out[kind] = (out[kind] || 0) + 1;
+    }
+    return out;
+  }
+  if (typeof items !== "object") return null;
+  for (const [key, value] of Object.entries(items)){
+    const n = typeof value === "number" ? value
+      : Array.isArray(value) ? value.length
+      : (value && Number.isFinite(value.n)) ? value.n : null;
+    if (n !== null) out[String(key).toLowerCase()] = n;
+  }
+  return out;
+}
+
+function siteChips(ctx, counts){
+  if (!counts) return null;
+  const {t, el} = ctx;
+  const names = [
+    ["orphan", "mirrors.site_orphan", "bad"],
+    ["missing", "mirrors.site_missing", "bad"],
+    ["moved", "mirrors.site_moved", "warn"],
+    ["collision", "mirrors.site_collision", "bad"],
+    ["case", "mirrors.site_case", "warn"],
+    ["foreign", "mirrors.site_foreign", "warn"],
+    ["parent", "mirrors.site_parent", "bad"],
+    ["bad_parent", "mirrors.site_parent", "bad"],
+  ];
+  const seen = new Set();
+  const chips = names.filter(([key]) => {
+    if (!counts[key] || counts[key] <= 0 || seen.has(key === "bad_parent" ? "parent" : key)) return false;
+    seen.add(key === "bad_parent" ? "parent" : key);
+    return true;
+  }).map(([key, label, tone]) => el("span", {class:"chip " + tone}, t(label, {n: counts[key]})));
+  return chips.length ? chips : null;
+}
+
 function sourceCards(ctx, sh){
   const {t, el} = ctx;
   const names = Object.keys(sh);
@@ -95,16 +151,23 @@ function sourceCards(ctx, sh){
       el("div", {class:"muted"}, t("mirrors.sources_empty")));
   const cards = names.map(name => {
     const v = sh[name];
-    const pct = v.total ? Math.round(v.parsed * 100 / v.total) : 0;
+    // `status: incomplete` — страница ещё не готова; в знаменатель готовности она не входит.
+    const incomplete = Array.isArray(v.incomplete) ? v.incomplete.length
+      : Math.max(0, Number(v.incomplete) || 0);
+    const total = Math.max(0, (Number(v.total) || 0) - incomplete);
+    const parsed = Math.min(Number(v.parsed) || 0, total);
+    const left = Math.max(0, (Number(v.left) || 0) - incomplete);
+    const pct = total ? Math.round(parsed * 100 / total) : 0;
     return ctx.ui.metricCard({
       title: name,
       value: pct + "%",
-      sub: t("mirrors.parsed", {parsed: v.parsed, total: v.total})
-           + (v.left ? " · " + t("mirrors.waiting", {n: v.left}) : "")
+      sub: t("mirrors.parsed", {parsed, total})
+           + (left ? " · " + t("mirrors.waiting", {n: left}) : "")
+           + (incomplete ? " · " + t("mirrors.incomplete", {n: incomplete}) : "")
            + (v.archived ? " · " + t("mirrors.archived", {n: v.archived}) : ""),
-      tone: v.left ? "warn" : "",
+      tone: left || incomplete ? "warn" : "",
       hint: t("mirrors.parsed_hint"),
-      go: v.left ? ctx.ui.goRoute("update", t("mirrors.update_base")) : null});
+      go: left ? ctx.ui.goRoute("update", t("mirrors.update_base")) : null});
   });
   return el("div", {},
     el("h2", {style:"margin-top:0"}, t("mirrors.became_knowledge")),
