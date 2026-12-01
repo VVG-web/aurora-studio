@@ -170,8 +170,8 @@ def test_web_setup_keeps_a_seed_only_in_the_cache_and_answers_redacted(tmp: Path
         cfg.write_text(cfg.read_text(encoding="utf-8")
                        + "web:\n  schema: 2\n  custom_global: keep\n  pages: []\n",
                        encoding="utf-8")
-        seed = "https://nds.example.com/dir/doc?access_token=SECRET&x=1#frag"
-        redacted = "https://nds.example.com/dir/doc"
+        seed = "https://example.com/dir/doc?access_token=SECRET&x=1#frag"
+        redacted = "https://example.com/dir/doc"
         r = _setup(ck, root, {
             "web_pages": [{"url": seed, "trusted": True}],
             "web_page_options": {redacted: {
@@ -263,6 +263,9 @@ def test_web_setup_refuses_bad_values_without_touching_config(tmp: Path):
               "web_page_options": {"https://a.example/x": {"domain": "origin"}}}, "domain-invalid"),
             ({"web_max_memory_mb": "2048"}, "limit-invalid"),
             ({"web_pages": [{"url": "https://user:pw@a.example/x"}]}, "url-invalid"),
+            ({"web_allow_private": ["bad host"]}, "limit-invalid"),
+            ({"web_allow_private": ["a#b"]}, "limit-invalid"),
+            ({"web_allow_private": ["a.example,b.example"]}, "limit-invalid"),
         ]
         for answers, code in cases:
             r = _setup(ck, root, answers)
@@ -351,10 +354,16 @@ def test_web_old_schema_round_trip_redacts_and_keeps_unknown_keys(tmp: Path):
             ]["depth"] == 2
 
             full = text.replace("https://a.example/x", "https://a.example/x?token=SECRET2", 1)
+            cfg.write_text(full, encoding="utf-8")
             st, wrote = call("POST", "/api/config", {"project": str(root), "text": full})
             assert st == 200 and wrote.get("ok"), (st, wrote)
             text = cfg.read_text(encoding="utf-8")
             assert "SECRET2" not in text and "url: https://a.example/x" in text, text
+            # Копия «до» рядом с конфигом тоже не возвращает query в git.
+            bak = Path(str(cfg) + ".bak")
+            assert bak.is_file() and "SECRET2" not in bak.read_text(encoding="utf-8"), bak
+            shown = json.dumps(ck.config_values(full), ensure_ascii=False)
+            assert "SECRET2" not in shown, shown
             st, got = call("GET", "/api/config?" + enc({"project": str(root)}))
             assert st == 200 and "SECRET2" not in got["text"], (st, got)
             cache = json.loads((root / ".aurora/cache/web_seeds.json").read_text(encoding="utf-8"))
