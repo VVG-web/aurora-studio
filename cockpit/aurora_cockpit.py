@@ -11067,10 +11067,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if os.path.isfile(path):
                 backup = path + ".bak"
+                key = AS.load_web_query_key(project, create=False)
                 with open(backup, "w", encoding="utf-8") as f:
                     # Копия «до» не должна вернуть в git полный seed с query:
-                    # он уже перенесён в `.aurora/cache/web_seeds.json`.
-                    f.write(AS.redact_config_text(read_text(path)))
+                    # он уже перенесён в `.aurora/cache/web_seeds.json`. Хеш при этом
+                    # остаётся, и откат `.bak` не теряет связь с кэшем.
+                    f.write(AS.redact_config_text(read_text(path), key=key))
             with open(path, "w", encoding="utf-8") as f:
                 f.write(new)
         except Exception as e:
