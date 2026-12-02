@@ -58,6 +58,11 @@ WEB_GLOBAL_KEYS = ("assets", "max_pages", "max_assets", "max_total_mb", "max_min
                    "max_unpacked_mb", "max_memory_mb", "max_crawl_delay", "allow_proxy")
 WEB_DOMAINS = ("same_origin", "registrable", "any")
 WEB_BAD_URL = "адрес должен быть http(s), без логина и пароля"
+# Слова в пути, по которым старый выгрузчик узнавал ленту новостей. Схема 2
+# хранит `feed` явно, но при чтении старого конфига без ключа догадка должна
+# остаться той же: иначе первое сохранение формы превратит ленту в раздел.
+WEB_FEED_WORDS = ("/news", "/novosti", "/press", "/pressa", "/blog", "/smi", "/anons",
+                  "/sobytiya", "/events")
 
 
 class WebConfigError(Exception):
@@ -429,6 +434,13 @@ def web_global_values(text: str) -> dict:
     return out
 
 
+def _is_feed_url(url: str) -> bool:
+    """Лента ли это по пути адреса: та же догадка, что у старого выгрузчика."""
+    parts = _url_parts(url)
+    path = (parts.path if parts is not None else str(url or "").split("?", 1)[0]).lower()
+    return any(word in path for word in WEB_FEED_WORDS)
+
+
 def read_web_settings(text: str, key: bytes | None = None) -> dict:
     """Веб-настройки в терминах схемы 2: глобальные лимиты + записи страниц.
 
@@ -484,7 +496,8 @@ def read_web_settings(text: str, key: bytes | None = None) -> dict:
     # `feed` и `other_domains` были глобальными в старой схеме; в схеме 2 это
     # свойства записи (`feed`) и значение `domain: any`. Оставшийся в схеме 2
     # глобальный ключ не должен менять все страницы молча.
-    old_feed = _as_bool(globals_.get("feed"), False) if legacy else False
+    global_feed = "feed" in globals_
+    old_feed = _as_bool(globals_.get("feed"), False) if legacy and global_feed else False
     other_domains = _as_bool(globals_.get("other_domains"), False) if legacy else False
     rows = []
     for raw in parse_web_rows(text):
@@ -501,6 +514,8 @@ def read_web_settings(text: str, key: bytes | None = None) -> dict:
             domain = "any"
         if "feed" in values:
             feed = _as_bool(values.get("feed"), False)
+        elif legacy and not global_feed:
+            feed = _is_feed_url(source_url)
         else:
             feed = old_feed
         depth = _int_or(values.get("depth"), max(0, old_depth - 1) if legacy else 0)
