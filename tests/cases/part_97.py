@@ -386,6 +386,21 @@ def test_web_old_schema_max_pages_zero_means_one_page(tmp: Path):
 
 
 @test
+def test_web_old_schema_feed_guess_survives_until_the_form_saves(tmp: Path):
+    """Старый конфиг без `feed` узнаёт ленту по пути, а явный `feed: false` сильнее догадки."""
+    ck = _ck()
+    text = ("web:\n  depth: 2\n  pages:\n"
+            "    - url: https://a.example/news/x\n      trusted: true\n"
+            "    - url: https://a.example/law\n      trusted: true\n"
+            "    - url: https://a.example/blog/y\n      trusted: false\n      feed: false\n")
+    rows = ck.AS.read_web_settings(text)["web_page_rows"]
+    assert [row["feed"] for row in rows] == [True, False, False], rows
+    silenced = ck.AS.read_web_settings("web:\n  feed: false\n  pages:\n"
+                                      "    - url: https://a.example/news/x\n")
+    assert silenced["web_page_rows"][0]["feed"] is False, silenced
+
+
+@test
 def test_web_setup_keeps_two_seeds_with_the_same_redacted_url_apart(tmp: Path):
     """Два seed с одним путём и разным query — две записи и два ключа кэша, не одна."""
     restore = set_home(tmp / "home")
