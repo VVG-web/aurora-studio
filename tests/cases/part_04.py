@@ -1061,6 +1061,170 @@ def test_audit_reads_the_web_mirror_and_its_lifted_documents(tmp: Path):
 
 
 @test
+def test_site_tree_contracts_read_journal_manifests_and_n_plus_one_folders(tmp: Path):
+    """Дерево `site`: семь находок аудита, shared/promoted не сироты, `is_source_file`, N+1 и trace.
+
+    Страницы лежат папками, вложения — в `_files` с манифестом. Журнал знает `MISSING`,
+    `MOVED`, `CASE` и повтор пути; вложения без манифеста и чужие файлы — `FOREIGN`, но
+    корневой shared и поднятый документ ими не считаются. `index.md` сайта — источник
+    только по `source_kind: web`, `incomplete` не читается. `path_budget` считает N+1
+    папок по глубине страницы, а `kb_trace_table` не берёт сайт в артефакты.
+    """
+    sys.path.insert(0, str(KIT / "scripts"))
+    import importlib
+    A = importlib.import_module("sync_audit")
+    R = importlib.import_module("sources_registry")
+    BP = importlib.import_module("build_plan")
+    PB = importlib.import_module("path_budget")
+    TR = importlib.import_module("kb_trace_table")
+
+    root = make_project(tmp)
+    web = root / "Sources" / "Web"
+    (web / "update_log.md").write_text(
+        "# Журнал синхронизации\nПоследняя синхронизация: 2026-11-30 10:00\n\n"
+        "| # | ID | URL | Query | Trusted | Depth | Parent | Local Path | Status |\n"
+        "|---|---|---|---|---|---|---|---|---|\n"
+        "| 1 | P1 | https://example.org/docs | - | true | 1 | - | docs/index.md | complete |\n"
+        "| 2 | P2 | https://example.org/docs/guide | - | true | 2 | P1 | docs/guide/index.md | complete |\n"
+        "| 3 | P2 | https://example.org/docs/dup | - | true | 1 | - | docs/index.md | complete |\n"
+        "| 4 | P3 | https://example.org/gone | - | false | 1 | - | gone/index.md | complete |\n"
+        "| 5 | P6 | https://example.org/case | - | true | 1 | - | Case/index.md | complete |\n"
+        "| 6 | P7 | https://example.org/old | - | true | 1 | - | old/index.md | complete |\n"
+        "| 7 | P8 | https://example.org/docs/guide/deep | - | true | 3 | P1 | "
+        "docs/guide/deep/index.md | complete |\n"
+        "| 8 | P10 | https://example.org/inc | - | true | 1 | - | inc/index.md | complete |\n",
+        encoding="utf-8")
+
+    def page(rel: str, ident: str, parent: str = "", status: str = "complete") -> None:
+        p = web / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        head = "---\n" + f"id: {ident}\n" + (f"parent_id: {parent}\n" if parent else "") \
+            + f"source_kind: web\nstatus: {status}\n---\n\n# {ident}\n"
+        p.write_text(head, encoding="utf-8")
+
+    page("docs/index.md", "P1")
+    page("docs/guide/index.md", "P2", "P1")
+    page("docs/guide/deep/index.md", "P8", "P1")
+    page("case/index.md", "P6")
+    page("new/index.md", "P7")
+    page("loose/index.md", "P9")
+    page("inc/index.md", "P10", status="incomplete")
+    (web / "inc" / "_files").mkdir(parents=True)
+    (web / "inc" / "_files" / "big.bin").write_text("x", encoding="utf-8")
+
+    def manifest(folder: str, names: list, shared: bool = False) -> None:
+        p = web / folder / "_files"
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "manifest.json").write_text(
+            json.dumps({"shared": shared, "assets": {n: {"sha256": "0"} for n in names}}),
+            encoding="utf-8")
+        for n in names:
+            (p / n).write_text("data", encoding="utf-8")
+
+    manifest("", ["site.css"], shared=True)
+    manifest("docs", ["a.pdf"])
+    manifest("docs/guide", ["b.pdf"])
+    (web / "docs" / "_files" / "orphan.bin").write_text("x", encoding="utf-8")
+    (web / "promoted.md").write_text("---\nsource_kind: web-document\n---\n\n# Закон\n", encoding="utf-8")
+    (web / "stray.txt").write_text("x", encoding="utf-8")
+
+    out, stats = [], {}
+    A.audit_site({"id": "Web", "path": str(web), "state": "update_log.md", "command": "sync:web"},
+                 14, out, stats)
+    report = "\n".join(out)
+    got = stats["Web"]
+    assert (got["missing"], got["orphan"], got["moved"], got["case"],
+            got["collision"], got["foreign"], got["parent"]) == (1, 1, 1, 1, 3, 2, 1), report
+    assert "MISSING" in report and "MOVED" in report and "CASE" in report and "FOREIGN" not in report.split("###")[0]
+    assert "site.css" not in report and "promoted.md" not in report, \
+        "shared `_files` или поднятый документ названы посторонними:\n" + report
+    assert "big.bin" not in report, "незавершённая страница прочитана аудитом:\n" + report
+
+    (root / ".aurora" / "connectors" / "web.json").write_text(
+        json.dumps({"id": "web", "kind": "site", "role": "artifacts",
+                    "mirror": {"default_path": "Sources/Web", "state": "update_log.md"},
+                    "run": {"command": "sync:web", "script": "web_export.py"}}), encoding="utf-8")
+    with open(root / "aurora.config.yaml", "a", encoding="utf-8") as f:
+        f.write("sources:\n  - id: web\n    module: web\n    path: Sources/Web\n")
+    cp = run("sync_audit.py", "--json", cwd=root, expect_rc=None)
+    payload = json.loads(cp.stdout.strip().splitlines()[-1])
+    assert payload["mirrors"]["web"]["missing"] == 1 and payload["mirrors"]["web"]["foreign"] == 2, payload
+    assert payload["problems"] >= 1, payload
+
+    assert "site" in R.KINDS, "реестр не принимает вид site"
+    man = tmp / "site.json"
+    man.write_text(json.dumps({"id": "site-test", "kind": "site", "role": "artifacts",
+                               "mirror": {"default_path": "Sources/Web"},
+                               "run": {"command": "sync:site", "script": "web_export.py"}}),
+                   encoding="utf-8")
+    assert R.load(str(man))["mirror"]["state"] == "update_log.md", "журнал site не получил умолчание"
+    bad = tmp / "site-bad.json"
+    bad.write_text(json.dumps({"id": "site-bad", "kind": "site", "role": "artifacts",
+                               "mirror": {"default_path": "Sources/Web", "state": "../log.md"},
+                               "run": {"command": "sync:site", "script": "web_export.py"}}),
+                   encoding="utf-8")
+    import contextlib
+    import io
+    with contextlib.redirect_stderr(io.StringIO()):
+        assert R.load(str(bad)) == {}, "путь журнала site вышел за зеркало"
+    badtype = tmp / "site-badtype.json"
+    badtype.write_text(json.dumps({"id": "site-badtype", "kind": "site", "role": "artifacts",
+                                   "mirror": {"default_path": "Sources/Web", "state": 5},
+                                   "run": {"command": "sync:site", "script": "web_export.py"}}),
+                       encoding="utf-8")
+    with contextlib.redirect_stderr(io.StringIO()):
+        assert R.load(str(badtype)) == {}, "число вместо имени журнала site принято"
+    R._REPORT.clear()               # отказ проверен; чужая заметка не должна красить следующие проверки
+
+    assert BP.is_source_file(str(web / "docs" / "index.md")), "страница сайта не источник плана"
+    assert not BP.is_source_file(str(web / "inc" / "index.md")), "incomplete-страница попала в план"
+    assert not BP.is_source_file(str(web / "update_log.md")), "журнал попал в источники"
+    assert BP.is_source_file(str(web / "promoted.md")), "поднятый документ перестал быть источником"
+    conf = root / "Sources" / "Confluence" / "chunk" / "index.md"
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_text("---\npage_id: 1\n---\n", encoding="utf-8")
+    assert not BP.is_source_file(str(conf)), "index.md Confluence попал в источники"
+
+    (tmp / "paths").mkdir()
+    proot = make_project(tmp / "paths")
+    (proot / ".aurora" / "connectors" / "web.json").write_text(
+        json.dumps({"id": "web", "kind": "site", "role": "artifacts",
+                    "mirror": {"default_path": "Sources/Web", "state": "update_log.md"},
+                    "run": {"command": "sync:web", "script": "web_export.py"}}), encoding="utf-8")
+    (proot / "aurora.config.yaml").write_text(
+        'project:\n  name: "Test"\n  slug: "Test"\nsources:\n  - id: web\n    module: web\n'
+        '    path: Sources/Web\nweb:\n  assets: true\n  pages:\n'
+        '    - url: https://example.org/deep\n      depth: 5\n', encoding="utf-8")
+    rows = [r for r in PB.resources(str(proot), (proot / "aurora.config.yaml").read_text(encoding="utf-8"),
+                                    PB.config_items((proot / "aurora.config.yaml").read_text(encoding="utf-8")))
+            if r.kind == "site"]
+    assert PB.MIN_TAIL["site"] == 19 and PB.SITE_SLUG == 80, (PB.MIN_TAIL, PB.SITE_SLUG)
+    assert rows and rows[0].rows[0]["depth"] == 5, rows
+    risks = PB.assess(str(proot), roots={"windows": "C:\\r", "macos": "/r", "linux": "/r"},
+                      current="macos").findings
+    assert any(f.extra.get("effect") == "page" and f.system_id == "windows" for f in risks), risks
+
+    (tmp / "trace").mkdir()
+    troot = make_project(tmp / "trace")
+    (troot / ".aurora" / "connectors" / "web.json").write_text(
+        json.dumps({"id": "web", "kind": "site", "role": "artifacts",
+                    "mirror": {"default_path": "Sources/Web", "state": "update_log.md"},
+                    "run": {"command": "sync:web", "script": "web_export.py"}}), encoding="utf-8")
+    (troot / "aurora.config.yaml").write_text(
+        'project:\n  name: "Test"\n  slug: "Test"\nsources:\n  - id: web\n    module: web\n'
+        '    path: Sources/Web\n', encoding="utf-8")
+    (troot / "Sources" / "Web" / "art").mkdir(parents=True, exist_ok=True)
+    (troot / "Sources" / "Web" / "art" / "index.md").write_text(
+        "---\ntitle: \"Страница сайта\"\nsource_kind: web\n---\n\n# Страница\n", encoding="utf-8")
+    (troot / "Sources" / "Confluence" / "Артефакт.md").write_text(
+        "---\ntitle: \"Артефакт\"\n---\n\n# Артефакт\n", encoding="utf-8")
+    _tasks, arts = TR.collect(str(troot))
+    assert [a for a in arts if a["path"].startswith("Sources/Confluence/")], "артефакт зеркала потерян"
+    assert not [a for a in arts if a["path"].startswith("Sources/Web/")], \
+        "страницы site попали в trace"
+
+
+@test
 def test_settings_form_keeps_what_it_does_not_manage(tmp: Path):
     """Сохранение формы настроек не стирает то, чего шаблон настройки не знает.
 
