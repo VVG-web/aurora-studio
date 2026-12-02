@@ -47,6 +47,7 @@ WEB_RUN_LIMITS = {"max_pages": 1000, "max_assets": 5000, "max_total_mb": 2048,
                   "max_unpacked_mb": 200, "max_memory_mb": 512, "max_crawl_delay": 5}
 WEB_SOURCE_LIMITS = {"max_pages": 200, "max_assets": 2000, "max_total_mb": 512,
                      "max_minutes": 60, "max_disk_mb": 16384}
+WEB_PAGE_DEFAULTS = {"depth": 2, "width": 3}
 WEB_LEGACY_SOURCE_LIMITS = {"max_pages": 60, "max_assets": 500, "max_total_mb": 512,
                             "max_minutes": 60, "max_disk_mb": 16384}
 WEB_FIXED_LIMITS = {"max_unpacked_mb": 200, "max_memory_mb": 512, "max_crawl_delay": 5}
@@ -1280,8 +1281,8 @@ def write_config(path: Path, c: dict):
     for row in rows:
         for name, default in WEB_SOURCE_LIMITS.items():
             row.setdefault(name, default)
-        row.setdefault("depth", 0)
-        row.setdefault("width", 0)
+        for name, default in WEB_PAGE_DEFAULTS.items():
+            row.setdefault(name, default)
         row.setdefault("domain", "registrable")
         row.setdefault("feed", False)
         # Панель видит только редактированный URL и присылает его без хеша. Хеш
@@ -1570,7 +1571,7 @@ def run_answers(target: Path, answers: dict) -> int:
                 used.add(found)
                 row = dict(old_rows[found])
             else:
-                row = {"url": redacted, "trusted": False, "depth": 0, "width": 0,
+                row = {"url": redacted, "trusted": False, **WEB_PAGE_DEFAULTS,
                        "domain": "registrable", "feed": False, "seed_query_sha256": "",
                        "_extra": [], **WEB_SOURCE_LIMITS}
                 row["max_disk_mb"] = source_disk
