@@ -55,7 +55,12 @@ for _s in (sys.stdin, sys.stdout, sys.stderr):
 CONFIG = "aurora.config.yaml"
 PROJECT_DIR = ".aurora/connectors"    # манифесты, скопированные в проект
 KIT_DIR = "connectors"                  # манифесты в самом kit'е
-KINDS = ("wiki", "board")
+KINDS = ("wiki", "board", "site")
+# `site` — дерево страниц сайта: `<slug>/index.md`, вложения рядом в `<slug>/_files/`.
+# От `wiki` его отличает не раскладка, а происхождение имени: slug из URL, а не page_id,
+# и отсутствие `sync_state.md` (журнал `update_log.md` общий, как у `board`).
+SITE_KINDS = ("site",)
+SITE_STATE = "update_log.md"
 # Роль зеркала в доверии. `tasks` — трекер: статус задачи решает, доверять ли артефакту.
 # `artifacts` — документы, доверие которых вычисляется по связям с задачами. `raw` —
 # первоисточник (договор, ТЗ): правда по определению, доказывать нечего.
@@ -243,6 +248,20 @@ def load(path: str) -> dict:
         _note(f"{m['id']}: mirror.default_path не годится в путь внутри проекта "
               "(простые сегменты через «/», без «..», диска и управляющих знаков) — модуль пропущен")
         return {}
+    # `site` ведёт журнал `update_log.md` рядом с деревом страниц. Поле `mirror.state`
+    # называет файл, а не путь: значение с разделителем увело бы аудит и синк в чужую
+    # папку. Нет поля — берём имя по контракту RFC, чтобы старые копии манифеста жили.
+    if m["kind"] in SITE_KINDS:
+        mirror = m.setdefault("mirror", {})
+        state = mirror.get("state", "")
+        if not isinstance(state, str):
+            _note(f"{m['id']}: mirror.state «{state}» — не имя файла журнала — модуль пропущен")
+            return {}
+        if state and (state in (".", "..") or os.path.basename(state) != state
+                      or "/" in state or "\\" in state):
+            _note(f"{m['id']}: mirror.state «{state}» — не имя файла журнала — модуль пропущен")
+            return {}
+        mirror["state"] = state or SITE_STATE
     m["_path"] = path
     return m
 

@@ -41,7 +41,7 @@ from aurora_common import (HEAD_BLOCK_TAIL, KB_ROOT, aliases as card_aliases, ca
                            card_sources, fold_hard, sources_block,
                            quote_safe, split_frontmatter, split_tail, translit_names, walk_md,
                            is_closed_card, is_meeting, is_record_mirror, meeting_turns, title_from_stem, with_meeting_mark)
-from aurora_common import frontmatter as _head_fields  # noqa: E402
+from aurora_common import frontmatter as _head_fields, real_inside  # noqa: E402
 
 MANIFEST = os.path.join(KB_ROOT, "meta", "manifest.json")
 from aurora_common import TODAY, file_hash, replace_file  # noqa: E402 — дата в UTC, одна на движок
@@ -101,6 +101,36 @@ GROUPS = [
 ]
 # README.md — описание папки от кита (`folder_guides.py`), а не документ проекта.
 SKIP = ("sync_state.md", "update_log.md", "manifest.json", "_index.md", "index.md", "README.md")
+WEB_HEAD_BYTES = 4096       # шапка страницы сайта читается только этим окном (RFC §3.10)
+
+
+def is_source_file(path: str) -> bool:
+    """Файл — источник знания для плана: правило вместо общего `SKIP`.
+
+    `index.md` в `Sources/Web/**` — страница сайта, её шапка `source_kind: web`; читаются
+    только первые 4 КБ, `status: incomplete` пропускается. `index.md` Confluence и прочих
+    зеркал остаётся служебным: знание там — в файлах рядом, а не в индексе. Ссылка наружу
+    не читается, ссылка внутри проекта — источник (AC-18).
+    """
+    name = os.path.basename(path)
+    if not name.endswith(".md") or name.startswith("~"):
+        return False
+    if os.path.islink(path) and not real_inside(".", os.path.relpath(path, os.getcwd())):
+        return False                # ссылка наружу — не источник; ссылка внутри читается (AC-18)
+    if name != "index.md":
+        return name not in SKIP
+    rel = path.replace("\\", "/")
+    if not (rel == "Sources/Web" or rel.startswith("Sources/Web/") or "/Sources/Web/" in rel):
+        return False
+    try:
+        with open(path, "rb") as f:
+            text = f.read(WEB_HEAD_BYTES).decode("utf-8", "ignore")
+    except OSError:
+        return False
+    fields = _head_fields(text) if text.startswith("---") else {}
+    kind = (fields.get("source_kind") or "").strip().strip('"').strip("'")
+    status = (fields.get("status") or "").strip().strip('"').strip("'").lower()
+    return kind == "web" and status != "incomplete"
 
 # Раздел базы → тип карточки (тот же список, что в kb_lint и kb_fix).
 # Код документа в начале имени: «AC-3.4.2 Отправка начислений», «US-4.2.19 Поиск в поле».
@@ -319,7 +349,10 @@ def sources() -> list:
             if group == "Reference" and os.path.abspath(dirpath) != os.path.abspath(root):
                 continue
             for f in sorted(files):
-                if not f.endswith(".md") or f in SKIP or f.startswith("~"):
+                if not f.endswith(".md"):
+                    continue
+                path = os.path.join(dirpath, f).replace("\\", "/")
+                if not is_source_file(path):
                     continue
                 # Правила и промпты прежних синков лежат в зеркале рядом со страницами, но
                 # говорят о выгрузке, а не о проекте: из правил перевода вики в Markdown
@@ -338,7 +371,6 @@ def sources() -> list:
                 # пропустив расшифровку при пустой копии, потеряли бы документ целиком.
                 if human_twin(os.path.join(dirpath, f)):
                     continue
-                path = os.path.join(dirpath, f).replace("\\", "/")
                 # Транскрипт, где текста нет или он не читается (скан без распознавания, битая кодировка), в
                 # разбор молча не идёт: он называется в плане и в `kit:doctor`, и человек решает, что с ним делать.
                 if is_machine_copy(path) and low_quality(path):
