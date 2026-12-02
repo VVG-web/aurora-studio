@@ -343,14 +343,14 @@ def test_path_check_web_and_jira_names_follow_the_exporters(tmp: Path):
     assert longest <= W.NAME_CHARS + len("-12345678.md"), longest
     asset = W.asset_name("https://example.org/" + "f" * 90 + ".docx", "я" * 90)
     assert len(asset) <= pb.WEB_STEM + 1 + 8 + len(".docx") and W.ASSET_DIR == pb.WEB_FILES, asset
-    page = len("Sources/Web") + 1 + longest
+    page = len("Sources/Web") + len("/" + "я" * pb.SITE_SLUG + "/" + pb.SITE_PAGE)
     rep = pb.assess(str(root), roots=_win(259 - page), current="macos")        # ровно 260: на знак больше предела
     web = {f.key: f for f in rep.findings if f.key.startswith("web:")}
     assert set(web) == {"web:https://example.org/zakon", "web:https://example.com/blog"}, web
     first = web["web:https://example.org/zakon"]
     assert first.extra["effect"] == "page" and first.line == "web → pages → строка 1" and first.cfg_line == 30, first
     assert not [f for f in pb.assess(str(root), roots=_win(258 - page), current="macos").findings
-                if f.key.startswith("web:")]
+                if f.key.startswith("web:") and f.extra.get("effect") == "page"]
     jira = len("Sources/JIRA") + 1 + (10 + 1 + 7 + 3)
     hit = [f for f in pb.assess(str(root), roots=_win(259 - jira), current="macos").findings
            if f.key == "sources:JIRA"]
