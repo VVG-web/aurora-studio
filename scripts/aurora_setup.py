@@ -1557,16 +1557,21 @@ def run_answers(target: Path, answers: dict) -> int:
                                                and urlsplit(url).query) else ""
             if not qhash and isinstance(item, dict):
                 qhash = str(item.get("seed_query_sha256") or "").strip()
-            found = None
-            for i, old_row in enumerate(old_rows):
-                if i in used or old_row.get("url") != redacted:
-                    continue
-                if not qhash or old_row.get("seed_query_sha256") == qhash:
-                    found = i
-                    break
+            def same_url(i):
+                return i not in used and old_rows[i].get("url") == redacted
+
+            # Сначала ищем запись с тем же хешем: у двух seed с одним путём
+            # (один с query, другой без) пустой хеш не должен забирать чужую
+            # запись и её настройки. Затем — любую с тем же путём: панель,
+            # приславшая только редактированный URL, сохраняет прежнюю глубину.
+            if qhash:
+                found = next((i for i in range(len(old_rows))
+                              if same_url(i) and old_rows[i].get("seed_query_sha256") == qhash), None)
+            else:
+                found = next((i for i in range(len(old_rows))
+                              if same_url(i) and not _qhash(old_rows[i].get("seed_query_sha256"))), None)
             if found is None:
-                found = next((i for i, old_row in enumerate(old_rows)
-                              if i not in used and old_row.get("url") == redacted), None)
+                found = next((i for i in range(len(old_rows)) if same_url(i)), None)
             if found is not None:
                 used.add(found)
                 row = dict(old_rows[found])
@@ -1582,6 +1587,9 @@ def run_answers(target: Path, answers: dict) -> int:
             row["trusted"] = _page_trusted(item)
             if qhash:
                 row["seed_query_sha256"] = qhash
+            elif isinstance(item, dict) and "seed_query_sha256" in item:
+                # Панель явно сказала «query нет» — старый хеш снят, а не забыт.
+                row["seed_query_sha256"] = ""
             keys = ([f"{redacted}#{qhash[:16]}", f"{redacted}#{qhash}"] if qhash else []) + [redacted, url]
             option = next((options[k] for k in keys if isinstance(options.get(k), dict)), None)
             if option:
