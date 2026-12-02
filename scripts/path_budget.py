@@ -524,8 +524,8 @@ def resources(root: str, text: str, cfg: dict) -> list:
                     "where": ["web", "pages", path[2]], "line": f"web → pages → строка {path[2] + 1}"})
     web_mirror = mirrors.get("site") or mirrors.get("pages")
     if web_mirror:
-        flag = get("web", "assets")[0].lower()          # как у выгрузчика: включено, пока ключа нет; иное слово, кроме «да», — выключено
-        web_mirror.extra["assets"] = not flag or flag in ("true", "yes", "да")
+        flag = get("web", "assets")[0]                  # как у выгрузчика: включено, пока ключа нет; иное слово — выключено
+        web_mirror.extra["assets"] = not flag or aurora_common.truthy(flag)
         try:
             legacy_depth = max(0, int(get("web", "depth")[0] or 0) - 1)
         except (TypeError, ValueError):
