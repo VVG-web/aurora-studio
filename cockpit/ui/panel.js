@@ -7948,6 +7948,545 @@ function pathBoxFill(box){
     PATHS.partial ? el("div", {class: "muted", style: "font-size:12px;margin-top:4px"}, t("pathlen.partial")) : null));
 }
 
+/* ======================= web-настройки =======================
+   Глубина и ширина — свойства каждой ссылки, а не всего модуля: 0 у глубины
+   оставляет только seed, 0 у ширины не открывает ссылки, полное дерево при
+   достаточном числе ссылок — `1 + width × depth`. Значения формы живут здесь
+   же: разбор старого конфига, проверка до записи и payload `POST /api/setup`
+   по §4.7 RFC. Полный seed уходит в API, на экране и в конфиге остаётся
+   `scheme://host/path`; query заменяется видимым `seed_query_sha256`.
+   Блок размечен для node-проверки part_98: ничего, кроме `el`, `t` и `watch`,
+   он не требует. */
+const WEB_PAGE_KEYS = ["url", "trusted", "depth", "width", "domain", "feed",
+                       "max_pages", "max_assets", "max_total_mb", "max_disk_mb", "max_minutes",
+                       "seed_query_sha256", "query_sha256"];
+const WEB_LIMITS = ["max_pages", "max_assets", "max_total_mb", "max_disk_mb", "max_minutes"];
+const WEB_DOMAINS = ["same_origin", "registrable", "any"];
+const WEB_RUN_DEFAULTS = {max_pages: "1000", max_assets: "5000", max_total_mb: "2048",
+                          max_minutes: "120", max_requests: "5000", max_disk_mb: "16384",
+                          source_max_disk_mb: "16384", max_memory_mb: "512"};
+const WEB_SOURCE_DEFAULTS = {depth: "2", width: "3", domain: "registrable", feed: false,
+                             max_pages: "200", max_assets: "2000", max_total_mb: "512",
+                             max_disk_mb: "16384", max_minutes: "60"};
+const WEB_LEGACY_LIMITS = {max_pages: "60", max_assets: "500", max_total_mb: "512",
+                           max_disk_mb: "16384", max_minutes: "60"};
+const WEB_FEED_WORDS = ["/news", "/novosti", "/press", "/pressa", "/blog", "/smi", "/anons",
+                        "/sobytiya", "/events"];
+
+function webScalarValue(v){
+  let s = String(v ?? "").trim();
+  if (s.length > 1 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))))
+    s = s.slice(1, -1);
+  return s === "null" || s === "~" ? "" : s;
+}
+function webBool(v, d = false){
+  const s = webScalarValue(v).toLowerCase();
+  if (!s) return d;
+  return ["true", "yes", "да", "1"].includes(s);
+}
+function webInt(v, d = 0){
+  const s = String(v ?? "").trim();
+  if (!s) return d;
+  if (!/^-?\d+$/.test(s)) return NaN;
+  return Number(s);
+}
+function webNumText(v, d){
+  const s = webScalarValue(v);
+  return s === "" ? String(d) : s;
+}
+function webRedact(url){
+  const raw = String(url ?? "").trim();
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return raw;
+    // URL сам убирает userinfo из host, default port и fragment; query отбрасываем целиком.
+    return u.protocol + "//" + u.host + u.pathname;
+  } catch (e) { return raw; }
+}
+function webFullUrl(url){
+  const raw = String(url ?? "").trim();
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return raw;
+    // Полный seed — с query, но без fragment и userinfo: их не отправляют и не кешируют.
+    return u.protocol + "//" + u.host + u.pathname + u.search;
+  } catch (e) { return raw; }
+}
+function webUrlError(url){
+  const raw = String(url ?? "").trim();
+  if (!raw) return "";
+  if (/\s/.test(raw)) return "url";
+  let u;
+  try { u = new URL(raw); } catch (e) { return "url"; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return "url";
+  if (u.username || u.password) return "url";
+  return "";
+}
+function webSlug(url){
+  const raw = String(url ?? "").trim();
+  let u;
+  try { u = new URL(raw); } catch (e) { return "page"; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return "page";
+  let s = u.pathname.split("/").filter(Boolean).pop() || u.host.replace(/\.$/, "");
+  try { s = decodeURIComponent(s); } catch (e) { /* оставляем как есть */ }
+  s = s.replace(/\.(?:html?|xhtml|php|asp|aspx|jsp|cgi)$/i, "");
+  s = s.normalize("NFC");
+  // Cf, bidi и zero-width не должны попадать в имя папки ни на одной ОС.
+  s = s.replace(/[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g, "");
+  s = s.replace(/[\s\u0000-\u001F\u007F]+/g, "-");
+  s = s.replace(/[<>:"/\\|?*]+/g, "-");
+  s = s.replace(/-+/g, "-").replace(/^-+/, "").replace(/[. ]+$/g, "");
+  if (!s) s = "page";
+  if (/^[._]/.test(s)) s = "p-" + s;
+  if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$)(?:\..*)?$/i.test(s)) s += "_";
+  const chars = Array.from(s);
+  if (chars.length > 80) s = chars.slice(0, 80).join("").replace(/[-. ]+$/g, "");
+  return s || "page";
+}
+function webTree(depth, width){
+  const d = webInt(depth, 0), w = webInt(width, 0);
+  if (!Number.isInteger(d) || !Number.isInteger(w) || d < 0 || w < 0) return null;
+  return 1 + w * d;
+}
+function webIsFeed(url){
+  try {
+    const path = new URL(url).pathname.toLowerCase();
+    return WEB_FEED_WORDS.some(word => path.includes(word));
+  } catch (e) { return false; }
+}
+function webSlugPlan(pages){
+  const plan = (pages || []).map((w, i) => {
+    const slug = webSlug(w.url || w.full || "");
+    const hasUrl = !!(String(w.url || w.full || "").trim());
+    return {i, slug, key: hasUrl ? slug.normalize("NFC").toLowerCase() : ""};
+  });
+  const count = {};
+  plan.forEach(p => { if (p.key) count[p.key] = (count[p.key] || 0) + 1; });
+  return plan.map(p => ({...p, collision: !!p.key && count[p.key] > 1}));
+}
+function webBlockLines(text){
+  const lines = String(text ?? "").split(/\r?\n/);
+  let start = -1;
+  for (let i = 0; i < lines.length; i++)
+    if (/^web\s*:\s*(?:#.*)?$/.test(lines[i])) { start = i; break; }
+  if (start < 0) return [];
+  const out = [];
+  for (let i = start + 1; i < lines.length; i++){
+    const line = lines[i];
+    if (!line.trim() || /^\s*#/.test(line)) { out.push(line); continue; }
+    if (!/^\s/.test(line)) break;
+    out.push(line);
+  }
+  return out;
+}
+function webIndent(line){ return (line.match(/^\s*/) || [""])[0].length; }
+function webKeyLine(line){
+  const m = line.match(/^(\s*)([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
+  if (!m) return null;
+  return {indent: m[1].length, key: m[2], value: m[3].replace(/\s+#.*$/, "").trim()};
+}
+function webBlockScalar(block, key){
+  const live = block.filter(line => line.trim() && !/^\s*#/.test(line));
+  if (!live.length) return "";
+  const min = Math.min(...live.map(webIndent));
+  for (const line of block){
+    const f = webKeyLine(line);
+    if (f && f.indent === min && f.key === key) return webScalarValue(f.value);
+  }
+  return "";
+}
+function webParsePage(lines){
+  if (!lines || !lines.length) return null;
+  const data = {}, unknown = {};
+  let lastKey = "";
+  for (const raw of lines){
+    const line = raw.trim();
+    if (!line) continue;
+    const f = line.match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
+    if (f){
+      const key = f[1];
+      const value = webScalarValue(f[2].replace(/\s+#.*$/, "").trim());
+      lastKey = key;
+      if (WEB_PAGE_KEYS.includes(key) || key === "other_domains") data[key] = value;
+      else unknown[key] = value;
+    } else if (lastKey && unknown[lastKey] !== undefined){
+      // Вложенная строка неизвестного ключа: сохраняем текстом, а не теряем.
+      unknown[lastKey] = String(unknown[lastKey] || "") + "\n" + line;
+    }
+  }
+  if (!data.url) return null;
+  return {data, unknown};
+}
+function webParsePages(block){
+  const live = block.filter(line => line.trim() && !/^\s*#/.test(line));
+  if (!live.length) return [];
+  const min = Math.min(...live.map(webIndent));
+  let start = -1;
+  for (let i = 0; i < block.length; i++){
+    const f = webKeyLine(block[i]);
+    if (f && f.indent === min && f.key === "pages") { start = i; break; }
+  }
+  if (start < 0) return [];
+  const head = webKeyLine(block[start]);
+  if (head && /^\[\s*\]$/.test(head.value)) return [];
+  const after = block.slice(start + 1);
+  let itemIndent = -1;
+  for (const line of after){
+    const m = line.match(/^(\s*)-\s+/);
+    if (m) { itemIndent = m[1].length; break; }
+    if (line.trim() && !/^\s*#/.test(line) && webIndent(line) <= min) break;
+  }
+  if (itemIndent < 0) return [];
+  const items = [];
+  let current = null;
+  for (const line of after){
+    if (!line.trim() || /^\s*#/.test(line)) { if (current) current.push(line); continue; }
+    if (webIndent(line) <= min) break;
+    const m = line.match(/^(\s*)-\s+(.*)$/);
+    if (m && m[1].length === itemIndent){
+      if (current) items.push(current);
+      current = [m[2]];
+      continue;
+    }
+    if (current) current.push(line);
+  }
+  if (current) items.push(current);
+  return items.map(webParsePage).filter(Boolean);
+}
+function webParseConfig(text){
+  const block = webBlockLines(text);
+  const schema = webBlockScalar(block, "schema");
+  const legacy = schema !== "2";
+  const oldDepth = webInt(webBlockScalar(block, "depth"), 1);
+  const oldMaxPages = webInt(webBlockScalar(block, "max_pages"), 60);
+  const otherDomains = webBool(webBlockScalar(block, "other_domains"), false);
+  // Старый `max_pages` — ширина источника, а не лимит прогона: у legacy свой
+  // набор 60/500/512/60 у ссылки и новый 1000/5000/2048/120/5000 у прогона.
+  const globals = legacy ? {...WEB_RUN_DEFAULTS}
+    : Object.fromEntries(Object.entries(WEB_RUN_DEFAULTS).map(([key, def]) => {
+        const raw = webBlockScalar(block, key);
+        return [key, raw === "" ? def : raw];
+      }));
+  globals.max_memory_mb = "512";
+  globals.allow_proxy = webBool(webBlockScalar(block, "allow_proxy"), false);
+  const pages = webParsePages(block).map(({data, unknown}) => {
+    const rawUrl = webScalarValue(data.url || "");
+    const red = webRedact(rawUrl);
+    const full = webFullUrl(rawUrl) !== red ? webFullUrl(rawUrl) : "";
+    const page = {
+      url: red, full, trusted: webBool(data.trusted, false),
+      _urlError: webUrlError(rawUrl),
+      seed_query_sha256: webScalarValue(data.seed_query_sha256 || ""),
+      query_sha256: webScalarValue(data.query_sha256 || ""),
+      domain: WEB_DOMAINS.includes(webScalarValue(data.domain)) ? webScalarValue(data.domain)
+        : (legacy ? (otherDomains ? "any" : "same_origin")
+                  : (webScalarValue(data.domain) || "registrable")),
+      feed: data.feed !== undefined ? webBool(data.feed, false)
+        : (legacy ? webIsFeed(rawUrl) : false),
+      _unknown: unknown, _legacy: legacy,
+    };
+    if (legacy){
+      page.depth = String(Math.max(0, (Number.isInteger(oldDepth) ? oldDepth : 1) - 1));
+      // Старый код брал max(1, max_pages): ноль в YAML значил одну страницу, а не «без ссылок».
+      page.width = String(Math.min(999, Math.max(1, Number.isInteger(oldMaxPages) ? oldMaxPages : 60)));
+      Object.assign(page, WEB_LEGACY_LIMITS);
+    } else {
+      page.depth = webNumText(data.depth, 0);
+      page.width = webNumText(data.width, 0);
+      for (const key of WEB_LIMITS)
+        page[key] = webNumText(data[key], WEB_SOURCE_DEFAULTS[key]);
+    }
+    page._orig = JSON.stringify(webPageState(page));
+    page._origUrl = red;
+    page._origHash = page.seed_query_sha256;
+    return page;
+  });
+  return {schema, legacy, globals, pages, oldDepth, oldMaxPages, otherDomains};
+}
+function webPageState(w){
+  const out = {url: String(w.url || ""), full: String(w.full || ""), trusted: !!w.trusted,
+               depth: String(w.depth ?? ""), width: String(w.width ?? ""),
+               domain: String(w.domain || ""), feed: !!w.feed};
+  for (const key of WEB_LIMITS) out[key] = String(w[key] ?? "");
+  return out;
+}
+function webNewPage(){
+  const page = {url: "", full: "", trusted: false, seed_query_sha256: "", query_sha256: "",
+                domain: WEB_SOURCE_DEFAULTS.domain, feed: false, _unknown: {}, _legacy: false,
+                _urlError: "", _touched: true, _added: true};
+  for (const key of ["depth", "width", ...WEB_LIMITS]) page[key] = WEB_SOURCE_DEFAULTS[key];
+  page._orig = JSON.stringify(webPageState(page));
+  page._origUrl = "";
+  page._origHash = "";
+  return page;
+}
+function webOptionsKey(w){
+  const red = webRedact(w.url || w.full || "");
+  const hash = String(w.seed_query_sha256 || "").trim();
+  return hash ? red + "#" + hash.slice(0, 16) : red;
+}
+function webOptionsRow(w){
+  const out = {};
+  for (const [key, value] of Object.entries(w._unknown || {})) out[key] = value;
+  out.depth = webInt(w.depth, 0);
+  out.width = webInt(w.width, 0);
+  out.domain = w.domain || "registrable";
+  out.feed = !!w.feed;
+  for (const key of WEB_LIMITS) out[key] = webInt(w[key], webInt(WEB_SOURCE_DEFAULTS[key], 0));
+  return out;
+}
+function webSetupPayload(pages, globals, opts = {}){
+  const web_pages = [], web_page_options = {};
+  for (const w of pages || []){
+    const full = String(w.full || "").trim();
+    const red = webRedact(w.url || full);
+    if (!red) continue;
+    web_pages.push({url: full || red, trusted: !!w.trusted,
+                    seed_query_sha256: w.seed_query_sha256 || null});
+    web_page_options[webOptionsKey(w)] = webOptionsRow(w);
+  }
+  const out = {web_pages, web_page_options};
+  if (opts.schema){
+    out.web_schema = "2";
+    for (const [key, def] of Object.entries(WEB_RUN_DEFAULTS)){
+      const value = globals && String(globals[key] ?? "").trim() !== "" ? globals[key] : def;
+      out["web_" + key] = String(value);
+    }
+    out.web_max_memory_mb = "512";
+    out.web_allow_proxy = !!(globals && globals.allow_proxy);
+  }
+  return out;
+}
+function webNeedsSchema(parsed, pages, extraDirty = false){
+  if (!parsed) return true;
+  if (extraDirty) return true;
+  // schema 2 и старый конфиг без правок не переписываются: старый YAML
+  // остаётся прежнего образца до первого изменения веб-поля.
+  return (pages || []).some(w => w._touched || w._added);
+}
+function webPageErrors(w){
+  const out = [];
+  const url = String(w.full || w.url || "").trim();
+  if (!url) out.push({field: "url", code: "url"});
+  else if (w._urlError || webUrlError(url)) out.push({field: "url", code: "url"});
+  for (const key of ["depth", "width"]){
+    const value = String(w[key] ?? "").trim();
+    if (!value) continue;
+    const n = webInt(value, NaN);
+    if (!Number.isInteger(n) || n < 0 || n > 999) out.push({field: key, code: "range"});
+  }
+  if (!WEB_DOMAINS.includes(w.domain || "")) out.push({field: "domain", code: "domain"});
+  for (const key of WEB_LIMITS){
+    const value = String(w[key] ?? "").trim();
+    if (!value) continue;
+    const n = webInt(value, NaN);
+    if (!Number.isInteger(n) || n < 0) out.push({field: key, code: "limit"});
+  }
+  return out;
+}
+function webGlobalsErrors(globals){
+  const out = [];
+  for (const key of Object.keys(WEB_RUN_DEFAULTS)){
+    const value = String((globals && globals[key]) ?? "").trim();
+    if (!value) continue;
+    const n = webInt(value, NaN);
+    if (!Number.isInteger(n) || n < 0) out.push({field: key, code: "limit"});
+  }
+  if (String((globals && globals.max_memory_mb) ?? "512").trim() !== "512")
+    out.push({field: "max_memory_mb", code: "limit"});
+  return out;
+}
+function webValidate(pages, globals){
+  const rows = [];
+  const counts = {};
+  (pages || []).forEach(w => {
+    const key = webOptionsKey(w);
+    if (key) counts[key] = (counts[key] || 0) + 1;
+  });
+  (pages || []).forEach((w, index) => {
+    const errors = webPageErrors(w);
+    // Два новых seed с одним redacted URL и без известного хеша дали бы один ключ
+    // `web_page_options`; второй молча затёр бы первый. Просим сохранить по одному.
+    if (counts[webOptionsKey(w)] > 1 && !errors.some(e => e.code === "dup"))
+      errors.push({field: "url", code: "dup"});
+    if (errors.length) rows.push({index, errors});
+  });
+  const globalsErrors = webGlobalsErrors(globals);
+  const first = (rows[0] && rows[0].errors[0]) || globalsErrors[0] || null;
+  return {ok: !rows.length && !globalsErrors.length, rows, globals: globalsErrors, first,
+          page: rows.length ? rows[0].index : -1};
+}
+function webFieldLabel(field){
+  if (field === "url") return t("proj.web_url");
+  if (field === "depth") return t("proj.web_depth");
+  if (field === "width") return t("proj.web_width");
+  if (field === "domain") return t("proj.web_domain");
+  if (field === "feed") return t("proj.web_feed");
+  return webLimitLabel(field);
+}
+function webErrorText(e){
+  const field = webFieldLabel(e.field);
+  if (e.code === "range") return t("proj.web_err_range", {field});
+  if (e.code === "url") return t("proj.web_err_url", {field});
+  if (e.code === "dup") return t("proj.web_err_dup", {field});
+  if (e.code === "domain") return t("proj.web_err_domain", {field});
+  return t("proj.web_err_limit", {field});
+}
+function webDomainLabel(value){
+  return value === "same_origin" ? t("proj.web_domain_same_origin")
+    : value === "any" ? t("proj.web_domain_any")
+    : value === "registrable" ? t("proj.web_domain_registrable") : String(value || "");
+}
+function webLimitLabel(key){
+  if (key === "max_pages") return t("proj.web_max_pages");
+  if (key === "max_assets") return t("proj.web_max_assets");
+  if (key === "max_total_mb") return t("proj.web_max_total_mb");
+  if (key === "max_minutes") return t("proj.web_max_minutes");
+  if (key === "max_requests") return t("proj.web_max_requests");
+  if (key === "max_disk_mb") return t("proj.web_max_disk_mb");
+  if (key === "source_max_disk_mb") return t("proj.web_source_max_disk_mb");
+  if (key === "max_memory_mb") return t("proj.web_max_memory_mb");
+  return key;
+}
+function webLimitHint(key){
+  if (key === "max_total_mb") return t("proj.web_max_total_hint");
+  if (key === "max_disk_mb") return t("proj.web_max_disk_hint");
+  if (key === "max_minutes") return t("proj.web_max_minutes_hint");
+  return "";
+}
+function webRow(w, i, opts = {}){
+  const changed = opts.changed || (() => {});
+  const drop = opts.drop || (() => {});
+  const marked = node => (typeof watch === "function" ? watch(node, "form", t("dirty.form")) : node);
+  const touch = () => { w._touched = true; changed(); };
+  const errorsBox = el("div", {class: "web-errors"});
+  const formula = el("span", {class: "muted", style: "font-size:12px"});
+  const slugBox = el("span", {class: "row", style: "gap:6px"});
+  const hashBox = el("span", {class: "row", style: "gap:6px"});
+  const update = () => {
+    slugBox.innerHTML = "";
+    slugBox.append(el("span", {class: "chip mono"}, t("proj.web_slug", {slug: webSlug(w.url)})));
+    if (opts.collision) slugBox.append(el("span", {class: "chip warn", title: t("proj.web_slug_collision_hint")},
+      t("proj.web_slug_collision")));
+    const n = webTree(w.depth, w.width);
+    formula.textContent = n === null ? t("proj.web_formula_bad")
+      : t("proj.web_formula", {n, w: webInt(w.width, 0), d: webInt(w.depth, 0)});
+    hashBox.innerHTML = "";
+    if (w.seed_query_sha256)
+      hashBox.append(el("span", {class: "chip mono", title: w.seed_query_sha256},
+        t("proj.web_seed_hash", {hash: w.seed_query_sha256.slice(0, 16)})));
+    if (w.query_sha256)
+      hashBox.append(el("span", {class: "chip mono", title: w.query_sha256},
+        t("proj.web_query_hash", {hash: w.query_sha256.slice(0, 16)})));
+    if (!w.seed_query_sha256 && String(w.full || w.url || "").includes("?"))
+      hashBox.append(el("span", {class: "chip warn"}, t("proj.web_seed_new")));
+    errorsBox.innerHTML = "";
+    for (const error of webPageErrors(w))
+      errorsBox.append(el("div", {class: "pathline"}, webErrorText(error)));
+  };
+  const urlInput = marked(el("input", {class: "btn mono", style: "flex:1;min-width:220px;font-weight:400",
+    "data-field": "web-url", placeholder: "https://example.org/page", value: w.url || "",
+    oninput: e => {
+      const raw = String(e.target.value || "").trim();
+      w._urlError = webUrlError(raw);
+      w.url = webRedact(raw);
+      w.full = webFullUrl(raw) !== w.url ? webFullUrl(raw) : "";
+      // Правка адреса сбрасывает прежний query-секрет: он относился к старому seed.
+      w.seed_query_sha256 = (w._origHash && raw && !raw.includes("?") && w.url === w._origUrl)
+        ? w._origHash : "";
+      touch();
+      update();
+    },
+    onchange: e => { e.target.value = w.url || ""; update(); }}));
+  const num = (key, label, min, max, hint) => {
+    const input = marked(el("input", {class: "btn", type: "number", min: String(min),
+      max: max === null || max === undefined ? null : String(max), step: "1",
+      "data-field": "web-" + key, value: String(w[key] ?? ""),
+      style: "width:100%;font-weight:400",
+      oninput: e => { w[key] = e.target.value; touch(); update(); }}));
+    return el("label", {style: "display:block;flex:1;min-width:110px"},
+      el("div", {class: "muted", style: "font-size:12px;margin-bottom:4px"}, label),
+      input,
+      hint ? el("div", {class: "muted", style: "font-size:11px;margin-top:3px"}, hint) : null);
+  };
+  const domainValues = WEB_DOMAINS.includes(w.domain) ? WEB_DOMAINS : [w.domain || "registrable", ...WEB_DOMAINS];
+  const domain = marked(el("select", {class: "btn", style: "width:100%;font-weight:400",
+    "data-field": "web-domain",
+    onchange: e => { w.domain = e.target.value; touch(); update(); }},
+    ...domainValues.map(value => el("option", {value, selected: w.domain === value ? "" : null},
+      webDomainLabel(value)))));
+  const feed = marked(el("input", {type: "checkbox", "data-field": "web-feed",
+    checked: w.feed ? "" : null,
+    onchange: e => { w.feed = e.target.checked; touch(); update(); }}));
+  const trust = marked(el("input", {type: "checkbox", "data-field": "web-trusted",
+    checked: w.trusted ? "" : null,
+    onchange: e => { w.trusted = e.target.checked; touch(); update(); }}));
+  const row = el("div", {class: "webpage", style: "margin-top:10px;padding-top:10px;border-top:1px solid var(--border)"},
+    el("div", {class: "row", style: "margin-bottom:6px;align-items:center"},
+      urlInput,
+      el("label", {class: "muted", style: "font-size:12px;display:flex;align-items:center;gap:6px",
+        title: t("proj.web_trust_hint")}, trust, t("proj.trust")),
+      el("button", {class: "btn sm danger", title: t("proj.drop"), onclick: drop}, "✕")),
+    el("div", {class: "row", style: "gap:10px;flex-wrap:wrap;margin-bottom:4px"}, slugBox, hashBox, formula),
+    el("div", {class: "muted", style: "font-size:11px;margin-bottom:8px"}, t("proj.web_secret_warn")),
+    el("div", {class: "row", style: "gap:8px;flex-wrap:wrap;align-items:flex-end"},
+      num("depth", t("proj.web_depth"), 0, 999, t("proj.web_depth_hint")),
+      num("width", t("proj.web_width"), 0, 999, t("proj.web_width_hint")),
+      el("label", {style: "display:block;flex:1;min-width:150px"},
+        el("div", {class: "muted", style: "font-size:12px;margin-bottom:4px"}, t("proj.web_domain")),
+        domain,
+        el("div", {class: "muted", style: "font-size:11px;margin-top:3px"}, t("proj.web_domain_hint"))),
+      el("label", {class: "muted", style: "font-size:12px;display:flex;align-items:center;gap:6px;min-width:110px;margin-top:18px",
+        title: t("proj.web_feed_hint")}, feed, t("proj.web_feed"))),
+    el("div", {class: "muted", style: "font-size:12px;margin:10px 0 4px"}, t("proj.web_source_limits")),
+    el("div", {class: "row", style: "gap:8px;flex-wrap:wrap;align-items:flex-start"},
+      ...WEB_LIMITS.map(key => num(key, webLimitLabel(key), 0, null, webLimitHint(key)))),
+    errorsBox,
+    noteBox(opts.notes || [], () => "web:" + (w.url || "").trim()));
+  update();
+  return row;
+}
+function webGlobalsRow(globals, opts = {}){
+  const changed = opts.changed || (() => {});
+  const marked = node => (typeof watch === "function" ? watch(node, "form", t("dirty.form")) : node);
+  const field = (key, label, min, hint) => el("label", {style: "display:block;flex:1;min-width:110px"},
+    el("div", {class: "muted", style: "font-size:12px;margin-bottom:4px"}, label),
+    marked(el("input", {class: "btn", type: "number", min: String(min), step: "1",
+      "data-field": "web-" + key, value: String(globals[key] ?? ""),
+      style: "width:100%;font-weight:400",
+      oninput: e => { globals[key] = e.target.value; changed(); }})),
+    hint ? el("div", {class: "muted", style: "font-size:11px;margin-top:3px"}, hint) : null);
+  const proxy = marked(el("input", {type: "checkbox", "data-field": "web-allow-proxy",
+    checked: globals.allow_proxy ? "" : null,
+    disabled: opts.hasProxy ? null : "",
+    onchange: e => { globals.allow_proxy = e.target.checked; changed(); }}));
+  return el("div", {class: "webglobals", style: "margin-top:14px;padding-top:10px;border-top:1px solid var(--border)"},
+    el("div", {class: "muted", style: "font-size:12px;margin-bottom:6px"}, t("proj.web_run_limits")),
+    el("div", {class: "row", style: "gap:8px;flex-wrap:wrap;align-items:flex-start"},
+      field("max_pages", webLimitLabel("max_pages"), 0),
+      field("max_assets", webLimitLabel("max_assets"), 0),
+      field("max_total_mb", webLimitLabel("max_total_mb"), 0, webLimitHint("max_total_mb")),
+      field("max_minutes", webLimitLabel("max_minutes"), 0, webLimitHint("max_minutes")),
+      field("max_requests", webLimitLabel("max_requests"), 0),
+      field("max_disk_mb", webLimitLabel("max_disk_mb"), 0, webLimitHint("max_disk_mb")),
+      field("source_max_disk_mb", webLimitLabel("source_max_disk_mb"), 0)),
+    el("div", {class: "row", style: "gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px"},
+      el("label", {style: "display:block;min-width:140px;flex:1"},
+        el("div", {class: "muted", style: "font-size:12px;margin-bottom:4px"}, webLimitLabel("max_memory_mb")),
+        el("input", {class: "btn mono", "data-field": "web-max_memory_mb", value: "512",
+          disabled: "", style: "width:100%;font-weight:400"})),
+      el("div", {class: "muted", style: "font-size:11px;flex:2;min-width:180px"},
+        t("proj.web_max_memory_hint")),
+      el("label", {class: "muted", style: "font-size:12px;display:flex;align-items:center;gap:6px",
+        title: opts.hasProxy ? t("proj.web_allow_proxy_hint")
+          : (opts.unsupported ? t("proj.web_allow_proxy_unsupported") : t("proj.web_allow_proxy_missing"))},
+        proxy, t("proj.web_allow_proxy"))),
+    el("div", {class: "muted", style: "font-size:11px;margin-top:6px"}, t("proj.web_robots")));
+}
+/* ======================= /web-настройки ======================= */
+
 /* ---------------- настройки проекта ----------------
 
    Отдельная вкладка появилась не ради порядка. Одна форма держала и общее, и частное:
@@ -7971,6 +8510,9 @@ async function renderProject(){
     const v = cfgRaw.values ? cfgRaw.values[k] : "";
     return (v === undefined || v === null || v === "") ? d : String(v).trim();
   };
+  // Веб-конфиг разбирается своим блоком: `get` отдаёт скаляры движка, а список
+  // ссылок и их опции живут в YAML вложенно и с сохранением неизвестных ключей.
+  const webCfg = webParseConfig(cfgRaw.text);
   // Политика вложений Confluence, как её показала форма (после записи — как она записана): с ней сравнивается
   // отправляемое, иначе возврат поля к первому значению после сохранения при несохранённых правках соседней группы
   // (страница тогда не пересобирается и `get` остаётся прежним) молча отбрасывался бы.
@@ -7991,8 +8533,8 @@ async function renderProject(){
     // должен показаться в форме — иначе «сохранено», а строки нет, и человек в тупике
     // Веб-страницы — СВОЙ список, не смешанный с корнями Confluence: это разные
     // источники, и доверяются они по разным правилам. У каждой ссылки своя галочка.
-    web_pages: [...(cfgRaw.text.matchAll(/-\s*url:\s*(\S+)\s*\n\s*trusted:\s*(\S+)/g))]
-      .map(m => ({url: m[1], trusted: /^(true|yes|да)$/i.test(m[2])})),
+    web_pages: webCfg.pages,
+    web_globals: webCfg.globals,
     // Корни синка — пунктами списка: page_id, название, ссылка и галочка «доверять»
     // (решение пользователя 27.09.2026). Разбор тот же, что у движка (`sync_roots`).
     sync_roots: (() => {
@@ -8079,24 +8621,29 @@ async function renderProject(){
   // у задачи доверие считается по статусу, у документа — объявляется тем, кто его
   // подключил. Поэтому галочка «доверять» стоит у КАЖДОЙ ссылки, а не у модуля.
   const webBox = el("div",{});
+  let webEdited = false;       // удаление строки не оставляет следа в самих данных — помним отдельно
+  // Гейт по флагу команды: `allow_proxy` рабочий, только если `sync:web` его объявил.
+  const webCmd = ((S.state && S.state.commands) || []).find(c => c.cmd === "sync:web");
+  const supportsProxy = !webCmd || String(webCmd.flags || "").includes("--allow-proxy");
   const drawWeb = () => {
     webBox.innerHTML = "";
     webNotes.length = 0;
-    A.web_pages.forEach((w, i) => webBox.append(el("div",{}, el("div",{class:"row",style:"margin-bottom:8px"},
-      watch(el("input",{class:"btn mono",style:"flex:1;min-width:200px;font-weight:400",
-        placeholder:"https://…", value:w.url,
-        oninput:e=>w.url=e.target.value}), "form", t("dirty.form")),
-      el("label",{class:"muted",style:"font-size:12px;display:flex;align-items:center;gap:6px",
-        title: t("proj.web_trust_hint")},
-        watch(el("input",{type:"checkbox", checked: w.trusted ? "" : null,
-          onchange:e=>w.trusted=e.target.checked}), "form", t("dirty.form")),
-        t("proj.trust")),
-      el("button",{class:"btn sm danger", title: t("proj.drop"),
-        onclick:()=>{A.web_pages.splice(i,1); drawWeb();
-                     setDirty("form", t("dirty.form"), true);}},"✕")),
-      noteBox(webNotes, () => "web:" + (w.url || "").trim()))));
+    const plan = webSlugPlan(A.web_pages);
+    A.web_pages.forEach((w, i) => webBox.append(webRow(w, i, {
+      changed: () => { webEdited = true; setDirty("form", t("dirty.form"), true); },
+      drop: () => { webEdited = true; A.web_pages.splice(i, 1); drawWeb();
+                    setDirty("form", t("dirty.form"), true); },
+      collision: plan[i] ? plan[i].collision : false,
+      notes: webNotes,
+    })));
+    if (A.web_pages.length || !webCfg.legacy)
+      webBox.append(webGlobalsRow(A.web_globals, {
+        changed: () => { webEdited = true; setDirty("form", t("dirty.form"), true); },
+        hasProxy: supportsProxy,
+        unsupported: !!webCmd && !supportsProxy,
+      }));
     webBox.append(el("button",{class:"btn sm",style:"margin-top:4px",
-      onclick:()=>{A.web_pages.push({url:"",trusted:false}); drawWeb();
+      onclick:()=>{webEdited = true; A.web_pages.push(webNewPage()); drawWeb();
                    setDirty("form", t("dirty.form"), true);}},
       t("proj.add_web")));
   };
@@ -8194,8 +8741,24 @@ async function renderProject(){
           return false;
         });
         if (A.sync_roots.length < before){ drawRoots(); toast(t("proj.roots_deduped")); }
+        const {web_pages, web_globals, ...rest} = A;
+        const sendWeb = webNeedsSchema(webCfg, web_pages, webEdited);
+        if (sendWeb){
+          const webCheck = webValidate(web_pages, web_globals);
+          if (!webCheck.ok){
+            drawWeb();
+            toast(t("proj.web_err", {error: webErrorText(webCheck.first)}), "err");
+            e.target.disabled = false;
+            return;
+          }
+        }
+        // Старый web-конфиг без правок не переписывается: панель не шлёт ни список,
+        // ни опции, и YAML остаётся прежнего образца до первого изменения полей.
+        const payload = {project: S.project.path, ...rest};
+        if (sendWeb)
+          Object.assign(payload, webSetupPayload(web_pages, web_globals, {schema: true}));
         const r = await api("/api/setup",{method:"POST",
-          body:JSON.stringify(confAttachmentsDrop({project:S.project.path, ...A},
+          body:JSON.stringify(confAttachmentsDrop(payload,
                                                   shownPolicy || (shownPolicy = confAttachmentsRead(get))))});
         e.target.disabled = false;
         if (r.ok){
