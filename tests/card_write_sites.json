@@ -1657,11 +1657,47 @@
    "calls": 1,
    "git": "shard"
   },
-  "scripts/web_export.py:_run_impl.store": {
+  "scripts/web_export.py:Lock.acquire": {
    "kind": "other",
-   "reason": "веб-зеркало в Sources/: источник, не карточка",
+   "reason": "замок одного писателя web-sync в .aurora/state: служебный файл, не карточка",
+   "calls": 1,
+   "git": "local"
+  },
+  "scripts/web_export.py:TreeRun._asset": {
+   "kind": "other",
+   "reason": "веб-зеркало в Sources/: вложение источника, не карточка",
+   "calls": 2,
+   "git": "none"
+  },
+  "scripts/web_export.py:TreeRun._write_page": {
+   "kind": "other",
+   "reason": "веб-зеркало в Sources/: страница источника, не карточка",
+   "calls": 4,
+   "git": "none"
+  },
+  "scripts/web_export.py:_atomic_write": {
+   "kind": "other",
+   "reason": "атомарная запись файла веб-зеркала в Sources/: не карточка",
+   "calls": 3,
+   "git": "none"
+  },
+  "scripts/web_export.py:_journal": {
+   "kind": "other",
+   "reason": "журнал переноса старого веб-зеркала в .aurora/state: служебная запись, не карточка",
+   "calls": 1,
+   "git": "local"
+  },
+  "scripts/web_export.py:_rollback_layout": {
+   "kind": "other",
+   "reason": "откат переноса веб-зеркала в Sources/: источник, не карточка",
    "calls": 1,
    "git": "none"
+  },
+  "scripts/web_export.py:_write_migration_map": {
+   "kind": "other",
+   "reason": "карта переноса старого веб-зеркала в .aurora/state: служебная запись, не карточка",
+   "calls": 2,
+   "git": "local"
   },
   "scripts/web_export.py:convert_documents": {
    "kind": "other",
@@ -1675,16 +1711,40 @@
    "calls": 1,
    "git": "none"
   },
-  "scripts/web_export.py:promote_documents": {
+  "scripts/web_export.py:load_query_key": {
    "kind": "other",
-   "reason": "документ из веб-зеркала в Raw/: источник, не карточка",
-   "calls": 1,
-   "git": "none"
+   "reason": "ключ запросов веб-зеркала в .aurora/state: секрет, не карточка",
+   "calls": 2,
+   "git": "local"
+  },
+  "scripts/web_export.py:save_cache": {
+   "kind": "other",
+   "reason": "кэш страниц веб-зеркала в .aurora/state: служебное состояние, не карточка",
+   "calls": 2,
+   "git": "local"
+  },
+  "scripts/web_export.py:save_cursor": {
+   "kind": "other",
+   "reason": "курсор обхода веб-зеркала в .aurora/state: служебное состояние, не карточка",
+   "calls": 2,
+   "git": "local"
   },
   "scripts/web_export.py:save_page_cache": {
    "kind": "other",
    "reason": "веб-зеркало в Sources/: источник, не карточка",
    "calls": 1,
+   "git": "none"
+  },
+  "scripts/web_export.py:save_seeds": {
+   "kind": "other",
+   "reason": "кэш полных seed веб-зеркала в .aurora/state: секрет, не карточка",
+   "calls": 2,
+   "git": "local"
+  },
+  "scripts/web_export.py:share_assets": {
+   "kind": "other",
+   "reason": "общие вложения веб-зеркала в Sources/: источник, не карточка",
+   "calls": 3,
    "git": "none"
   },
   "scripts/wiki_build.py:_write": {

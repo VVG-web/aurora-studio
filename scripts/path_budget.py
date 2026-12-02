@@ -730,7 +730,7 @@ def _risks(res: Res, system: str, models: dict, base: int, tallies: list, rel: s
         if worst > lim["path"]:
             return [_find(owner, system, models, kind="path", level="risk", length=worst, limit=lim["path"],
                           extra={"effect": "issue"})]
-    if res.kind == "pages" and res.rows:
+    if res.kind in ("pages", "site") and res.rows:
         out = []
         for row in res.rows:
             worst = max([base + 1 + measure(system, n) for n in web_names(row["id"])] or [0])
@@ -740,7 +740,10 @@ def _risks(res: Res, system: str, models: dict, base: int, tallies: list, rel: s
         if out:
             return out
         if res.extra.get("assets", True):
-            worst = base + 1 + len(WEB_FILES) + 1 + measure(system, "я" * WEB_STEM + "-" + "0" * 8 + ".docx")
+            depth = max([int(r.get("depth") or 0) for r in res.rows] or [0])
+            folders = "".join("/" + "я" * WEB_STEM for _ in range(depth))
+            worst = base + measure(system, folders) + 1 + len(WEB_FILES) + 1 + measure(
+                system, "я" * WEB_STEM + "-" + "0" * 8 + ".docx")
             if worst > lim["path"]:
                 return [_find(owner, system, models, kind="path", level="risk", length=worst, limit=lim["path"],
                               extra={"effect": "assets"})]

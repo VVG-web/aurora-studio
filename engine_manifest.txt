@@ -243,6 +243,8 @@ scripts/transcript_text.py => .aurora/scripts/transcript_text.py
 scripts/ingest_config.py => .aurora/scripts/ingest_config.py
 scripts/office_ingest.py => .aurora/scripts/office_ingest.py
 scripts/web_export.py    => .aurora/scripts/web_export.py
+# данные движка: Public Suffix List (MPL-2.0, неизменённый снимок; см. docs/dependencies.md)
+scripts/data/public_suffix_list.dat => .aurora/scripts/data/public_suffix_list.dat
 scripts/jira_status.py   => .aurora/scripts/jira_status.py
 scripts/aurora_hooks.py  => .aurora/scripts/aurora_hooks.py
 scripts/aurora_setup.py  => .aurora/scripts/aurora_setup.py

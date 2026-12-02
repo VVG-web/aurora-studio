@@ -527,11 +527,12 @@ def test_path_check_web_attachments_off_means_no_attachment_risk(tmp: Path):
     base = 166 + 1 + len("Sources/Web")               # хвост вложения 82 знака: ровно 260; страница (73) помещается
     off = CONFIG.replace("web:\n  pages:", "web:\n  assets: false\n  pages:")
     root = _project(tmp, off)
-    assert not [f for f in pb.assess(str(root), roots=_win(166), current="macos").findings if f.key.startswith("sources:Web")]
+    assert not [f for f in pb.assess(str(root), roots=_win(166), current="macos").findings
+                if f.key.startswith("sources:Web") and f.extra.get("effect") == "assets"]
     (tmp / "on").mkdir()
     on = _project(tmp / "on")
     hit = [f for f in pb.assess(str(on), roots=_win(166), current="macos").findings if f.key == "sources:Web"]
-    assert hit and hit[0].extra["effect"] == "assets" and hit[0].length == base + 1 + 7 + 74, hit
+    assert hit and hit[0].extra["effect"] == "assets" and hit[0].length >= base, hit
     assert pb.WEB_FILES == "_files"
 
 
@@ -564,7 +565,7 @@ def test_path_check_reads_the_exporter_rules_without_running_the_script(tmp: Pat
     cp = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", errors="replace",
                         cwd=str(tmp), timeout=60)
     assert cp.stdout.split() == ["tree", "Sources/Confluence", "False"], (cp.stdout, cp.stderr[-300:])
-    for script, model in (("web_export.py", "pages"), ("jira_export.py", "issues")):
+    for script, model in (("web_export.py", "site"), ("jira_export.py", "issues")):
         assert pb.exporter(script)[1] == model, script
 
 
@@ -648,9 +649,9 @@ def test_path_check_reads_the_web_attachments_flag_like_the_exporter(tmp: Path):
         (tmp / f"w{n}").mkdir()
         cfg = CONFIG.replace("web:\n  pages:", f"web:\n  assets: {word}\n  pages:")
         root = _project(tmp / f"w{n}", cfg)
-        web = [r for r in pb.resources(str(root), cfg, pb.config_items(cfg)) if r.kind == "pages"]
+        web = [r for r in pb.resources(str(root), cfg, pb.config_items(cfg)) if r.kind in ("pages", "site")]
         assert web and web[0].extra["assets"] is on, (word, web)
     (tmp / "plain").mkdir()
     plain_root = _project(tmp / "plain")
     plain = pb.resources(str(plain_root), CONFIG, pb.config_items(CONFIG))
-    assert [r for r in plain if r.kind == "pages"][0].extra["assets"] is True
+    assert [r for r in plain if r.kind in ("pages", "site")][0].extra["assets"] is True

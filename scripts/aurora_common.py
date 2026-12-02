@@ -11,6 +11,7 @@ aurora_common` работает: Python кладёт папку запускае
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -1907,6 +1908,170 @@ def fix_mixed_script(name: str) -> str:
     return "".join(out)
 
 
+# ------------------------------------------------------------ Public Suffix List
+#
+# Граница домена web-обхода — eTLD+1 по PSL, обе секции (ICANN и PRIVATE). Список лежит
+# рядом со скриптами (`scripts/data/public_suffix_list.dat`), лицензия MPL-2.0, снимок не
+# правится руками: дата, SHA-256 и порядок обновления — в `docs/dependencies.md`.
+# Разбор ленивый и один на процесс; результат кэшируется по каноническому хосту (LRU
+# 100 000). Сети здесь нет: кандидаты и границы считаются до DNS.
+PSL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "data", "public_suffix_list.dat")
+PSL_VERSION = "2026-11-30_18-44-25_UTC"
+PSL_SHA256 = "41cbf56c1dbc23603f798cb92bb9f778f7e3bdf87944458c21e36f82e7d154e5"
+_PSL = None
+
+
+def canon_domain(host: str) -> str:
+    """Хост к виду, в котором его сравнивают PSL, доверие и транспорт: NFC, нижний
+    регистр, punycode, без хвостовой точки и квадратных скобок IPv6. Пусто — пусто;
+    неразбираемое имя — `ValueError` (вызывающий решает, отказ это или запасное правило)."""
+    import ipaddress
+    h = unicodedata.normalize("NFC", str(host or "")).strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    h = h.rstrip(".")
+    if not h:
+        return ""
+    try:
+        ipaddress.ip_address(h)
+        return h
+    except ValueError:
+        pass
+    labels = []
+    for label in h.split("."):
+        if not label:
+            raise ValueError(f"пустая метка в имени {host!r}")
+        labels.append(label.encode("idna").decode("ascii"))
+    return ".".join(labels)
+
+
+def psl_rules() -> tuple:
+    """(точные, подстановочные, исключения) из PSL. Один раз на процесс.
+
+    Файла нет или он битый — все три пусты: граница домена тогда честно падает на
+    точный хост с предупреждением, а не ломает прогон.
+    """
+    global _PSL
+    if _PSL is not None:
+        return _PSL
+    exact: set = set()
+    wild: set = set()
+    exc: set = set()
+    try:
+        with open(PSL_FILE, encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("//"):
+                    continue
+                try:
+                    if s.startswith("!"):
+                        exc.add(canon_domain(s[1:]))
+                    elif s.startswith("*."):
+                        wild.add(canon_domain(s[2:]))
+                    else:
+                        exact.add(canon_domain(s))
+                except ValueError:
+                    continue
+    except (OSError, UnicodeError):
+        exact, wild, exc = set(), set(), set()
+    _PSL = (frozenset(exact), frozenset(wild), frozenset(exc))
+    return _PSL
+
+
+def psl_available() -> bool:
+    """Есть ли PSL: пустой или отсутствующий список — точный хост и предупреждение."""
+    exact, wild, _exc = psl_rules()
+    return bool(exact or wild)
+
+
+def psl_warning() -> str:
+    """Предупреждение прогона, если PSL не прочитан (пусто — всё в порядке)."""
+    if psl_available():
+        return ""
+    return (f"PSL не прочитан ({PSL_FILE}): граница домена — точный хост, "
+            "registrable domain не вычисляется; положите снимок списка из docs/dependencies.md")
+
+
+def _is_ip_literal(h: str) -> bool:
+    import ipaddress
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return False
+
+
+@functools.lru_cache(maxsize=100000)
+def _public_suffix(h: str) -> str:
+    if not h or _is_ip_literal(h):
+        return h
+    exact, wild, exc = psl_rules()
+    labels = h.split(".")
+    # Исключение сильнее подстановки: его публичный суффикс — правило без левой метки.
+    for i in range(len(labels)):
+        suffix = ".".join(labels[i:])
+        if suffix in exc:
+            return ".".join(labels[i + 1:]) or suffix
+    best = ""
+    for i in range(len(labels)):
+        suffix = ".".join(labels[i:])
+        if suffix in exact:
+            best = suffix
+            break
+    for i in range(len(labels)):
+        suffix = ".".join(labels[i:])
+        dot = suffix.find(".")
+        if dot > 0 and suffix[dot + 1:] in wild:
+            if len(suffix) > len(best):
+                best = suffix
+            break
+    return best or labels[-1]
+
+
+def public_suffix(host: str) -> str:
+    """Публичный суффикс хоста по PSL; неразбираемое имя — пусто."""
+    try:
+        h = canon_domain(host)
+    except ValueError:
+        return ""
+    return _public_suffix(h)
+
+
+@functools.lru_cache(maxsize=100000)
+def _registrable(h: str) -> str:
+    ps = _public_suffix(h)
+    if not ps or h == ps or not h.endswith("." + ps):
+        return h
+    head = h[: -(len(ps) + 1)]
+    return head.rsplit(".", 1)[-1] + "." + ps
+
+
+def registrable_domain(host: str) -> str:
+    """eTLD+1 по PSL: хост самого публичного суффикса, IP и имя без PSL — точный хост.
+
+    `a.github.io` и `b.github.io` дают разные registrable domain: `github.io` лежит в
+    PRIVATE-секции. `github.io` как seed — публичный суффикс, его граница — точный хост
+    (вызывающий добавляет предупреждение).
+    """
+    try:
+        h = canon_domain(host)
+    except ValueError:
+        return ""
+    return _registrable(h) if h else ""
+
+
+def is_public_suffix(host: str) -> bool:
+    """Сам хост — публичный суффикс (seed на нём доверия вниз не наследует)."""
+    if _is_ip_literal((host or "").strip("[]")):
+        return False
+    try:
+        h = canon_domain(host)
+    except ValueError:
+        return True
+    return bool(h) and _public_suffix(h) == h
+
+
 # ------------------------------------------------------------ переносимые имена
 #
 # Проект Авроры — git-репозиторий, который открывают на Windows, macOS и Linux. Имя файла
@@ -1926,7 +2091,7 @@ NAME_BUDGET = 240         # основа имени, которое сочиня
 NAME_CHARS = 150          # и в знаках: иначе путь не уложится в PATH_CHARS
 PATH_CHARS = 200          # путь от корня проекта: 260 Windows минус место самого проекта
 WIN_FORBIDDEN = '<>:"/\\|?*'
-WIN_RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$", re.I)
+WIN_RESERVED = re.compile(r"^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])$", re.I)
 
 
 def cut_bytes(text: str, limit: int) -> str:
@@ -1975,6 +2140,12 @@ def path_problems(rel: str, max_path: int = PATH_CHARS) -> list:
         bad = sorted({ch for ch in part if ch in WIN_FORBIDDEN or ord(ch) < 32 or ord(ch) == 127})
         if bad:
             out.append(f"«{part}»: знаки {' '.join(repr(c)[1:-1] for c in bad)} запрещены в Windows")
+        invisible = sorted({ch for ch in part if unicodedata.category(ch) == "Cf"
+                            or "\u202a" <= ch <= "\u202e" or "\u2066" <= ch <= "\u2069"})
+        if invisible:
+            names = " ".join(f"U+{ord(c):04X}" for c in invisible[:4])
+            out.append(f"«{part}»: невидимые управляющие знаки ({names}) — "
+                       "bidi/zero-width путают имя и путь")
         if WIN_RESERVED.match(part.split(".")[0]):
             out.append(f"«{part}»: имя зарезервировано в Windows")
         if part[-1] in ". ":
