@@ -369,6 +369,8 @@ def config_items(text: str) -> dict:
 MIN_TAIL = {"site": 19, "tree": 14, "wiki": 14, "pages": 14, "issues": 8, "board": 8, "kb": 12, "free": 12}
 JIRA_KEY_MAX = 10 + 1 + 7       # ключ проекта до 10 знаков, номер задачи до 7 цифр
 WEB_STEM = 60                   # основа имени вложения сайта (`web_export.asset_name`)
+SITE_SLUG = 80                  # имя папки страницы сайта (RFC §3.3), 80 знаков
+SITE_PAGE = "index.md"
 WEB_FILES = "_files"            # `web_export.ASSET_DIR`
 
 
@@ -717,20 +719,33 @@ def _risks(res: Res, system: str, models: dict, base: int, tallies: list, rel: s
     if res.kind in ("pages", "site") and res.rows:
         out = []
         for row in res.rows:
-            worst = max([base + 1 + measure(system, n) for n in web_names(row["id"])] or [0])
+            if res.kind == "site":
+                # Дерево site: depth N — N+1 папок по 80 знаков и index.md. Плоский pages и
+                # старый конфиг без depth получают один уровень — сам seed.
+                levels = int(row.get("depth") or 0) + 1
+                worst = base + 1 + measure(system, "/".join(["я" * SITE_SLUG] * levels + [SITE_PAGE]))
+            else:
+                worst = max([base + 1 + measure(system, n) for n in web_names(row["id"])] or [0])
             if worst > lim["path"]:
                 out.append(_find(_Owner(res, row), system, models, kind="path", level="risk", length=worst,
                                  limit=lim["path"], extra={"effect": "page"}))
-        if out:
+        if out and res.kind != "site":
             return out
         if res.extra.get("assets", True):
             depth = max([int(r.get("depth") or 0) for r in res.rows] or [0])
-            folders = "".join("/" + "я" * WEB_STEM for _ in range(depth))
-            worst = base + measure(system, folders) + 1 + len(WEB_FILES) + 1 + measure(
-                system, "я" * WEB_STEM + "-" + "0" * 8 + ".docx")
+            asset = "я" * WEB_STEM + "-" + "0" * 8 + ".docx"
+            if res.kind == "site":
+                # Вложения дерева лежат внутри папки страницы: `<page>/_files/<stem>-<hash8>.<ext>`.
+                folder = "/".join(["я" * SITE_SLUG] * (depth + 1))
+                worst = base + 1 + measure(system, folder + "/" + WEB_FILES + "/" + asset)
+            else:
+                folders = "".join("/" + "я" * WEB_STEM for _ in range(depth))
+                worst = base + measure(system, folders) + 1 + len(WEB_FILES) + 1 + measure(system, asset)
             if worst > lim["path"]:
-                return [_find(owner, system, models, kind="path", level="risk", length=worst, limit=lim["path"],
-                              extra={"effect": "assets"})]
+                out.append(_find(owner, system, models, kind="path", level="risk", length=worst,
+                                 limit=lim["path"], extra={"effect": "assets"}))
+        if out:
+            return out
     return []
 
 
