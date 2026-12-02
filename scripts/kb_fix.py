@@ -1600,9 +1600,11 @@ def plan_unparsed_sources(cards: dict, plan: Plan, root: str) -> tuple:
         for dirpath, dirs, files in safe_walk(base):
             dirs[:] = [d for d in dirs if not d.startswith((".", "_"))]
             for f in sorted(files):
-                if not f.endswith(".md") or f in BP.SKIP or f.startswith("~"):
+                if not f.endswith(".md"):
                     continue
                 src = os.path.join(dirpath, f).replace("\\", "/")
+                if not BP.is_source_file(src):
+                    continue
                 try:
                     text = open(src, encoding="utf-8", errors="ignore").read()
                 except OSError:

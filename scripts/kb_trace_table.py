@@ -57,7 +57,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from aurora_common import frontmatter, walk_md, write_if_changed  # noqa: E402
+from aurora_common import frontmatter, real_inside, walk_md, write_if_changed  # noqa: E402
 from card_types import run_script, put_map, render_card  # noqa: E402 — шапка карты по шаблону и вход записи
 try:
     from sources_core import SERVICE_RE
@@ -128,6 +128,22 @@ def read_side(path: str) -> dict:
     return {"path": path.replace("\\", "/"), "fm": fm, "text": text}
 
 
+def site_mirrors(root: str = ".") -> set:
+    """Пути зеркал `site`: их страницы — не узлы трассировки (RFC §3.10, AC-13).
+
+    Сайт — дерево страниц, а не артефакт с кодом и задачами. Если такое зеркало попало
+    в `collect`, каждая страница становится кандидатом в соседи, и трассировка растёт
+    квадратично на 100 000 файлов (R-42).
+    """
+    if REG is None:
+        return set()
+    try:
+        return {str(i.get("path") or "").strip("/\\").replace("\\", "/")
+                for i in REG.instances(root) if i.get("kind") == "site"}
+    except Exception:                                # noqa: BLE001 — реестр не разобрал: ролей нет
+        return set()
+
+
 def numbers(s: str) -> set:
     return {m.group(1) for m in NUM.finditer(s or "")}
 
@@ -188,16 +204,22 @@ def family(a: str, b: str) -> bool:
 def collect(root: str = ".") -> tuple:
     """(задачи, артефакты) по ролям зеркал."""
     tasks, arts = [], []
+    sites = site_mirrors(root)
     for base, role in mirrors(root).items():
+        if base.strip("/\\").replace("\\", "/") in sites:
+            continue                                 # site не узел трассировки
         full = os.path.join(root, base)
         if not os.path.isdir(full):
             continue
         for p in walk_md(full):
+            full_p = real_inside(root, os.path.relpath(p, root))
+            if not full_p:
+                continue                             # ссылка наружу — не читаем (AC-18)
             # Служебный файл зеркала — не артефакт и не задача. Состояние синка перечисляет
             # все страницы и через имена связывало каждую с каждой.
             if SERVICE_RE.search(os.path.basename(p)):
                 continue
-            side = read_side(p)
+            side = read_side(full_p)
             if GENERATED_RE.match(side["text"]):
                 continue
             # Путь в таблице — как в карточке: относительно корня проекта. Иначе `./` от
