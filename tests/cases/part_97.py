@@ -495,6 +495,30 @@ def test_web_plain_and_query_seeds_with_one_path_do_not_steal_each_other(tmp: Pa
 
 
 @test
+def test_web_panel_clearing_a_query_drops_the_seed_hash(tmp: Path):
+    """Если панель убрала query, повторное сохранение не возвращает старый хеш."""
+    restore = set_home(tmp / "home")
+    try:
+        ck = _ck()
+        root = make_project(tmp)
+        cfg = root / "aurora.config.yaml"
+        redacted = "https://a.example/x"
+        seed = redacted + "?token=A"
+        r = _setup(ck, root, {"web_pages": [{"url": seed}]})
+        assert r.get("ok"), r
+        key = ck.AS.load_web_query_key(root, create=True)
+        qhash = ck.AS.query_sha256(seed, key)
+        assert ck.AS.read_config(cfg)["web_page_rows"][0]["seed_query_sha256"] == qhash
+        r = _setup(ck, root, {"web_pages": [{"url": redacted, "seed_query_sha256": None}]})
+        assert r.get("ok"), r
+        rows = ck.AS.read_config(cfg)["web_page_rows"]
+        assert len(rows) == 1 and rows[0]["url"] == redacted, rows
+        assert rows[0]["seed_query_sha256"] == "", rows
+    finally:
+        restore()
+
+
+@test
 def test_web_config_editor_clears_a_stale_seed_hash_when_the_url_changes(tmp: Path):
     """Смена адреса в редакторе снимает хеш прежнего seed: он к новому URL не относится."""
     restore = set_home(tmp / "home")
