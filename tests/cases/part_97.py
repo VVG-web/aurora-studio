@@ -217,6 +217,29 @@ def test_web_setup_keeps_a_seed_only_in_the_cache_and_answers_redacted(tmp: Path
 
 
 @test
+def test_web_setup_updates_an_unknown_page_key_without_duplicating_it(tmp: Path):
+    """Неизвестный ключ записи переживает повторное сохранение один раз и с новым значением."""
+    restore = set_home(tmp / "home")
+    try:
+        ck = _ck()
+        root = make_project(tmp)
+        cfg = root / "aurora.config.yaml"
+        url = "https://a.example/x"
+        for value in ("keep", "next"):
+            r = _setup(ck, root, {
+                "web_pages": [{"url": url}],
+                "web_page_options": {url: {"custom_page": value}},
+            })
+            assert r.get("ok"), r
+        text = cfg.read_text(encoding="utf-8")
+        assert text.count("custom_page:") == 1 and "next" in text, text
+        row = ck.AS.read_config(cfg)["web_page_rows"][0]
+        assert [line.strip() for line in row["_extra"]] == ['custom_page: "next"'], row
+    finally:
+        restore()
+
+
+@test
 def test_web_seed_without_query_keeps_null_hash_and_survives_repeat_save(tmp: Path):
     """Seed без query: в конфиге `seed_query_sha256: null`, повторная запись не плодит «null»-хеш."""
     restore = set_home(tmp / "home")
