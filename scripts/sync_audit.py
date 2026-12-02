@@ -44,7 +44,8 @@ from datetime import date, datetime
 
 import sources_registry as R
 from aurora_common import (KB_ROOT, TRUSTED, card_sources, file_head, frontmatter, git_guard,
-                           head_dupes, head_odd, head_pairs, split_frontmatter, walk_md, with_fields)
+                           head_dupes, head_odd, head_pairs, real_inside, split_frontmatter,
+                           walk_md, with_fields)
 from card_types import run_script, try_write_card
 from sources_core import (ASSET_DIR_RE, SERVICE_RE, cited_by_cards,  # noqa: E402
                           is_promoted_document, nfc)
@@ -323,6 +324,8 @@ def duplicate_head_files(root: str) -> list:
     """
     bad = []
     for rel, full in sorted(disk_files(root).items()):
+        if os.path.islink(full):
+            continue                    # чтение через ссылку — вне границы зеркала (AC-18)
         dup = head_dupes(file_head(full)[0] or "")
         if dup:
             bad.append((rel, dup))
@@ -340,9 +343,14 @@ def odd_head_files(root: str) -> list:
     """
     bad = []
     for rel, full in sorted(disk_files(root).items()):
+        if os.path.islink(full):
+            continue                    # чтение через ссылку — вне границы зеркала (AC-18)
         head, state = file_head(full)
         if state == "none":
             continue
+        if any(k == "status" and v.strip().strip('"').strip("'").lower() == "incomplete"
+               for k, v in head_pairs(head or "")):
+            continue                    # страница не завершена — её шапка ещё не приговор (RFC §3.4)
         # open/split — шапка не закрыта в пределах потолка или оборвана подложной чертой:
         # читалка доверия (`declared_trust`) такому файлу не верит, и мы его называем.
         if state == "open" and not any(k in MIRROR_FIELDS for k, _v in head_pairs(head or "")):
@@ -470,7 +478,398 @@ def audit_board(src: dict, stale_days: int, out: list, stats: dict) -> int:
     return problems
 
 
-AUDITORS = {"wiki": audit_wiki, "board": audit_board}
+# ------------------------------------------------------------------ site: дерево страниц сайта
+
+SITE_PAGE = "index.md"
+SITE_FILES = "_files"
+SITE_MANIFEST = "manifest.json"
+SITE_HEAD_BYTES = 4096          # шапка страницы сайта читается тем же окном, что и план
+
+
+def _site_text(root: str, rel: str) -> str:
+    """Первые 4 КБ файла зеркала через `real_inside`; ссылка и выход за корень — пусто (AC-18)."""
+    full = real_inside(root, rel)
+    if not full or os.path.islink(full):
+        return ""
+    try:
+        with open(full, "rb") as f:
+            return f.read(SITE_HEAD_BYTES).decode("utf-8", "ignore")
+    except OSError:
+        return ""
+
+
+def _site_fields(root: str, rel: str) -> dict:
+    text = _site_text(root, rel)
+    return frontmatter(text) if text.startswith("---") else {}
+
+
+def parse_site_state(root: str, state_name: str):
+    """Журнал `site` → (записи, дата, нечитаемые строки, строки старого плоского формата).
+
+    Девять колонок из RFC §4.4: `# | ID | URL | Query | Trusted | Depth | Parent | Local Path | Status`.
+    Пять колонок — прежний плоский `update_log.md`: его строки не смешиваются с деревом, а
+    называются отдельно (пока не сделана `--migrate-layout`).
+    """
+    state = real_inside(root, state_name)
+    if not state or os.path.islink(state) or not os.path.isfile(state):
+        return [], None, 0, 0
+    text = open(state, encoding="utf-8", errors="ignore").read()
+    m = DATE_RE.search(text[:400])
+    state_date = m.group(1) if m else None
+    rows, bad, legacy = [], 0, 0
+    for line in text.splitlines():
+        if not line.startswith("|") or line.startswith("|---") or "Local Path" in line:
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if not cells or not re.fullmatch(r"\d+", cells[0] or ""):
+            continue
+        if len(cells) == 5:
+            legacy += 1
+            continue
+        if len(cells) < 9:
+            bad += 1
+            continue
+        rid, url, _query, _trusted, depth, parent, path, status = cells[1:9]
+        path = nfc(path.strip('"').strip("'").replace("\\", "/"))
+        if not path:
+            bad += 1
+            continue
+        parent = parent.strip('"').strip("'")
+        rows.append({"id": rid.strip('"').strip("'"), "url": url, "depth": depth,
+                     "parent": "" if parent in ("-", "") else parent,
+                     "path": path, "status": status.strip().lower()})
+    return rows, state_date, bad, legacy
+
+
+def _site_inventory(root: str, state_name: str):
+    """(страницы, незавершённые папки, файлы) дерева `site`.
+
+    Страница — `<папка>/index.md` вне `_files/`. `status: incomplete` не читается вовсе:
+    такая страница и её вложения не участвуют ни в одной находке.
+    """
+    pages, incomplete, files = {}, set(), []
+    for dirpath, dirs, names in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".")
+                         and not os.path.islink(os.path.join(dirpath, d)))
+        for f in sorted(names):
+            full = os.path.join(dirpath, f)
+            rel = nfc(os.path.relpath(full, root).replace("\\", "/"))
+            if f.startswith(".") or rel == nfc(state_name) or SERVICE_RE.search(f):
+                continue
+            files.append((rel, os.path.islink(full)))
+    for rel, link in files:
+        if link or "_files/" in rel or not rel.endswith("/" + SITE_PAGE):
+            continue
+        fm = _site_fields(root, rel)
+        folder = rel[:-len("/" + SITE_PAGE)]
+        if (fm.get("status") or "").strip().lower() == "incomplete":
+            incomplete.add(folder)
+            continue
+        pages[rel] = {"rel": rel, "id": (fm.get("id") or "").strip(),
+                      "parent": (fm.get("parent_id") or "").strip(),
+                      "kind": (fm.get("source_kind") or "").strip()}
+    return pages, incomplete, files
+
+
+def _site_manifest(root: str, owner: str):
+    """`{файл: …}` из `manifest.json` папки `_files`; None — манифеста нет или он не читается."""
+    rel = (owner + "/" if owner else "") + SITE_FILES + "/" + SITE_MANIFEST
+    full = real_inside(root, rel)
+    files_dir = os.path.join(root, owner, SITE_FILES) if owner else os.path.join(root, SITE_FILES)
+    if (not full or os.path.islink(files_dir)
+            or os.path.islink(os.path.join(files_dir, SITE_MANIFEST))):
+        return None
+    try:
+        with open(full, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    assets = data.get("assets") if isinstance(data, dict) else None
+    if not isinstance(assets, dict):
+        return None
+    return {"shared": bool(data.get("shared")),
+            "assets": {nfc(str(name).replace("\\", "/")) for name in assets}}
+
+
+def _site_foreign(root: str, pages: dict, incomplete: set, files: list) -> tuple:
+    """(посторонние файлы, строки старого плоского формата). Вложения — по манифестам.
+
+    Корневой `_files` (shared) и поднятые документы сиротами не считаются; файл в `_files`,
+    которого нет в манифесте, — FOREIGN. Ссылки не читаются.
+    """
+    folders = {rel[:-len("/" + SITE_PAGE)] for rel in pages}
+    foreign, legacy = [], []
+    manifests: dict = {}
+    accounted = set()
+    for rel, link in files:
+        if link or "_files/" not in rel:
+            continue
+        if rel.startswith(SITE_FILES + "/"):
+            owner, inner = "", rel[len(SITE_FILES) + 1:]
+        else:
+            owner, _sep, inner = rel.partition("/" + SITE_FILES + "/")
+        if owner and owner not in folders and owner not in incomplete:
+            continue
+        if inner == SITE_MANIFEST:
+            accounted.add(rel)
+            continue
+        if owner in incomplete:
+            accounted.add(rel)
+            continue
+        if owner not in manifests:
+            manifests[owner] = _site_manifest(root, owner)
+        man = manifests[owner]
+        if man and nfc(inner) in man["assets"]:
+            accounted.add(rel)
+    for rel, link in files:
+        if link:
+            foreign.append(rel)
+            continue
+        if "_files/" in rel:
+            owner = ("" if rel.startswith(SITE_FILES + "/")
+                     else rel.split("/" + SITE_FILES + "/", 1)[0])
+            if rel in accounted or owner in incomplete:
+                continue
+            foreign.append(rel)
+            continue
+        if rel.endswith("/" + SITE_PAGE):
+            continue                    # страница (в том числе без id) — дело ORPHAN/COLLISION
+        if rel.endswith(".md") and "/" not in rel:
+            fm = _site_fields(root, rel)
+            kind = (fm.get("source_kind") or "").strip().split()[0] if fm.get("source_kind") else ""
+            if kind == "web-document":
+                continue                # поднятый документ в корне зеркала
+            if kind == "web":
+                legacy.append(rel)      # плоское зеркало до --migrate-layout
+                continue
+        foreign.append(rel)
+    return sorted(foreign), sorted(legacy)
+
+
+def _site_parent_problems(pages: dict, rows: list) -> list:
+    """Нарушения `parent_id`: родитель не найден или путь страницы не дочерний."""
+    disk_by_id, journal_by_id = {}, {}
+    for rel, page in pages.items():
+        if page["id"]:
+            disk_by_id.setdefault(page["id"], []).append(rel)
+    for row in rows:
+        if row["id"]:
+            journal_by_id.setdefault(row["id"], []).append(row["path"])
+
+    def parent_rel(pid: str) -> str:
+        got = disk_by_id.get(pid) or journal_by_id.get(pid) or []
+        return sorted(got)[0] if got else ""
+
+    def depth(rel: str) -> int:
+        return rel.count("/")
+
+    problems, seen = [], set()
+
+    def add(msg: str) -> None:
+        if msg not in seen:
+            seen.add(msg)
+            problems.append(msg)
+
+    def check(rel: str, parent: str, journal_parent: str = "") -> None:
+        if parent and journal_parent and parent != journal_parent:
+            add(f"`{rel}`: parent_id `{parent}` в шапке, `{journal_parent}` в журнале")
+        if parent:
+            prel = parent_rel(parent)
+            if not prel:
+                add(f"`{rel}`: родитель `{parent}` не найден")
+                return
+            folder = prel[:-len("/" + SITE_PAGE)]
+            if not rel.startswith(folder + "/") or depth(rel) != depth(prel) + 1:
+                add(f"`{rel}`: родитель `{parent}` лежит в `{prel}`, путь не дочерний")
+        elif depth(rel) != 1:
+            add(f"`{rel}`: нет parent_id, но путь глубже первого уровня")
+
+    by_path = {row["path"]: row for row in rows}
+    disk_ids = {page["id"] for page in pages.values() if page["id"]}
+    for rel, page in sorted(pages.items()):
+        row = by_path.get(rel)
+        check(rel, page["parent"], row["parent"] if row else "")
+    for row in rows:
+        if row["path"] not in pages and row["id"] not in disk_ids:
+            check(row["path"], row["parent"])
+    return problems
+
+
+def audit_site(src: dict, stale_days: int, out: list, stats: dict) -> int:
+    """Дерево сайта: журнал `update_log.md` против `index.md` и манифестов вложений."""
+    root, state_name = src["path"], src["state"] or "update_log.md"
+    if not os.path.isdir(root):
+        out.append(f"- зеркала {src['id']} нет ({root}/) — пропущено\n")
+        return 0
+    rows_all, state_date, bad, legacy_rows = parse_site_state(root, state_name)
+    rows = [r for r in rows_all if r["status"] != "incomplete"]
+    pages, incomplete, files = _site_inventory(root, state_name)
+    # Журнал сказал `incomplete` — страница и её папка не читаются, даже если шапка на
+    # диске успела стать `complete`: синк ещё не закрыл транзакцию (RFC §3.4).
+    for path in {r["path"] for r in rows_all if r["status"] == "incomplete"}:
+        if path.endswith("/" + SITE_PAGE):
+            incomplete.add(path[:-len("/" + SITE_PAGE)])
+            pages.pop(path, None)
+    rows = [r for r in rows
+            if not (r["path"].endswith("/" + SITE_PAGE)
+                    and r["path"][:-len("/" + SITE_PAGE)] in incomplete)]
+    out.append(f"## {src['id']} ({root})\n")
+    foreign, legacy_files = _site_foreign(root, pages, incomplete, files)
+    if legacy_rows or legacy_files:
+        out.append(f"- **старый плоский layout**: строк журнала {legacy_rows}, файлов {len(legacy_files)} — "
+                   "дерево `site` не читается до `sync:web --migrate-layout`; файлы не тронуты.\n")
+        stats[src["id"]] = {"kind": "site", "path": root, "old_flat": True,
+                            "pages": len(pages), "files": len(files)}
+        return 1 + bad
+    if not rows_all:
+        if not files:
+            out.append("- зеркало пустое, синк ещё не запускался — проверять нечего\n")
+            return 0
+        out.append(f"- **нет {state_name}** или он не разбирается: страниц на диске {len(pages)}, "
+                   "журнал синка неизвестен → аудит невозможен, зафиксируйте состояние синком.\n")
+        stats[src["id"]] = {"kind": "site", "path": root, "no_state": True,
+                            "pages": len(pages), "files": len(files)}
+        return 1
+
+    by_path, by_id, collisions = {}, {}, []
+    for row in rows:
+        path = row["path"]
+        if path in by_path:
+            collisions.append(f"путь `{path}` записан дважды")
+        by_path[path] = row
+        if row["id"]:
+            by_id.setdefault(row["id"], set()).add(path)
+    for pid, paths in by_id.items():
+        if len(paths) > 1:
+            collisions.append(f"id {pid} → " + ", ".join(f"`{p}`" for p in sorted(paths)))
+    disk_by_id: dict = {}
+    for rel, page in pages.items():
+        if page["id"]:
+            disk_by_id.setdefault(page["id"], set()).add(rel)
+    for pid, rels in disk_by_id.items():
+        if len(rels) > 1:
+            collisions.append(f"id {pid} на диске → " + ", ".join(f"`{p}`" for p in sorted(rels)))
+    disk_ci: dict = {}
+    for rel in pages:
+        disk_ci.setdefault(rel.casefold(), []).append(rel)
+    for rels in disk_ci.values():
+        if len(rels) > 1:
+            collisions.append("пути различаются только регистром: "
+                              + ", ".join(f"`{p}`" for p in sorted(rels)))
+
+    missing, moved, claimed = [], [], set()
+    for path, row in sorted(by_path.items()):
+        if path in pages:
+            claimed.add(path)
+            if row["id"] and pages[path]["id"] and row["id"] != pages[path]["id"]:
+                collisions.append(f"`{path}`: id `{row['id']}` в журнале, `{pages[path]['id']}` в шапке")
+            continue
+        elsewhere = sorted(r for r in disk_by_id.get(row["id"], ()) if r not in claimed)
+        if elsewhere:
+            moved.append((row["id"], path, elsewhere[0]))
+            claimed.add(elsewhere[0])
+        else:
+            missing.append((row["id"], path))
+    orphans = sorted(rel for rel in pages if rel not in claimed)
+
+    # Тот же путь, различающийся только регистром, — переименование на нечувствительной
+    # к регистру файловой системе, а не потеря страницы.
+    recase, disk_ci_orphan = [], {rel.casefold(): rel for rel in orphans}
+    for pid, path in list(missing):
+        hit = disk_ci_orphan.get(path.casefold())
+        if hit:
+            recase.append((pid, hit, path))
+            missing.remove((pid, path))
+            orphans.remove(hit)
+            del disk_ci_orphan[path.casefold()]
+    still_moved = []
+    for pid, was, now in moved:
+        if was.casefold() == now.casefold():
+            recase.append((pid, now, was))
+        else:
+            still_moved.append((pid, was, now))
+    moved = still_moved
+    parent_problems = _site_parent_problems(pages, rows)
+
+    age = days_since(state_date)
+    out.append(f"- зарегистрировано записей: {len(rows)} (из них incomplete пропущено: "
+               f"{len(rows_all) - len(rows)}) · страниц на диске: {len(pages)} · "
+               f"незавершённых папок: {len(incomplete)}\n")
+    out.append(f"- дата состояния: {state_date or '—'}"
+               + (f" ({age} дн. назад)" if age is not None else "") + "\n")
+    if bad:
+        out.append(f"- строк состояния, которые не разобрались: **{bad}**\n")
+    out.append(f"- MISSING: **{len(missing)}** · MOVED: **{len(moved)}** · ORPHAN: **{len(orphans)}** "
+               f"· CASE: **{len(recase)}** · COLLISION: **{len(collisions)}** "
+               f"· ПОСТОРОННИЕ: **{len(foreign)}** · PARENT: **{len(parent_problems)}**\n")
+    out.append("\n")
+    stats[src["id"]] = {"kind": "site", "path": root, "missing": len(missing),
+                        "orphan": len(orphans), "moved": len(moved), "case": len(recase),
+                        "collision": len(collisions), "foreign": len(foreign),
+                        "parent": len(parent_problems), "pages": len(pages),
+                        "state_date": state_date, "age_days": age}
+
+    problems = (len(missing) + len(orphans) + len(collisions) + len(moved) + len(recase)
+                + len(foreign) + len(parent_problems) + bad)
+    if age is not None and age > stale_days:
+        out.append(f"⚠️ STALE: журнал синка старше {stale_days} дней — "
+                   f"запустите `{src['command'] or 'синк'}`.\n")
+        problems += 1
+    if missing:
+        out.append(f"### MISSING — в журнале есть, на диске нет ({len(missing)})\n")
+        for pid, path in missing[:40]:
+            out.append(f"- {pid or '—'} · `{path}`")
+        if len(missing) > 40:
+            out.append(f"- … ещё {len(missing) - 40}")
+        out.append("\n\n")
+    if moved:
+        out.append(f"### MOVED — страница найдена по id в другом месте ({len(moved)})\n")
+        for pid, was, now in moved[:40]:
+            out.append(f"- {pid}: журнал `{was}` → диск `{now}`")
+        if len(moved) > 40:
+            out.append(f"- … ещё {len(moved) - 40}")
+        out.append("\n\n")
+    if orphans:
+        out.append(f"### ORPHAN — на диске есть, в журнале нет ({len(orphans)})\n")
+        for rel in orphans[:40]:
+            out.append(f"- `{rel}`")
+        if len(orphans) > 40:
+            out.append(f"- … ещё {len(orphans) - 40}")
+        out.append("\n\n")
+    if recase:
+        out.append(f"### CASE — путь отличается только регистром ({len(recase)})\n")
+        for pid, on_disk, in_state in recase[:20]:
+            out.append(f"- {pid or '—'} · на диске `{on_disk}` · в журнале `{in_state}`")
+        if len(recase) > 20:
+            out.append(f"- … ещё {len(recase) - 20}")
+        out.append("\n\n")
+    if collisions:
+        out.append(f"### COLLISION ({len(collisions)})\n")
+        for line in collisions[:40]:
+            out.append(f"- {line}")
+        if len(collisions) > 40:
+            out.append(f"- … ещё {len(collisions) - 40}")
+        out.append("\n\n")
+    if foreign:
+        out.append(f"### ПОСТОРОННИЕ — файлы вне журнала и манифестов ({len(foreign)})\n")
+        out.append("Shared `_files` и поднятые документы сиротами не считаются; всё остальное — "
+                   "след прежних раскладок или чужих файлов. Убрать: `sync:web --prune`.\n")
+        for rel in foreign[:20]:
+            out.append(f"- `{rel}`")
+        if len(foreign) > 20:
+            out.append(f"- … ещё {len(foreign) - 20}")
+        out.append("\n\n")
+    if parent_problems:
+        out.append(f"### PARENT — родитель не сходится с путём ({len(parent_problems)})\n")
+        for line in parent_problems[:40]:
+            out.append(f"- {line}")
+        if len(parent_problems) > 40:
+            out.append(f"- … ещё {len(parent_problems) - 40}")
+        out.append("\n\n")
+    return problems
+
+
+AUDITORS = {"wiki": audit_wiki, "board": audit_board, "site": audit_site}
 
 
 def drift_collect(only_trusted: bool) -> tuple:
