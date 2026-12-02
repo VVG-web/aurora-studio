@@ -309,8 +309,7 @@ def settings_from_config(text: str) -> dict:
         return int(m.group(1)) if m else default
     def flag(key, default):
         m = re.search(rf"^\s*{key}\s*:\s*(\S+)", body, re.M)
-        return (m.group(1).strip().strip("\"'").lower() in ("true", "yes", "да")
-                if m else default)
+        return (aurora_common.truthy(m.group(1)) if m else default)
     return {"depth": max(1, num("depth", 1)),
             "max_pages": max(1, num("max_pages", MAX_PAGES)),
             "assets": flag("assets", True),
