@@ -1261,6 +1261,7 @@ def write_config(path: Path, c: dict):
         raise WebConfigError("seed-secret-missing",
                              "Полный адрес seed не сохранён: ключ или кэш недоступны")
     old = read_config_text(old_text, key=key)
+    explicit_rows = c.get("web_page_rows") is not None
     rows = c.get("web_page_rows")
     if rows is None:
         if "web_pages" in c:
@@ -1289,7 +1290,11 @@ def write_config(path: Path, c: dict):
         # прежней записи берём из уже прочитанного старого конфига (ключ найден
         # выше), иначе после первого сохранения формы seed перестал бы совпадать
         # с кэшем, хотя полный URL там остался.
-        if not _qhash(row.get("seed_query_sha256")):
+        # Явно присланная строка уже решала, какой seed к ней относится: пустой
+        # хеш с пометкой `_clear_hash` — это снятый query, а не забытое поле.
+        # Остальные строки без хеша могут опираться на старый конфиг.
+        if (not explicit_rows or not row.get("_clear_hash")) \
+                and not _qhash(row.get("seed_query_sha256")):
             same = next((old_row for old_row in old["web_page_rows"]
                          if old_row.get("url") == row.get("url")
                          and _qhash(old_row.get("seed_query_sha256"))
@@ -1587,9 +1592,11 @@ def run_answers(target: Path, answers: dict) -> int:
             row["trusted"] = _page_trusted(item)
             if qhash:
                 row["seed_query_sha256"] = qhash
+                row.pop("_clear_hash", None)
             elif isinstance(item, dict) and "seed_query_sha256" in item:
                 # Панель явно сказала «query нет» — старый хеш снят, а не забыт.
                 row["seed_query_sha256"] = ""
+                row["_clear_hash"] = True
             keys = ([f"{redacted}#{qhash[:16]}", f"{redacted}#{qhash}"] if qhash else []) + [redacted, url]
             option = next((options[k] for k in keys if isinstance(options.get(k), dict)), None)
             if option:
