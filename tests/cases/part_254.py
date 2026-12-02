@@ -356,7 +356,7 @@ def test_web_signatures_match_contract(tmp: Path):
     import web_export as W
 
     assert list(inspect.signature(W._get).parameters) == [
-        "url", "token", "timeout", "headers", "meta", "max_bytes"]
+        "url", "token", "timeout", "headers", "meta", "max_bytes", "resolve"]
     assert list(inspect.signature(W.fetch).parameters) == ["url", "token", "known", "meta"]
     assert list(inspect.signature(W.fetch_asset).parameters) == [
         "url", "out_dir", "apply", "label"]

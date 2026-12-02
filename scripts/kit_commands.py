@@ -226,6 +226,9 @@ def flag_help(impl: str) -> dict:
         return {}
     help_map, current = {}, None
     for line in body[1].splitlines():
+        if not line.strip():          # пустая строка отделяет epilog: его строки — не перенос
+            current = None
+            continue
         if re.match(r"\s{1,4}-", line):
             # строка объявления: «  --roots [ROOTS ...]   описание». Метапеременная бывает
             # какой угодно ({docx,pdf}, [ROOTS ...], KEEP DROP), поэтому режем не по её

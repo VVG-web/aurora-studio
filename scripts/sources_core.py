@@ -997,6 +997,260 @@ class BoardMirror(Mirror):
         return self.merged
 
 
+class SiteMirror(Mirror):
+    """Зеркало-дерево web-страниц: папка страницы, `index.md`, `_files` и дети.
+
+    Состояние — общий журнал `update_log.md` (ADR-069: это отчёт, а не локальное
+    состояние). Единица учёта — папка с `index.md`; вложения и `manifest.json` ей
+    принадлежат и сиротами не считаются. Шапка читается только через `file_head`
+    и `real_inside`: ссылка наружу страницей не становится.
+    """
+
+    state_name = "update_log.md"
+    count_label = "Pages"
+    columns = ("#", "ID", "URL", "Query", "Trusted", "Depth", "Parent", "Local Path", "Status")
+    flat = False
+
+    def __init__(self, out: str):
+        super().__init__(out)
+        self.rows: list = []          # словари: id, url, query, trusted, depth, parent, rel, status
+        self.merged: dict = {}        # id/path -> строка после слияния с прошлым журналом
+        self._tree = None
+
+    # ---------------------------------------------------------------- дерево
+    def page_dirs(self) -> list:
+        """Папки страниц: каталог, в котором лежит `index.md` (включая вложенные)."""
+        out = []
+        if not os.path.isdir(self.out):
+            return out
+        for dirpath, dirs, files in os.walk(self.out):
+            dirs[:] = sorted(d for d in dirs
+                             if d != "_files" and not d.startswith("."))
+            if "index.md" in files:
+                rel = os.path.relpath(dirpath, os.path.abspath(self.out)).replace("\\", "/")
+                out.append("" if rel == "." else rel)
+        return sorted(out)
+
+    def load_tree(self) -> dict:
+        """{id: запись страницы} из шапок `index.md`. Повреждённая шапка — запись без id.
+
+        Чужой файл вне зеркала и ссылку наружу не читаем: граница — `real_inside`.
+        `status: incomplete` остаётся в дереве: журнал и merge её видят, база — нет
+        (проверку статуса делают `build_plan`/`kb_trust`/`sync_audit`).
+        """
+        from aurora_common import file_head, head_scalar, head_trust, real_inside
+        tree = {}
+        for rel in self.page_dirs():
+            page_dir = rel
+            full = real_inside(self.out, (page_dir + "/index.md") if page_dir else "index.md")
+            if not full:
+                continue
+            head, state = file_head(full)
+            head = head or ""
+            pid = head_scalar(head, "id") or ""
+            url = (head_scalar(head, "url") or "").split(" ")[0]
+            rec = {
+                "id": pid,
+                "rel": (page_dir + "/index.md") if page_dir else "index.md",
+                "dir": page_dir,
+                "url": url,
+                "query": (head_scalar(head, "query_sha256") or
+                          head_scalar(head, "requested_query_sha256") or
+                          head_scalar(head, "seed_query_sha256") or ""),
+                "trusted": state == "ok" and head_trust(head) is True,
+                "depth": (head_scalar(head, "depth") or ""),
+                "parent": head_scalar(head, "parent_id") or "",
+                "status": head_scalar(head, "status") or ("complete" if state == "ok" else "incomplete"),
+                "title": head_scalar(head, "title") or "",
+                "seed": (head_scalar(head, "seed") or "").split(" ")[0],
+                "source_kind": head_scalar(head, "source_kind") or "",
+            }
+            tree[pid or f"path:{rec['rel']}"] = rec
+        self._tree = tree
+        return tree
+
+    # ------------------------------------------------------------- состояние
+    def state_rows(self) -> list:
+        rows = []
+        for rec in sorted(self.rows, key=lambda r: r.get("rel", "")):
+            query = (rec.get("query") or "-")[:16]
+            rows.append(f"| {len(rows) + 1} | {rec.get('id', '')} | {rec.get('url', '')} | {query} | "
+                        f"{'yes' if rec.get('trusted') else 'no'} | {rec.get('depth', '')} | "
+                        f"{rec.get('parent') or '-'} | {rec.get('rel', '')} | {rec.get('status', '')} |")
+        return rows
+
+    def previous(self) -> dict:
+        """{id или путь: строка прошлого журнала} — чтобы слияние не теряло kept/stale."""
+        prev = {}
+        for cells in self.state_cells():
+            if len(cells) < 9 or cells[0] == "#":
+                continue
+            key = cells[1] or f"path:{cells[7]}"
+            prev[key] = {"id": cells[1], "url": cells[2], "query": cells[3],
+                         "trusted": cells[4].lower() in ("yes", "true", "да"),
+                         "depth": cells[5], "parent": "" if cells[6] == "-" else cells[6],
+                         "rel": cells[7], "status": cells[8]}
+        return prev
+
+    def write_state(self) -> dict:
+        merged = self.previous()
+        for rec in self.rows:
+            key = rec.get("id") or f"path:{rec.get('rel', '')}"
+            merged[key] = dict(rec)
+        # запись, чей файл исчез, в журнале не держим
+        self.merged = {k: v for k, v in merged.items()
+                       if os.path.isfile(os.path.join(self.out, v.get("rel", "")))}
+        self.rows = list(self.merged.values())
+        super().write_state()
+        return self.merged
+
+    # ---------------------------------------------------------------- лишнее
+    def extra_files(self, known) -> list:
+        """Файлы зеркала, за которыми не стоит ни страница, ни её вложение, ни манифест.
+
+        `known` — пути, которые прогон считает своими (index.md, manifest.json, тела
+        вложений, promoted). Служебное дерево (`_files/**`, `index.md`, `manifest.json`)
+        в лишнее не попадает: у него есть владелец-папка, а не строка журнала.
+        """
+        known_n = {nfc(k) for k in known}
+        known_ci = {k.casefold() for k in known_n}
+        out = []
+        for rel in self.disk_rels(only_md=False):
+            n = nfc(rel)
+            if n in known_n or n.casefold() in known_ci:
+                continue
+            parts = n.split("/")
+            if n == "index.md" or parts[-1] in ("index.md", "manifest.json"):
+                continue
+            if "_files" in parts:
+                continue
+            out.append(rel)
+        return sorted(out)
+
+    # ---------------------------------------------------------------- карточки
+    def cited_index(self) -> set:
+        """Пути зеркала, упомянутые карточками через `source:` — одним проходом базы.
+
+        Возвращает относительные пути (`<slug>/index.md`, `_files/<файл>`, promoted).
+        Квадратичный перебор «каждый лишний файл против каждой карточки» (R-41) заменён
+        одним чтением: ищем префикс зеркала и разбираем путь после него.
+        """
+        kb = os.path.normpath(os.path.join(os.path.dirname(os.path.dirname(
+            self.out.rstrip("/"))) or ".", KB_ROOT))
+        if not os.path.isdir(kb):
+            kb = KB_ROOT
+        if not os.path.isdir(kb):
+            return set()
+        prefix = mirror_prefix(self.out) + "/"
+        out: set = set()
+        stop = set(" \t\r\n)]}\"'`,;:<>")
+        for dirpath, dirs, files in os.walk(kb):
+            dirs[:] = [d for d in dirs if d != "meta" and not d.startswith(".")]
+            for f in files:
+                if not f.endswith(".md"):
+                    continue
+                try:
+                    text = open(os.path.join(dirpath, f), encoding="utf-8", errors="ignore").read()
+                except OSError:
+                    continue
+                start = 0
+                while True:
+                    i = text.find(prefix, start)
+                    if i < 0:
+                        break
+                    j = i + len(prefix)
+                    while j < len(text) and text[j] not in stop:
+                        j += 1
+                    rel = text[i + len(prefix):j].strip("/")
+                    if rel:
+                        out.add(rel)
+                    start = j
+        return out
+
+    def keep_set(self, live=(), stale=(), foreign=(), cited=()) -> set:
+        """Что `--prune` не трогает: живые страницы, их предки, stale со ссылкой карточки,
+        страницы с FOREIGN/неучтёнными файлами, манифесты, вложения и shared-корень."""
+        keep = set()
+        for rel in list(live) + list(stale):
+            if rel not in cited:
+                continue
+            keep.add(rel)
+            keep.add(os.path.dirname(rel))
+        for rel in live:
+            keep.add(rel)
+            keep.add(os.path.dirname(rel))
+            # предки живого пути — папки страниц
+            parts = rel.split("/")
+            for i in range(1, len(parts)):
+                keep.add("/".join(parts[:i]))
+        for rel in foreign:
+            page = os.path.dirname(rel)
+            keep.add(page)
+            keep.add(os.path.dirname(page))
+        return keep
+
+    def prune(self, rels, keep=(), dry: bool = False) -> int:
+        """Удалить перечисленное, кроме `keep`; сначала файлы, потом пустые папки снизу вверх.
+
+        Каждый путь проходит `real_inside`: ссылка наружу не удаляется никогда. Папка
+        `_files` удаляется только целиком пустой и только вместе с папкой страницы.
+        """
+        from aurora_common import real_inside
+        gone = 0
+        files = []
+        dirs = set()
+        for rel in sorted(set(rels), key=lambda r: r.count("/"), reverse=True):
+            if rel in keep or any(rel == k or rel.startswith(k.rstrip("/") + "/") for k in keep):
+                continue
+            full = real_inside(self.out, rel)
+            if not full:
+                continue
+            if os.path.isdir(full) and not os.path.islink(full):
+                dirs.add(rel)
+                continue
+            if os.path.islink(full) or os.path.isfile(full):
+                files.append(rel)
+        for rel in files:
+            full = real_inside(self.out, rel)
+            if not full or os.path.isdir(full):
+                continue
+            if dry:
+                gone += 1
+                continue
+            try:
+                os.remove(full)
+                gone += 1
+            except OSError as e:
+                print(f"  ! не удалить {rel}: {e}", file=sys.stderr)
+        for rel in sorted(dirs, key=lambda r: r.count("/"), reverse=True):
+            full = real_inside(self.out, rel)
+            if not full or not os.path.isdir(full):
+                continue
+            try:
+                here = os.listdir(full)
+            except OSError:
+                continue
+            if [n for n in here if not n.startswith(".")]:
+                continue
+            for junk in here:
+                try:
+                    os.remove(os.path.join(full, junk))
+                except OSError:
+                    pass
+            if dry:
+                gone += 1
+                continue
+            try:
+                os.rmdir(full)
+                gone += 1
+            except OSError:
+                pass
+        return gone
+
+
+WebMirror = SiteMirror
+
+
 # ------------------------------------------------------------ связь с базой
 
 def mirror_prefix(mirror_dir: str) -> str:
