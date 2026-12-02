@@ -1719,7 +1719,8 @@ def test_only_neutral_hosts_in_tracked_files(tmp: Path):
     # стандартов таким адресом не являются. Сайт лицензии шрифтов (1.121.0,
     # cockpit/vendor/fonts/OFL.txt) — тоже: текст лицензии правке не подлежит. NEUTRAL-HOSTS-ALLOW
     allow = {"example.com", "example.ru", "example.org", "example", "localhost",
-             "127.0.0.1", "github.com", "www.apache.org", "www.python.org",
+             "127.0.0.1", "github.com", "github.io",   # github.io — публичный суффикс в фикстуре PSL (часть 288)
+             "www.apache.org", "www.python.org",
              "schemas.openxmlformats.org", "cdn.jsdelivr.net", "openfontlicense.org",
              "raw.githubusercontent.com",   # обновление кита читает VERSION с GitHub (1.124.0)
              "pypi.org",   # надстройки движка сверяют версию, которую поставит pip (1.138.0)
