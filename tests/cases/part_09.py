@@ -3446,3 +3446,16 @@ console.log(JSON.stringify({same, edited}));
     got = json.loads(cp.stdout.strip().splitlines()[-1])
     assert got["same"] == {"name": "X"}, got
     assert got["edited"] == {"name": "X", "conf_attachments": "none"}, got
+
+
+@test
+def test_web_connector_is_a_site_tree_and_the_registry_accepts_it(tmp: Path):
+    """Коннектор веба объявлен деревом `site`, а реестр знает этот вид (RFC 0019 §4.9)."""
+    manifest = json.loads((KIT / "connectors/web/connector.json").read_text(encoding="utf-8"))
+    assert manifest["kind"] == "site", manifest
+    assert manifest["mirror"] == {"default_path": "Sources/Web", "state": "update_log.md"}, manifest
+    assert [s["key"] for s in manifest["settings"]] == ["pages"], manifest
+
+    root = make_project(tmp)
+    out = run("sources_registry.py", cwd=root).stdout
+    assert "web — Веб-страницы" in out and "[site · artifacts" in out, out
