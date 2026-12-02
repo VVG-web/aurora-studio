@@ -7982,7 +7982,7 @@ function webScalarValue(v){
 function webBool(v, d = false){
   const s = webScalarValue(v).toLowerCase();
   if (!s) return d;
-  return ["true", "yes", "да", "1"].includes(s);
+  return ["true", "yes", "да", "1"].includes(s);   // данные движка: слова флага из конфига, не надпись
 }
 function webInt(v, d = 0){
   const s = String(v ?? "").trim();

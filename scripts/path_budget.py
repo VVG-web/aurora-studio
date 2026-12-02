@@ -514,14 +514,6 @@ def resources(root: str, text: str, cfg: dict) -> list:
                     "key": f"root:{page_id}", "id": page_id, "title": title, "cfg_line": line,
                     "where": ["atlassian", "confluence", "sync_roots", path[-2]],
                     "line": f"atlassian → confluence → sync_roots → строка {path[-2] + 1}"})
-    if "pages" in mirrors or "site" in mirrors:
-        flag = get("web", "assets")[0].lower()          # как у выгрузчика: включено, пока ключа нет; иное слово, кроме «да», — выключено
-        (mirrors.get("pages") or mirrors["site"]).extra["assets"] = not flag or flag in ("true", "yes", "да")
-        for path, (url, line) in cfg.items():
-            if path[:2] == ("web", "pages") and path[-1] == "url" and len(path) == 4 and isinstance(path[2], int):
-                (mirrors.get("pages") or mirrors["site"]).rows.append({
-                    "key": f"web:{url}", "id": url, "title": "", "cfg_line": line,
-                    "where": ["web", "pages", path[2]], "line": f"web → pages → строка {path[2] + 1}"})
     web_mirror = mirrors.get("site") or mirrors.get("pages")
     if web_mirror:
         flag = get("web", "assets")[0]                  # как у выгрузчика: включено, пока ключа нет; иное слово — выключено
