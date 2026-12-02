@@ -565,7 +565,7 @@ def test_path_check_reads_the_exporter_rules_without_running_the_script(tmp: Pat
     cp = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", errors="replace",
                         cwd=str(tmp), timeout=60)
     assert cp.stdout.split() == ["tree", "Sources/Confluence", "False"], (cp.stdout, cp.stderr[-300:])
-    for script, model in (("web_export.py", "pages"), ("jira_export.py", "issues")):
+    for script, model in (("web_export.py", "site"), ("jira_export.py", "issues")):
         assert pb.exporter(script)[1] == model, script
 
 
