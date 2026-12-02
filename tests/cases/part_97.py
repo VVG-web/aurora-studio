@@ -490,6 +490,13 @@ def test_web_plain_and_query_seeds_with_one_path_do_not_steal_each_other(tmp: Pa
             assert {row["seed_query_sha256"] for row in rows} == {"", qhash}, rows
         cache = json.loads((root / ".aurora/cache/web_seeds.json").read_text(encoding="utf-8"))
         assert set(cache.values()) == {seed}, cache
+        # Текст из `GET /api/config` (хеш только у seed с query) при сохранении
+        # не отдаёт простой записи чужой хеш и не теряет хеш seed.
+        shown = ck.AS.redact_config_text(cfg.read_text(encoding="utf-8"), key=key)
+        r = ck.Handler._write_config(None, str(root), shown)
+        assert r.get("ok"), r
+        rows = ck.AS.read_config(cfg)["web_page_rows"]
+        assert len(rows) == 2 and {row["seed_query_sha256"] for row in rows} == {"", qhash}, rows
     finally:
         restore()
 
@@ -539,6 +546,32 @@ def test_web_config_editor_clears_a_stale_seed_hash_when_the_url_changes(tmp: Pa
         assert r.get("ok"), r
         saved = cfg.read_text(encoding="utf-8")
         assert f"url: {new_url}" in saved and "seed_query_sha256: null" in saved, saved
+        assert ck.AS.read_config(cfg)["web_page_rows"][0]["seed_query_sha256"] == "", saved
+    finally:
+        restore()
+
+
+@test
+def test_web_config_editor_respects_an_explicit_null_seed_hash(tmp: Path):
+    """`seed_query_sha256: null` в тексте — это снятый query, а не забытое поле."""
+    restore = set_home(tmp / "home")
+    try:
+        ck = _ck()
+        root = make_project(tmp)
+        cfg = root / "aurora.config.yaml"
+        seed = "https://example.com/dir/doc?token=SECRET4"
+        redacted = "https://example.com/dir/doc"
+        r = _setup(ck, root, {"web_pages": [{"url": seed, "trusted": True}]})
+        assert r.get("ok"), r
+        key = ck.AS.load_web_query_key(root, create=False)
+        qhash = ck.AS.query_sha256(seed, key)
+        shown = ck.AS.redact_config_text(cfg.read_text(encoding="utf-8"), key=key)
+        assert qhash in shown, shown
+        edited = shown.replace(f"seed_query_sha256: {qhash}", "seed_query_sha256: null")
+        r = ck.Handler._write_config(None, str(root), edited)
+        assert r.get("ok"), r
+        saved = cfg.read_text(encoding="utf-8")
+        assert "seed_query_sha256: null" in saved and qhash not in saved, saved
         assert ck.AS.read_config(cfg)["web_page_rows"][0]["seed_query_sha256"] == "", saved
     finally:
         restore()
