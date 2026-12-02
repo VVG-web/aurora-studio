@@ -154,6 +154,11 @@ def test_web_sync_goes_on_when_a_page_name_does_not_fit(tmp: Path):
 
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path.startswith("/robots.txt"):
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             title = "Длинная" if self.path.startswith("/long") else "Короткая"
             data = f"<html><title>{title}</title><body><main><p>Текст.</p></main></body></html>".encode("utf-8")
             self.send_response(200)
@@ -170,12 +175,12 @@ def test_web_sync_goes_on_when_a_page_name_does_not_fit(tmp: Path):
     base = f"http://127.0.0.1:{srv.server_address[1]}"
     cwd = os.getcwd()
     os.chdir(tmp)
-    saved = {k: getattr(W, k) for k in ("config_text", "PAUSE", "ALLOW_PRIVATE", "slug")}
+    saved = {k: getattr(W, k) for k in ("config_text", "PAUSE", "ALLOW_PRIVATE", "portable_name")}
     W.config_text = lambda: (f"web:\n  allow_private: [127.0.0.1]\n  pages:\n    - url: {base}/long\n"
                              f"      trusted: true\n    - url: {base}/short\n      trusted: true\n")
     W.PAUSE = 0
-    real_slug = W.slug
-    W.slug = lambda url, title: LONG + ".md" if "/long" in url else real_slug(url, title)
+    real_name = W.portable_name
+    W.portable_name = lambda name, **kw: LONG if "long" in name else real_name(name, **kw)
     out = tmp / "Sources" / "Web"
     buf = io.StringIO()
     try:
@@ -190,11 +195,10 @@ def test_web_sync_goes_on_when_a_page_name_does_not_fit(tmp: Path):
     text = buf.getvalue()
     assert rc == 0, text
     assert len(W.PATH_LOST) == 1 and "Длинные пути: не записано файлов зеркала: 1" in text, text
-    assert "путь не помещается в эту систему, страница не сохранена" in text, text
-    saved_pages = [p for p in out.glob("*.md") if p.name not in ("update_log.md", "sync_state.md")]
-    assert len(saved_pages) == 1, [p.name for p in saved_pages]
-    state = (out / "update_log.md").read_text(encoding="utf-8")
-    assert "длинный путь" in state and "страниц: 1 " in text, (state, text)
+    assert "путь не помещается" in text, text
+    saved_pages = [p for p in out.rglob("index.md")]
+    assert len(saved_pages) == 1 and "/short/" in saved_pages[0].as_posix(), [p.as_posix() for p in saved_pages]
+    assert "/long" in text and "страниц: 1 " in text, text
 
 
 @test
@@ -401,6 +405,11 @@ def test_web_prune_keeps_the_old_copy_of_a_page_that_could_not_be_written(tmp: P
 
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path.startswith("/robots.txt"):
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             data = "<html><title>Длинная</title><body><main><p>Текст.</p></main></body></html>".encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -416,13 +425,15 @@ def test_web_prune_keeps_the_old_copy_of_a_page_that_could_not_be_written(tmp: P
     url = f"http://127.0.0.1:{srv.server_address[1]}/long"
     cwd = os.getcwd()
     os.chdir(tmp)
-    saved = {k: getattr(W, k) for k in ("config_text", "PAUSE", "ALLOW_PRIVATE", "slug")}
+    saved = {k: getattr(W, k) for k in ("config_text", "PAUSE", "ALLOW_PRIVATE", "portable_name")}
     W.config_text = lambda: f"web:\n  allow_private: [127.0.0.1]\n  pages:\n    - url: {url}\n      trusted: true\n"
     W.PAUSE = 0
-    W.slug = lambda u, title: LONG + ".md"
+    real_name = W.portable_name
+    W.portable_name = lambda name, **kw: LONG if "long" in name else real_name(name, **kw)
     out = tmp / "Sources" / "Web"
     out.mkdir(parents=True)
-    old = out / "старая-копия-1234abcd.md"
+    old = out / "127.0.0.1" / "старая-копия" / "index.md"
+    old.parent.mkdir(parents=True)
     old.write_text("прежний текст", encoding="utf-8")
     buf = io.StringIO()
     try:
