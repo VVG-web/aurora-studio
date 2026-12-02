@@ -1634,8 +1634,15 @@ def run_answers(target: Path, answers: dict) -> int:
                         continue
                     rendered = (yaml_str(extra_value) if isinstance(extra_value, str)
                                 else json.dumps(extra_value, ensure_ascii=False))
-                    row.setdefault("_extra", []).append(
-                        f"      {extra_key}: {rendered}")
+                    line = f"      {extra_key}: {rendered}"
+                    extras = row.setdefault("_extra", [])
+                    pattern = re.compile(rf"^\s*{re.escape(str(extra_key))}\s*:")
+                    for index, old_line in enumerate(extras):
+                        if pattern.match(old_line):
+                            extras[index] = line
+                            break
+                    else:
+                        extras.append(line)
             rows.append(row)
         c["web_page_rows"] = rows
         c["web_pages"] = [(redact_url(row["url"]) or row["url"], row["trusted"]) for row in rows]
