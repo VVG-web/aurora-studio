@@ -1084,12 +1084,25 @@ def _rewrite_web_row(row_lines: list, key: bytes | None, add_hashes: bool,
     redacted = _redacted_url(url) if url else ""
     if url and add_hashes and key is not None and _url_parts(url):
         qhash = query_sha256(url, key)
-    if not qhash and add_hashes and hash_hints is not None:
-        pending = hash_hints.get(redacted) or []
-        qhash = pending.pop(0) if pending else ""
-
     has_seed_line = any(re.match(r"^\s*(?:-\s+)?seed_query_sha256\s*:", line)
                         for line in row_lines)
+    seed_value = ""
+    for line in row_lines:
+        if re.match(r"^\s*(?:-\s+)?seed_query_sha256\s*:", line):
+            seed_value = _line_value(line.rstrip("\r\n"), "seed_query_sha256")
+            break
+    explicit_hash = _qhash(seed_value)
+    # Подсказку из старого конфига берём только когда строки хеша нет: явный
+    # `null` в тексте — это снятый query, и возвращать старый хеш нельзя.
+    if not qhash and add_hashes and hash_hints is not None and not has_seed_line:
+        pending = hash_hints.get(redacted) or []
+        qhash = pending.pop(0) if pending else ""
+    # Текст мог прийти уже редактированным, с готовым хешем, а ключа под рукой
+    # может не быть: тогда сохраняем проверенный хеш, а не обнуляем его. Если
+    # старый конфиг знает этот URL, хеш относится к нему; у нового URL он чужой.
+    if not qhash and add_hashes and explicit_hash \
+            and (hash_hints is None or redacted in hash_hints):
+        qhash = explicit_hash
     out, done_hash, key_indent = [], False, 6
     for line in row_lines:
         raw, nl = line.rstrip("\r\n"), line[len(line.rstrip("\r\n")):]
@@ -1191,11 +1204,18 @@ def prepare_config_text(project, text: str) -> str:
     # Панель присылает редактированный URL без query и без хеша. Если старый
     # конфиг знал `seed_query_sha256`, возвращаем его на место: иначе первое
     # сохранение текста конфига разорвало бы связь с уже перенесённым в кэш seed.
+    # Пустой хеш тоже занимает место в очереди: у двух записей с одним путём
+    # (простая и с query) он не даёт простой записи забрать чужой хеш.
+    explicit = {_qhash(raw["values"].get("seed_query_sha256"))
+                for raw in parse_web_rows(text)}
+    explicit.discard("")
     hints = {}
     for row in read_config_text(old, key=key).get("web_page_rows", []):
         qhash = str(row.get("seed_query_sha256") or "").strip()
-        if row.get("url") and qhash:
-            hints.setdefault(row["url"], []).append(qhash)
+        if row.get("url"):
+            hints.setdefault(row["url"], []).append(_qhash(qhash))
+    for pending in hints.values():
+        pending[:] = [qhash for qhash in pending if not qhash or qhash not in explicit]
     return _rewrite_web_text(text, key=key, add_hashes=True, drop_robots=True,
                              hash_hints=hints)
 
