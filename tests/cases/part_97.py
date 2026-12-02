@@ -375,6 +375,17 @@ def test_web_old_schema_round_trip_redacts_and_keeps_unknown_keys(tmp: Path):
 
 
 @test
+def test_web_old_schema_max_pages_zero_means_one_page(tmp: Path):
+    """Старый `max_pages: 0` (и отрицательное) значил одну страницу, а не ноль ссылок."""
+    ck = _ck()
+    for raw in ("0", "-5"):
+        text = ("web:\n  depth: 2\n  max_pages: " + raw +
+                "\n  pages:\n    - url: https://a.example/x\n      trusted: true\n")
+        row = ck.AS.read_web_settings(text)["web_page_rows"][0]
+        assert row["width"] == 1 and row["max_pages"] == 1, (raw, row)
+
+
+@test
 def test_web_setup_keeps_two_seeds_with_the_same_redacted_url_apart(tmp: Path):
     """Два seed с одним путём и разным query — две записи и два ключа кэша, не одна."""
     restore = set_home(tmp / "home")
