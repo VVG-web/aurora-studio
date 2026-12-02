@@ -1083,10 +1083,13 @@ def _rewrite_web_row(row_lines: list, key: bytes | None, add_hashes: bool,
         if m and m.group(2) == "seed_query_sha256":
             if qhash:
                 out.append(f"{raw[:m.start(2)]}seed_query_sha256: {qhash}{nl}")
-                done_hash = True
+            elif add_hashes:
+                # При сохранении из редактора URL мог смениться: старый хеш от
+                # прежнего seed к нему не относится и только путал бы синк.
+                out.append(f"{raw[:m.start(2)]}seed_query_sha256: null{nl}")
             else:
                 out.append(line)
-                done_hash = True
+            done_hash = True
             continue
         out.append(line)
         if m and m.group(2) == "trusted" and not done_hash and qhash and not has_seed_line:
