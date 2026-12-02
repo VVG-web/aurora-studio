@@ -443,6 +443,32 @@ def test_web_config_editor_round_trip_keeps_the_seed_hash(tmp: Path):
 
 
 @test
+def test_web_config_editor_clears_a_stale_seed_hash_when_the_url_changes(tmp: Path):
+    """Смена адреса в редакторе снимает хеш прежнего seed: он к новому URL не относится."""
+    restore = set_home(tmp / "home")
+    try:
+        ck = _ck()
+        root = make_project(tmp)
+        cfg = root / "aurora.config.yaml"
+        old_url = "https://example.com/dir/doc"
+        new_url = "https://example.com/dir/other"
+        r = _setup(ck, root, {"web_pages": [{"url": old_url + "?token=SECRET",
+                                            "trusted": True}]})
+        assert r.get("ok"), r
+        shown = ck.Handler._write_config(
+            None, str(root), ck.AS.redact_config_text(cfg.read_text(encoding="utf-8")))
+        assert shown.get("ok"), shown
+        text = ck.AS.redact_config_text(cfg.read_text(encoding="utf-8")).replace(old_url, new_url)
+        r = ck.Handler._write_config(None, str(root), text)
+        assert r.get("ok"), r
+        saved = cfg.read_text(encoding="utf-8")
+        assert f"url: {new_url}" in saved and "seed_query_sha256: null" in saved, saved
+        assert ck.AS.read_config(cfg)["web_page_rows"][0]["seed_query_sha256"] == "", saved
+    finally:
+        restore()
+
+
+@test
 def test_web_redaction_drops_query_and_fragment_from_a_malformed_url(tmp: Path):
     """Даже неразбираемый адрес не отдаёт наружу query, fragment или userinfo."""
     ck = _ck()
