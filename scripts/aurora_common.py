@@ -1485,11 +1485,19 @@ def head_scalar(head: str, key: str):
 # Значения `source_kind`, которыми писатель веб-зеркала помечает свои файлы: только он пишет
 # в шапку поле `trusted` (галочка на каждую ссылку). У Confluence и Jira такого поля нет.
 WEB_SOURCE_KINDS = ("web", "web-document")
+# Значения флага, которые движок считает истиной. Это данные разбора, а не надпись
+# интерфейса: «да» — допустимое слово конфига, и переводчику его переводить не нужно.
+TRUE_WORDS = ("true", "yes", "да")  # данные движка: значения флага, а не надпись
 
 
 # Поля, которые пишут только зеркала Confluence (`page_id`) и Jira (`key`) — в шапке веб-зеркала
 # их не бывает, и рядом с отметкой веб-зеркала они значат подделку.
 FOREIGN_MIRROR_KEYS = ("page_id", "key")
+
+
+def truthy(value) -> bool:
+    """Значение флага → bool: `true`, `yes` и `да` истинны, остальное ложно."""
+    return str(value if value is not None else "").strip().strip("\"'").lower() in TRUE_WORDS
 
 
 def head_kinds(pairs: list) -> list:
@@ -1525,7 +1533,7 @@ def head_trust(head: str):
     words = vals[0].split()
     if not words:
         return None
-    return words[0].strip("\"'").lower() in ("true", "yes", "да")
+    return truthy(words[0])
 
 
 def head_odd(head: str) -> list:
@@ -3813,7 +3821,7 @@ def sync_roots(text: str) -> list:
             f = re.search(rf"^\s*{key}\s*:\s*(.*?)\s*$", item, re.M)
             if f:
                 row[key] = f.group(1).strip().strip("\"'")
-        row["trusted"] = str(row["trusted"]).lower() in ("true", "yes", "да")
+        row["trusted"] = truthy(row["trusted"])
         if row["page_id"]:
             out.append(row)
     return out
