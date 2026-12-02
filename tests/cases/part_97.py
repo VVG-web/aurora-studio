@@ -440,3 +440,14 @@ def test_web_config_editor_round_trip_keeps_the_seed_hash(tmp: Path):
         assert after.count("seed_query_sha256:") == 1 and qhash in after, after
     finally:
         restore()
+
+
+@test
+def test_web_redaction_drops_query_and_fragment_from_a_malformed_url(tmp: Path):
+    """Даже неразбираемый адрес не отдаёт наружу query, fragment или userinfo."""
+    ck = _ck()
+    text = ("web:\n  pages:\n"
+            "    - url: not a url?token=SECRET#frag\n      trusted: true\n")
+    shown = ck.AS.redact_config_text(text)
+    assert "SECRET" not in shown and "frag" not in shown, shown
+    assert ck.AS._redacted_url("https://user:pw@example.com/x?token=S") == ""
