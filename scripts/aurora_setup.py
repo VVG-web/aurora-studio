@@ -127,7 +127,9 @@ def _redacted_url(url: str) -> str:
     redacted = redact_url(url)
     if redacted:
         return redacted
-    raw = str(url or "").strip().split("?", 1)[0]
+    # Даже неразбираемый адрес не должен отдавать query или fragment: в них
+    # чаще всего и лежит секрет. Остаётся только то, что стоит до `?`/`#`.
+    raw = str(url or "").strip().split("?", 1)[0].split("#", 1)[0]
     return "" if "@" in raw else raw
 
 
