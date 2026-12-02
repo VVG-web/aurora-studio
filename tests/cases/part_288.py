@@ -13,9 +13,8 @@ import json
 import os
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
 
-from harness import SCRIPTS, test  # noqa: F401
+from harness import SCRIPTS, test
 
 
 def _w():
@@ -26,7 +25,7 @@ def _w():
 
 def _html(title: str, body: str) -> bytes:
     return (f"<html><head><title>{title}</title></head><body><main>{body}</main>"
-            "</body></html>").encode("utf-8")
+            "</body></html>").encode()
 
 
 def _page_links(*hrefs: str, text: str = "Текст страницы достаточно длинный.") -> bytes:
