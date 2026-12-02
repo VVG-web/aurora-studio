@@ -231,6 +231,7 @@ def test_web_seed_without_query_keeps_null_hash_and_survives_repeat_save(tmp: Pa
         assert "seed_query_sha256: null" in text, text
         row = ck.AS.read_config(cfg)["web_page_rows"][0]
         assert row["url"] == "https://b.example/plain" and not row["seed_query_sha256"], row
+        assert row["depth"] == 2 and row["width"] == 3, row
         assert ck.config_values(text)["web_pages"][0]["seed_query_sha256"] is None
         r = _setup(ck, root, {"web_pages": [{"url": "https://b.example/plain", "trusted": True}]})
         assert r.get("ok"), r
