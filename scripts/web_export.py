@@ -931,6 +931,14 @@ class Lock:
 
 # ---------------------------------------------------------------- дерево и транзакция
 
+def _stored_kind(src: str, dst: str) -> str:
+    """`link`, если байты общие (один inode), иначе `copy`: манифест не должен врать."""
+    try:
+        return "link" if os.path.samefile(src, dst) else "copy"
+    except OSError:
+        return "copy"
+
+
 def _atomic_write(root: str, rel: str, data, binary: bool = False) -> bool:
     """temp+`os.replace` внутри `root`; перед create/replace — `real_inside`."""
     full = real_inside(root, rel)
@@ -1715,7 +1723,7 @@ class TreeRun:
                         except OSError:
                             shutil.copy2(src, dst)
                     ent = dict(owner["entry"])
-                    ent["stored"] = "link"
+                    ent["stored"] = _stored_kind(src, dst)
                     ent["owner_page"] = owner["page"]
                     manifest["assets"][name] = ent
                     return name, ent, ""
@@ -1745,8 +1753,7 @@ class TreeRun:
                 except OSError:
                     pass
                 ent = dict(old_ent)
-                ent.update(stored="link" if os.path.normcase(src) != os.path.normcase(dst)
-                           else "copy", owner_page=rec["id"])
+                ent.update(stored=_stored_kind(src, dst), owner_page=rec["id"])
                 manifest["assets"][old_name] = ent
                 self.asset_seen[red] = {"name": old_name, "dir": old_dir,
                                         "page": rec["id"], "entry": dict(ent)}
