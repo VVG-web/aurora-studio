@@ -366,10 +366,9 @@ def config_items(text: str) -> dict:
 # ------------------------------------------------------------------ что и как ложится на диск
 
 # Сколько места нужно под самый короткий файл источника: меньше — не поместится ничего.
-MIN_TAIL = {"tree": 14, "wiki": 14, "pages": 14, "site": 19, "issues": 8, "board": 8, "kb": 12,
-            "free": 12}
+MIN_TAIL = {"site": 19, "tree": 14, "wiki": 14, "pages": 14, "issues": 8, "board": 8, "kb": 12, "free": 12}
 JIRA_KEY_MAX = 10 + 1 + 7       # ключ проекта до 10 знаков, номер задачи до 7 цифр
-WEB_STEM = 60                   # основа имени вложения сайта (`web_export.asset_name`), 60 знаков
+WEB_STEM = 60                   # основа имени вложения сайта (`web_export.asset_name`)
 SITE_SLUG = 80                  # имя папки страницы сайта (RFC §3.3), 80 знаков
 SITE_PAGE = "index.md"
 WEB_FILES = "_files"            # `web_export.ASSET_DIR`
@@ -479,9 +478,7 @@ def resources(root: str, text: str, cfg: dict) -> list:
     seen: dict = {}
     for n, it in enumerate(inst):
         module, model = exporter(it.get("script") or "")
-        # `site` — не догадка по имени скрипта: контракт дерева задаёт манифест. Старое
-        # плоское зеркало (`web_export.PATH_MODEL = pages`) живёт до миграции и считается как pages.
-        kind = "site" if it.get("kind") == "site" else (model or it.get("kind") or "free")
+        kind = model or it.get("kind") or "free"
         if not it.get("path"):
             continue
         if declared and n < len(order):
@@ -517,6 +514,14 @@ def resources(root: str, text: str, cfg: dict) -> list:
                     "key": f"root:{page_id}", "id": page_id, "title": title, "cfg_line": line,
                     "where": ["atlassian", "confluence", "sync_roots", path[-2]],
                     "line": f"atlassian → confluence → sync_roots → строка {path[-2] + 1}"})
+    if "pages" in mirrors or "site" in mirrors:
+        flag = get("web", "assets")[0].lower()          # как у выгрузчика: включено, пока ключа нет; иное слово, кроме «да», — выключено
+        (mirrors.get("pages") or mirrors["site"]).extra["assets"] = not flag or flag in ("true", "yes", "да")
+        for path, (url, line) in cfg.items():
+            if path[:2] == ("web", "pages") and path[-1] == "url" and len(path) == 4 and isinstance(path[2], int):
+                (mirrors.get("pages") or mirrors["site"]).rows.append({
+                    "key": f"web:{url}", "id": url, "title": "", "cfg_line": line,
+                    "where": ["web", "pages", path[2]], "line": f"web → pages → строка {path[2] + 1}"})
     web_mirror = mirrors.get("site") or mirrors.get("pages")
     if web_mirror:
         flag = get("web", "assets")[0].lower()          # как у выгрузчика: включено, пока ключа нет; иное слово, кроме «да», — выключено
@@ -733,38 +738,31 @@ def _risks(res: Res, system: str, models: dict, base: int, tallies: list, rel: s
     if res.kind in ("pages", "site") and res.rows:
         out = []
         for row in res.rows:
-            worst = max([base + 1 + measure(system, n) for n in web_names(row["id"])] or [0])
+            if res.kind == "site":
+                # Дерево site: depth N — N+1 папок по 80 знаков и index.md. Плоский pages и
+                # старый конфиг без depth получают один уровень — сам seed.
+                levels = int(row.get("depth") or 0) + 1
+                worst = base + 1 + measure(system, "/".join(["я" * SITE_SLUG] * levels + [SITE_PAGE]))
+            else:
+                worst = max([base + 1 + measure(system, n) for n in web_names(row["id"])] or [0])
             if worst > lim["path"]:
                 out.append(_find(_Owner(res, row), system, models, kind="path", level="risk", length=worst,
                                  limit=lim["path"], extra={"effect": "page"}))
-        if out:
+        if out and res.kind != "site":
             return out
         if res.extra.get("assets", True):
             depth = max([int(r.get("depth") or 0) for r in res.rows] or [0])
-            folders = "".join("/" + "я" * WEB_STEM for _ in range(depth))
-            worst = base + measure(system, folders) + 1 + len(WEB_FILES) + 1 + measure(
-                system, "я" * WEB_STEM + "-" + "0" * 8 + ".docx")
+            asset = "я" * WEB_STEM + "-" + "0" * 8 + ".docx"
+            if res.kind == "site":
+                # Вложения дерева лежат внутри папки страницы: `<page>/_files/<stem>-<hash8>.<ext>`.
+                folder = "/".join(["я" * SITE_SLUG] * (depth + 1))
+                worst = base + 1 + measure(system, folder + "/" + WEB_FILES + "/" + asset)
+            else:
+                folders = "".join("/" + "я" * WEB_STEM for _ in range(depth))
+                worst = base + measure(system, folders) + 1 + len(WEB_FILES) + 1 + measure(system, asset)
             if worst > lim["path"]:
-                return [_find(owner, system, models, kind="path", level="risk", length=worst, limit=lim["path"],
-                              extra={"effect": "assets"})]
-    if res.kind == "site" and res.rows:
-        # Depth N — N+1 папок: seed лежит в своей, ребёнок — внутри неё. Имя папки по §3.3
-        # до 80 знаков; худший случай и есть 80. Вложение — `page/_files/<stem>-<hash8>.<ext>`.
-        out = []
-        for row in res.rows:
-            levels = int(row.get("depth", 0) or 0) + 1
-            folder = "/".join(["я" * SITE_SLUG] * levels)
-            worst = base + 1 + measure(system, folder + "/" + SITE_PAGE)
-            if worst > lim["path"]:
-                out.append(_find(_Owner(res, row), system, models, kind="path", level="risk", length=worst,
-                                 limit=lim["path"], extra={"effect": "page"}))
-                continue
-            if res.extra.get("assets", True):
-                asset = f"{folder}/{WEB_FILES}/" + "я" * WEB_STEM + "-00000000.docx"
-                worst = base + 1 + measure(system, asset)
-                if worst > lim["path"]:
-                    out.append(_find(_Owner(res, row), system, models, kind="path", level="risk",
-                                     length=worst, limit=lim["path"], extra={"effect": "assets"}))
+                out.append(_find(owner, system, models, kind="path", level="risk", length=worst,
+                                 limit=lim["path"], extra={"effect": "assets"}))
         if out:
             return out
     return []
