@@ -475,9 +475,12 @@ def read_web_settings(text: str, key: bytes | None = None) -> dict:
     legacy = schema == ""
     # Прежний движок читал отсутствующие depth/max_pages как 1 и 60. Без этих
     # умолчаний старое зеркало после сохранения формы молча перестало бы
-    # ходить по ссылкам (width: 0); явный ноль остаётся нулём.
+    # ходить по ссылкам (width: 0).
     old_depth = _int_or(globals_.get("depth"), 1) if legacy else 0
-    old_pages = _int_or(globals_.get("max_pages"), 60) if legacy else 0
+    # Старый выгрузчик читал `max_pages` как `max(1, …)`: ноль означал одну
+    # страницу, а не «ссылки не открывать». Переносим это же значение, иначе
+    # после сохранения формы зеркало молча перестало бы брать хотя бы seed.
+    old_pages = max(1, _int_or(globals_.get("max_pages"), 60)) if legacy else 0
     # `feed` и `other_domains` были глобальными в старой схеме; в схеме 2 это
     # свойства записи (`feed`) и значение `domain: any`. Оставшийся в схеме 2
     # глобальный ключ не должен менять все страницы молча.
