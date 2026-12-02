@@ -619,11 +619,23 @@
    "calls": 2,
    "git": "none"
   },
+  "scripts/aurora_setup.py:load_web_query_key": {
+   "kind": "other",
+   "reason": "ключ HMAC для seed-запросов веб-источников (.aurora/state/web_query.key): секрет машины, не карточка",
+   "calls": 1,
+   "git": "local"
+  },
   "scripts/aurora_setup.py:reconcile_sync_skills": {
    "kind": "other",
    "reason": "конфиг и навыки проекта: файлы вне базы знаний",
    "calls": 1,
    "git": "none"
+  },
+  "scripts/aurora_setup.py:save_web_seed_cache": {
+   "kind": "other",
+   "reason": "кэш полных seed-URL веб-источников (.aurora/cache/web_seeds.json): локальный секрет, не карточка",
+   "calls": 1,
+   "git": "local"
   },
   "scripts/aurora_setup.py:write_config": {
    "kind": "other",
