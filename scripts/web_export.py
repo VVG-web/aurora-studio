@@ -991,6 +991,27 @@ class _DiskLimit(Stop):
         super().__init__("disk-budget")
 
 
+def _stage_isolated(path):
+    # Обычный каталог без Git не участвует в Git-обмене. В рабочем дереве
+    # требуем игнорирование именно всего каталога, не одного пробного файла.
+    parent = path
+    while not os.path.lexists(os.path.join(parent, ".git")):
+        upper = os.path.dirname(parent)
+        if parent == upper:
+            return True
+        parent = upper
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        result = subprocess.run(
+            ["git", "-C", parent, "check-ignore", "-q", "--no-index", "--",
+             os.path.relpath(path, parent).replace(os.sep, "/") + "/"],
+            env=env, capture_output=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def _publication_path(root, rel):
     path = real_inside(root, rel)
     literal = os.path.join(root, rel)
@@ -1007,6 +1028,7 @@ class _DiskUsage:
         self.paths = {}
         self.counts = {}
         self.bytes = {}
+        self.root_ignored = None
 
     def _change(self, scope, inode, size, delta):
         key = scope, inode
@@ -1073,6 +1095,10 @@ class _PageStage:
     def _path(self, name):
         if self.temp is None:
             self.temp = tempfile.mkdtemp(prefix=".web-stage-", dir=self.root)
+            if self.usage.root_ignored is None:
+                self.usage.root_ignored = _stage_isolated(self.root)
+            if not self.usage.root_ignored and not _stage_isolated(self.temp):
+                raise _UnsafePublicationPath("web staging directory is not Git-isolated")
             if os.name == "nt":
                 user = os.environ.get("USERNAME")
                 if not user or subprocess.run(
@@ -1118,6 +1144,9 @@ class _PageStage:
 
     def publish(self, files):
         """Резерв всех затронутых файлов до первой опубликованной замены."""
+        incomplete = files[0][1]
+        undo_header = self._path("undo-header")
+        os.link(incomplete, undo_header)
         backups = {}
         for rel, _ in files:
             if rel in backups:
@@ -1129,33 +1158,46 @@ class _PageStage:
                 os.link(dst, backup)
             backups[rel] = backup
         changed = []
+        self.keep = True
         try:
             for rel, src in files:
                 dst = _publication_path(self.root, rel)
                 src = _publication_path(self.root, os.path.relpath(src, self.root))
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
-                os.replace(src, dst)
                 changed.append(rel)
-        except (OSError, KeyboardInterrupt):
-            rollback_disk_full = None
-            for rel in dict.fromkeys(reversed(changed)):
-                try:
-                    dst = _publication_path(self.root, rel)
-                    backup = backups[rel]
-                    if backup:
-                        os.replace(_publication_path(self.root, os.path.relpath(backup, self.root)), dst)
-                    else:
-                        os.unlink(dst)
-                except OSError as exc:
-                    self.keep = True
-                    if _disk_full(exc):
-                        rollback_disk_full = exc
-            if rollback_disk_full:
-                raise rollback_disk_full
+                os.replace(src, dst)
+            self.keep = False
+        except (OSError, KeyboardInterrupt) as original:
+            self.keep = True
+            # Откат включает даже замену, успевшую выполниться до исключения.
+            # Прежний complete возвращаем последним.
+            try:
+                self._restore(files, changed, backups, undo_header)
+            except OSError as exc:
+                if _disk_full(exc) and not isinstance(original, KeyboardInterrupt):
+                    raise
+            else:
+                self.keep = False
             raise
         for rel in backups:
             dst = _publication_path(self.root, rel)
             self.usage.record(dst, (self.seed,))
+
+    def _restore(self, files, changed, backups, undo_header):
+        index, final = files[-1]
+        if changed.count(index) == 2 and not os.path.lexists(final):
+            src = _publication_path(self.root, os.path.relpath(undo_header, self.root))
+            os.replace(src, _publication_path(self.root, index))
+        for rel in sorted(dict.fromkeys(reversed(changed)), key=lambda rel: rel == index):
+            dst = _publication_path(self.root, rel)
+            backup = backups[rel]
+            if backup:
+                os.replace(_publication_path(self.root, os.path.relpath(backup, self.root)), dst)
+            else:
+                try:
+                    os.unlink(dst)
+                except FileNotFoundError:
+                    pass
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -1480,7 +1522,8 @@ class TreeRun:
             man = load_manifest(out, d)
             for name, ent in (man.get("assets") or {}).items():
                 u = (ent or {}).get("url") or ""
-                if u and os.path.isfile(os.path.join(out, d, ASSET_DIR, name)):
+                if (u and (not d or not (ent.get("shared") or ent.get("stored") == "shared"))
+                        and os.path.isfile(os.path.join(out, d, ASSET_DIR, name))):
                     self.asset_index.setdefault(u, (d, name, ent))
         by_id = {k: v for k, v in self.tree.items() if not k.startswith("path:")}
         old = old_flat_layout(out)
@@ -1497,7 +1540,9 @@ class TreeRun:
         print(f"# Веб-страницы — выгрузка\n\nАдресов в списке: **{len(pages)}** · "
               f"схема: **{self.opt['schema']}** · вложения: "
               f"**{'скачиваем' if self.opt['assets'] else 'нет'}**\n")
-        cursor = 0 if _VERIFY else load_cursor()
+        cursor, interrupted = (0, False) if _VERIFY else _cursor_state()
+        if interrupted:
+            print("web_export: повтор незавершённого прогона")
         n = len(pages)
         cycle = False
         try:
@@ -1517,7 +1562,6 @@ class TreeRun:
         except Stop as e:
             self.stop = e.reason
         except KeyboardInterrupt:
-            self.stop = "interrupted"
             return 130
         self.seed_cycle_complete = cycle and not self.stop and not self.publication_failed
         if cycle:
@@ -1800,6 +1844,13 @@ class TreeRun:
         stage = _PageStage(root, self.disk, (rec["seed"], rec["seed_query_sha256"]), self.budget)
         try:
             rec2, saved_entries = self._prepare_page(stage, rec, body, assets, idx_rel)
+        except KeyboardInterrupt:
+            try:
+                stage.close()
+            except OSError:
+                print("web_export: прерванная подготовка не очищена")
+            stage.keep = True  # Не повторять уборку в finally и не потерять RC 130.
+            raise
         except OSError as exc:
             if _disk_full(exc):
                 raise
@@ -1815,6 +1866,7 @@ class TreeRun:
             self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
                                    rec["parent_id"], "error"))
             why = (f"откат не завершён, резерв оставлен в {stage.temp}" if stage.keep
+                   else str(exc) if isinstance(exc, _UnsafePublicationPath)
                    else "комплект не опубликован")
             print(f"  ✗ {rec['url']} — {why}")
             return False
@@ -1991,8 +2043,10 @@ class TreeRun:
             raise OSError("invalid attachment name")
         rel = f"{rec['dir']}/{ASSET_DIR}/{name}"
         dst = _publication_path(stage.root, rel)
-        if os.path.lexists(dst) and name not in rec["_previous"]:
-            raise OSError("untracked attachment path")
+        previous = rec["_previous"].get(name)
+        if os.path.lexists(dst) and (previous is None or previous.get("shared")
+                                       or previous.get("stored") == "shared"):
+            raise _UnsafePublicationPath("untracked attachment path")
         return rel, dst
 
     def _reuse_asset(self, rec, old_dir, name, old_ent):
@@ -2935,6 +2989,7 @@ def share_assets(root: str) -> int:
     обновление одной страницы не рвало ссылку другой. Проход идёт после обхода,
     когда владельцы уже известны.
     """
+    root = os.path.realpath(root)
     pages = _page_dirs(root)
     if not pages:
         return 0
@@ -2954,41 +3009,48 @@ def share_assets(root: str) -> int:
     root_man["shared"] = True
     moved = 0
     for url, rows in sorted(shared.items()):
-        first_dir, first_name, first_ent = rows[0]
-        src = os.path.join(root, first_dir, ASSET_DIR, first_name)
+        local = [(d, n, asset) for d, n, asset in rows
+                 if not asset.get("shared") and asset.get("stored") != "shared"]
+        if not local:
+            continue
+        first_dir, first_name, first_ent = local[0]
+        try:
+            src = _publication_path(root, os.path.join(first_dir, ASSET_DIR, first_name))
+        except _UnsafePublicationPath:
+            continue
         if not os.path.isfile(src):
             continue
         sha = first_ent.get("sha256") or _sha256_file(src)
         name = first_name
+        known = root_man["assets"]
         dst = os.path.join(root, ASSET_DIR, name)
-        if os.path.isfile(dst) and _sha256_file(dst) != sha:
+        if os.path.lexists(dst) and (known.get(name, {}).get("url") != url or _sha256_file(dst) != sha):
             base, ext = os.path.splitext(first_name)
             name = f"{base}-{sha[:8]}{ext}"
             dst = os.path.join(root, ASSET_DIR, name)
         try:
+            dst = _publication_path(root, os.path.join(ASSET_DIR, name))
+            if os.path.lexists(dst) and known.get(name, {}).get("url") != url:
+                continue
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             if os.path.normcase(src) != os.path.normcase(dst):
-                if os.path.exists(dst):
-                    try:
-                        os.link(dst, dst + ".keep")
-                        os.replace(src, dst)
-                        os.remove(dst + ".keep")
-                    except OSError:
-                        shutil.copy2(src, dst)
-                else:
-                    os.replace(src, dst)
-        except OSError:
+                # Rename не создаёт второй inode и не требует бюджета для копии.
+                os.replace(src, dst)
+        except OSError as exc:
+            if _disk_full(exc):
+                raise
             continue
         ent = dict(first_ent)
         ent.update(stored="shared", owner_page=None, shared=True, sha256=sha, name=name)
         root_man.setdefault("assets", {})[name] = ent
         moved += 1
-        for page_dir, old_name, old_ent in rows:
+        for page_dir, old_name, old_ent in local:
             page_dir_abs = os.path.join(root, page_dir)
-            old = os.path.join(page_dir_abs, ASSET_DIR, old_name)
-            if os.path.normcase(old) != os.path.normcase(dst) and os.path.exists(old):
+            if not old_ent.get("shared") and old_ent.get("stored") != "shared":
                 try:
-                    os.remove(old)
+                    old = _publication_path(root, os.path.join(page_dir, ASSET_DIR, old_name))
+                    if os.path.normcase(old) != os.path.normcase(dst):
+                        os.remove(old)
                 except OSError:
                     pass
             man = manifests[page_dir]
@@ -3093,6 +3155,11 @@ def _run_impl(a) -> int:
         print(f"web_export: lock — другой прогон держит {LOCK_FILE}")
         return 2
     try:
+        if a.apply and os.path.isdir(a.out) and any(
+            name.startswith(".web-stage-") for name in os.listdir(a.out)
+        ):
+            print("web_export: незавершённая публикация, требуется восстановление резерва")
+            return 2
         key = load_query_key(create=bool(a.apply and not _VERIFY))
         seeds = load_seeds()
         env = read_env()
@@ -3107,7 +3174,15 @@ def _run_impl(a) -> int:
             opt["run"]["max_pages"] = 25
             opt["run"]["max_assets"] = min(opt["run"]["max_assets"] or 5000, 5000)
         rc = run.run()
-        postprocess = a.apply and not _VERIFY and run.stop != "disk-budget" and not run.publication_failed
+        if rc == 130:
+            if a.apply and not _VERIFY:
+                if not save_cursor((load_cursor() + run.attempted) % len(opt["pages"]), interrupted=True):
+                    print("web_export: не удалось сохранить курсор прерванного прогона")
+            print("web_export: прервано (SIGINT)")
+            return 130
+        if run.publication_failed:
+            return 2
+        postprocess = a.apply and not _VERIFY and run.stop != "disk-budget"
         if run.learn and run.tried:
             stored = remember_hosts("WEB", run.answered) if run.answered else None
             print(bind_report(run.tried, run.answered, stored,
@@ -3148,7 +3223,7 @@ def _run_impl(a) -> int:
         if a.prune and not _VERIFY:
             if PATH_LOST:
                 print(f"\nНе убираю: страниц не записано из-за длины пути ({len(PATH_LOST)})")
-            elif not run.seed_cycle_complete and (run.stop or run.publication_failed):
+            elif not run.seed_cycle_complete and run.stop:
                 print("\n--prune не выполняется: цикл seed не завершён (Stop)")
             else:
                 prc = _prune_site(mirror, run, a.apply)
@@ -3164,6 +3239,9 @@ def _run_impl(a) -> int:
         _RUN_STATS["pages"] = run.rows and len(run.rows)
         _RUN_STATS["attachments"] = run.files_total
         return 0 if rc == 0 or run.stop else rc
+    except KeyboardInterrupt:
+        print("web_export: прервано (SIGINT)")
+        return 130
     except OSError as exc:
         if not _disk_full(exc):
             raise
@@ -3432,24 +3510,36 @@ def _ext_for_type(ctype):
     return table.get(ctype, "")
 
 
-def load_cursor():
+def _cursor_state():
     try:
         with open(os.path.join(STATE_DIR, "web_cursor.json"), encoding="utf-8") as f:
             data = json.load(f)
-        return max(0, int(data.get("next_seed", 0)))
-    except (OSError, ValueError, TypeError):
-        return 0
+        return max(0, int(data.get("next_seed", 0))), data.get("interrupted") is True
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0, False
 
 
-def save_cursor(idx):
+def load_cursor():
+    return _cursor_state()[0]
+
+
+def save_cursor(idx, *, interrupted=False):
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
         tmp = os.path.join(STATE_DIR, "web_cursor.json.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"next_seed": int(idx)}, f)
+            data = {"next_seed": int(idx)}
+            if interrupted:
+                data["interrupted"] = True
+            json.dump(data, f)
         os.replace(tmp, os.path.join(STATE_DIR, "web_cursor.json"))
+        return True
     except OSError:
-        pass
+        try:
+            os.unlink(os.path.join(STATE_DIR, "web_cursor.json.tmp"))
+        except OSError:
+            pass
+        return False
 
 if __name__ == "__main__":
     from sources_core import run_main
