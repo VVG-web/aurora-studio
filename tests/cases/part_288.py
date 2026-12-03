@@ -7,12 +7,15 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+from email.message import Message
 import importlib
 import io
 import json
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 from harness import SCRIPTS, test
 
@@ -92,6 +95,154 @@ def _cfg(depth: int, width: int, *, url: str = "https://site.example/",
 
 def _indexes(out: Path) -> list:
     return sorted(p for p in out.rglob("index.md") if "_files" not in p.parts)
+
+
+def _disk_fixture(tmp):
+    seed = "https://site.example/"
+    cfg = _cfg(0, 0)
+    rc, out, text = _run(tmp, cfg, {seed: _page_links("/old.jpg"), seed + "old.jpg": b"old"})
+    assert rc == 0, text
+    index, = _indexes(out)
+    (index.parent / "foreign.txt").write_bytes(b"foreign")
+    return seed, cfg, index.parent
+
+
+def _bundle(folder):
+    return {p.relative_to(folder): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+def _check_web_disk_stop(tmp, *, source):
+    W = _w()
+    seed, _, folder = _disk_fixture(tmp / "measure")
+    before = _bundle(folder)
+    initial = sum(len(data) for name, data in before.items() if name.name != "foreign.txt")
+    page = _page_links("/new.jpg")
+    huge = b"a" * (1024**2 + 1)
+    rc, _, text = _run(tmp / "measure", _cfg(0, 0), {seed: page, seed + "new.jpg": huge})
+    assert rc == 0 and "Stop:" not in text, text
+    after = _bundle(folder)
+    title, body, _, _ = W.to_markdown(page.decode(), seed)
+    head, _ = W.file_head(str(folder / "index.md"))
+    # Incomplete uses the same header but a pending hash and the page before local links.
+    rec = {"id": W.page_id(seed), "url": seed, "requested_url": seed, "seed": seed,
+           "title": title, "trusted": True, "feed": False,
+           "status": "incomplete", "content_sha256": "pending"}
+    assert W.head_scalar(head, "status") == "complete", head
+    overhead = initial + len(after[Path("index.md")]) + len(after[Path("_files/manifest.json")])
+    overhead += len(W.page_text(rec, body, []).encode())
+    # The serialized decimal size is part of the manifest, and has the same width here.
+    exact = 1024**2 - overhead
+    assert len(str(exact)) == len(str(len(huge))), (exact, overhead)
+    extra = "      max_disk_mb: 1\n  max_disk_mb: 0\n" if source else (
+        "      max_disk_mb: 0\n  max_disk_mb: 1\n")
+    cfg = _cfg(0, 0, url="https://SITE.example:443/" if source else seed, extra=extra)
+    opts = W.web_config(cfg)
+    assert opts["pages"][0]["limits"]["max_disk_mb"] == int(source)
+    assert opts["run"]["max_disk_mb"] == int(not source)
+    for more in (1, 0):
+        project = tmp / str(more)
+        _, _, target = _disk_fixture(project)
+        _disk_unknown_length(project, cfg, target, page, exact + more, stop=bool(more))
+
+
+def _disk_unknown_length(tmp, cfg, target, page, size, *, stop):
+    W = _w()
+    before = _bundle(target)
+    origin = "https://site.example/"
+    asset = origin + "new.jpg"
+    calls = []
+    original = W._call_get
+    replace = os.replace
+    mutations = []
+
+    class Stream(io.BytesIO):
+        headers = Message()
+
+    def response(url, *args, **kwargs):
+        if url != asset:
+            return original(url, *args, **kwargs)
+        calls.append(url)
+        raw = W._read_body(Stream(b"a" * size), kwargs["max_bytes"], W._now() + 10)
+        kwargs["meta"].update(_bytes=len(raw), content_type="text/html; charset=utf-8")
+        return raw, "", ""
+
+    def observe(src, dst):
+        if target.resolve() in Path(dst).parents:
+            mutations.append(dst)
+        return replace(src, dst)
+
+    with patch.object(W, "_call_get", response), patch.object(os, "replace", observe):
+        rc, out, text = _run(tmp, cfg, {origin: page})
+    assert rc == 0 and calls == [asset], (calls, text)
+    assert text.count("Stop: disk-budget") == int(stop), text
+    report = (out / "update_log.md").read_text(encoding="utf-8")
+    assert report.count("**Stop:** disk-budget") == int(stop), report
+    after = _bundle(target)
+    assert after[Path("foreign.txt")] == b"foreign"
+    if stop:
+        assert before == after and not mutations
+    else:
+        assert mutations and any(len(data) == size for data in after.values()), after.keys()
+    assert not list(out.rglob("*.part")) and not list(out.glob(".web-stage-*"))
+
+
+@test
+def test_web_disk_source_stop(tmp):
+    _check_web_disk_stop(tmp, source=True)
+
+
+@test
+def test_web_disk_run_stop(tmp):
+    _check_web_disk_stop(tmp, source=False)
+
+
+@test
+def test_web_disk_publication_order(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    limits = W.web_config(cfg)
+    assert limits["run"]["max_disk_mb"] == limits["pages"][0]["limits"]["max_disk_mb"] == 16384
+    folder = folder.resolve()
+    replace, installed, reserved = os.replace, [], set()
+    link = os.link
+
+    def reserve(src, dst):
+        result = link(src, dst)
+        if folder in Path(src).parents:
+            assert os.path.samefile(src, dst) and Path(dst).stat().st_dev == folder.stat().st_dev
+            reserved.add(Path(src).name)
+        return result
+
+    def observe(src, dst):
+        target = Path(dst)
+        if folder in target.parents:
+            assert reserved == {"index.md", "manifest.json"}
+            installed.append(next((ln for ln in Path(src).read_text().splitlines()
+                                   if ln.startswith("status: ")), "index.md")
+                             if target.name == "index.md" else target.suffix)
+        return replace(src, dst)
+
+    with patch.object(os, "replace", observe), patch.object(os, "link", reserve):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links("/new.jpg"), seed + "new.jpg": b"new"})
+    assert rc == 0 and installed == ["status: incomplete", ".jpg", ".json", "status: complete"], (text, installed)
+    assert (folder / "foreign.txt").read_bytes() == b"foreign"
+
+
+@test
+def test_web_disk_enospc(tmp):
+    seed, cfg, folder = _disk_fixture(tmp)
+    replace = os.replace
+
+    def refuse(src, dst):
+        if Path(dst).suffix == ".jpg":
+            raise OSError(errno.ENOSPC, "synthetic ENOSPC")
+        return replace(src, dst)
+
+    with patch.object(os, "replace", refuse):
+        rc, out, text = _run(tmp, cfg, {seed: _page_links("/new.jpg"), seed + "new.jpg": b"new"})
+    assert rc == 2 and "Stop: disk-budget" not in text, text
+    assert (folder / "foreign.txt").read_bytes() == b"foreign"
+    assert not list(out.rglob("*.part"))
 
 
 @test
