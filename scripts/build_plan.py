@@ -2108,8 +2108,8 @@ def main() -> int:
                     help="вернуть в план источники, отложенные после сбоев разбора")
     a = ap.parse_args()
 
-    blocked = next((p for p in (a.slice, a.src, a.done, a.failed) if p and web_page_blocked(p)), "")
-    blocked = blocked or project_web_recovery()
+    target = a.done or a.failed or a.slice or (a.src if a.card or a.append else "")
+    blocked = (target if web_page_blocked(target) else "") if target else project_web_recovery()
     if blocked:
         print(f"build_plan: {WEB_RECOVERY_REQUIRED}: {blocked}", file=sys.stderr)
         return 2
