@@ -9,7 +9,7 @@
 место записи — функция, в теле которой есть вызов, пишущий файл: `open(…)` с режимом записи (режим не литералом
 считается записью), `.write_text`, `.write_bytes`, `write_if_changed`, `replace_file`, `write_text_atomic`, `write_atomic`
 (ядро надёжности `aurora_fs`), `write_json`,
-`os.rename`/`os.replace`/`os.truncate`, `os.open` с флагами записи, `shutil.move`/`copy*` (`copyfile`, `copy2`, `copytree`
+`os.rename`/`os.replace`/`os.link`/`os.truncate`, `os.open` с флагами записи, `shutil.move`/`copy*` (`copyfile`, `copy2`, `copytree`
 и под именем без модуля после `from … import`). Ключ места — `файл:функция` (вложенная — `внешняя.вложенная`, метод — `Класс.метод`); на месте
 записано и число вызовов записи в нём (`calls`): новый вызов в уже названной функции — тоже новое место.
 
@@ -54,7 +54,7 @@ WRITE_FUNCS = frozenset(("write_if_changed", "replace_file", "write_text_atomic"
 # Методы и функции модулей, которые пишут или переносят файл. Голый `.rename(` не считается: так называется и метод
 # планировщика ремонта (`Plan.rename`), а перенос файла по-настоящему — `os.rename`/`shutil.move`.
 WRITE_ATTRS = frozenset(("write_text", "write_bytes"))
-WRITE_QUALIFIED = frozenset(("os.replace", "os.rename", "os.truncate", "shutil.move", "shutil.copy", "shutil.copy2",
+WRITE_QUALIFIED = frozenset(("os.replace", "os.rename", "os.link", "os.truncate", "shutil.move", "shutil.copy", "shutil.copy2",
                              "shutil.copyfile", "shutil.copytree"))
 OS_WRITE_FLAGS = ("O_WRONLY", "O_RDWR", "O_APPEND", "O_CREAT", "O_TRUNC")
 _MODE_RE = re.compile(r"^[rwxabt+U]{1,4}$")

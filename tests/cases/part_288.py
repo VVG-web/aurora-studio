@@ -13,6 +13,7 @@ import importlib
 import io
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -228,21 +229,191 @@ def test_web_disk_publication_order(tmp):
     assert (folder / "foreign.txt").read_bytes() == b"foreign"
 
 
+def _disk_fault(tmp, fault, *, after_replace, final=False):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    names = ("one.jpg", "two.jpg", "three.jpg")
+    routes = {seed: _page_links(*(f"/{name}" for name in names)),
+              **{seed + name: name.encode() for name in names}}
+    before = _bundle(folder)
+    log = folder.parent / "update_log.md"
+    prev_log = log.read_bytes()
+    replace, installed = os.replace, []
+
+    def refuse(src, dst):
+        hit = False
+        if Path(dst).suffix == ".jpg" and Path(src).name.startswith("asset-"):
+            installed.append(dst)
+            hit = not final and len(installed) == 2
+        if hit or (final and Path(src).name == "complete.md"):
+            if after_replace:
+                replace(src, dst)
+            raise fault
+        return replace(src, dst)
+
+    with patch.object(os, "replace", refuse), patch.object(W, "share_assets", wraps=W.share_assets) as share:
+        rc, out, text = _run(tmp, cfg, routes, argv=("--apply", "--prune"))
+    assert len(installed) == (3 if final else 2) and not share.called, (installed, text)
+    assert _bundle(folder) == before, (rc, text)
+    assert log.read_bytes() == prev_log
+    assert not list(out.rglob("*.part")) and not list(out.glob(".web-stage-*"))
+    cursor = tmp / "p" / ".aurora/state/web_cursor.json"
+    if isinstance(fault, KeyboardInterrupt):
+        assert json.loads(cursor.read_text()) == {"next_seed": 0, "interrupted": True}
+    retry_rc, _, retry_text = _run(tmp, cfg, routes)
+    assert retry_rc == 0, retry_text
+    if isinstance(fault, KeyboardInterrupt):
+        assert "повтор незавершённого прогона" in retry_text
+        assert "interrupted" not in json.loads(cursor.read_text())
+    assets = json.loads((folder / "_files/manifest.json").read_text())["assets"]
+    assert {row["url"] for row in assets.values()} == {seed + name for name in names}
+    for name, row in assets.items():
+        data = (folder / "_files" / name).read_bytes()
+        assert row["bytes"] == len(data) and row["sha256"] == W._sha256_bytes(data)
+    assert (folder / "foreign.txt").read_bytes() == before[Path("foreign.txt")]
+    assert not list(out.rglob("*.part")) and not list(out.glob(".web-stage-*"))
+    return rc, text
+
+
 @test
 def test_web_disk_enospc(tmp):
+    rc, text = _disk_fault(tmp, OSError(errno.ENOSPC, "synthetic ENOSPC"), after_replace=False)
+    assert rc == 2 and "Stop: disk-budget" not in text, text
+
+
+@test
+def test_web_disk_sigint_after_replace(tmp):
+    rc, text = _disk_fault(tmp, KeyboardInterrupt(), after_replace=True)
+    assert rc == 130 and "Stop:" not in text, text
+
+
+@test
+def test_web_disk_sigint_after_complete(tmp):
+    rc, text = _disk_fault(tmp, KeyboardInterrupt(), after_replace=True, final=True)
+    assert rc == 130 and "Stop:" not in text, text
+
+
+@test
+def test_web_disk_sigint_does_not_return_stop_code(tmp):
+    W = _w()
     seed, cfg, folder = _disk_fixture(tmp)
+    before = _bundle(folder.parent)
+
+    def interrupted(run):
+        run.stop = "run-requests"
+        return 130
+
+    with patch.object(W.TreeRun, "run", interrupted):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links()}, argv=("--apply", "--prune"))
+    assert rc == 130 and "Stop:" not in text, text
+    assert _bundle(folder.parent) == before
+
+
+@test
+def test_web_disk_failed_rollback_never_restores_complete(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    old = _bundle(folder)
+    replace, installed = os.replace, []
+    routes = {seed: _page_links("/first.jpg", "/second.jpg"),
+              seed + "first.jpg": b"first", seed + "second.jpg": b"second"}
+    unlink = os.unlink
+
+    def refuse_install(src, dst):
+        if Path(src).name.startswith("asset-"):
+            installed.append(str(dst))
+            if len(installed) == 2:
+                raise OSError(errno.ENOSPC, "synthetic ENOSPC")
+        return replace(src, dst)
+
+    def refuse_rollback(path, *args, **kwargs):
+        if installed and str(path) == installed[0]:
+            raise PermissionError("synthetic rollback refusal")
+        return unlink(path, *args, **kwargs)
+
+    with patch.object(os, "replace", refuse_install), patch.object(os, "unlink", refuse_rollback):
+        rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 2 and len(installed) == 2, text
+    head, _ = W.file_head(str(folder / "index.md"))
+    assert W.head_scalar(head, "status") == "incomplete", head
+    assert (folder / "foreign.txt").read_bytes() == old[Path("foreign.txt")]
+    assert list(out.glob(".web-stage-*/backup-*"))
+    retry_rc, _, retry_text = _run(tmp, cfg, routes)
+    assert retry_rc == 2 and "требуется восстановление резерва" in retry_text, retry_text
+
+
+@test
+def test_web_disk_rejects_unignored_staging(tmp):
+    seed, cfg, folder = _disk_fixture(tmp)
+    project = tmp / "p"
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    before = _bundle(folder)
+    routes = {seed: _page_links("/new.jpg"), seed + "new.jpg": b"new"}
+    rc, out, text = _run(tmp, cfg, routes)
+    assert rc != 0 and _bundle(folder) == before, text
+    assert not list(out.glob(".web-stage-*"))
+    (project / ".gitignore").write_text("Sources/Web/.web-stage-*/\n", encoding="utf-8")
+    rc, _, text = _run(tmp, cfg, routes)
+    assert rc == 0 and _bundle(folder) != before, text
+    assert not list(out.glob(".web-stage-*"))
+
+
+@test
+def test_web_disk_refuses_unverified_recovery(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    root = folder.parent
+    stage = root / ".web-stage-synthetic"
+    stage.mkdir()
+    (stage / "backup-0").write_bytes(b"reserve")
+    before = _bundle(root)
+    with patch.object(W, "load_query_key", side_effect=AssertionError("state accessed before reserve check")):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links()})
+    assert rc == 2 and "требуется восстановление резерва" in text, text
+    assert _bundle(root) == before
+
+
+@test
+def test_web_disk_shared_manifest_does_not_own_local_foreign(tmp):
+    seed = "https://site.example/"
+    page = _page_links("/same.jpg", "/a")
+    routes = {seed: page, seed + "a": _page_links("/same.jpg"), seed + "same.jpg": b"shared"}
+    rc, out, text = _run(tmp, _cfg(1, 1), routes)
+    assert rc == 0, text
+    folder = out / "site.example"
+    full = folder / "_files/manifest.json"
+    name, = json.loads(full.read_text())["assets"]
+    foreign = full.parent / name
+    assert not foreign.exists()
+    foreign.write_bytes(b"local FOREIGN")
+    before = _bundle(folder)
+    rc, _, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc != 0 and _bundle(folder) == before, text
+    assert (out / "_files" / name).read_bytes() == b"shared"
+
+
+@test
+def test_web_disk_shared_rename_never_copies_unbudgeted_bytes(tmp):
+    W = _w()
+    seed = "https://site.example/"
+    cfg = _cfg(1, 1)
+    routes = {seed: _page_links("/same.jpg", "/a"), seed + "a": _page_links("/same.jpg"),
+              seed + "same.jpg": b"shared"}
+    rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    root_files = (out / "_files").resolve()
     replace = os.replace
 
     def refuse(src, dst):
-        if Path(dst).suffix == ".jpg":
-            raise OSError(errno.ENOSPC, "synthetic ENOSPC")
+        if Path(dst).parent == root_files and Path(dst).suffix == ".jpg":
+            raise OSError(errno.EXDEV, "synthetic cross-device rename")
         return replace(src, dst)
 
-    with patch.object(os, "replace", refuse):
-        rc, out, text = _run(tmp, cfg, {seed: _page_links("/new.jpg"), seed + "new.jpg": b"new"})
-    assert rc == 2 and "Stop: disk-budget" not in text, text
-    assert (folder / "foreign.txt").read_bytes() == b"foreign"
-    assert not list(out.rglob("*.part"))
+    with patch.object(os, "replace", refuse), patch.object(W.shutil, "copy2", wraps=W.shutil.copy2) as copy:
+        rc, _, text = _run(tmp, cfg, routes)
+    assert rc == 0 and not copy.called, text
+    assert len(list(out.rglob("*.jpg"))) >= 2
+    assert not list(root_files.glob("*.keep"))
 
 
 @test
