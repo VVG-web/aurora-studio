@@ -41,7 +41,8 @@ from aurora_common import (HEAD_BLOCK_TAIL, KB_ROOT, aliases as card_aliases, ca
                            card_sources, fold_hard, sources_block,
                            quote_safe, split_frontmatter, split_tail, translit_names, walk_md,
                            is_closed_card, is_meeting, is_record_mirror, meeting_turns, title_from_stem, with_meeting_mark)
-from aurora_common import frontmatter as _head_fields, real_inside, web_page_blocked  # noqa: E402
+from aurora_common import (WEB_RECOVERY_REQUIRED, frontmatter as _head_fields, project_web_recovery,
+                           real_inside, web_page_blocked)  # noqa: E402
 
 MANIFEST = os.path.join(KB_ROOT, "meta", "manifest.json")
 from aurora_common import TODAY, file_hash, replace_file  # noqa: E402 — дата в UTC, одна на движок
@@ -2106,6 +2107,12 @@ def main() -> int:
     ap.add_argument("--retry-failed", action="store_true",
                     help="вернуть в план источники, отложенные после сбоев разбора")
     a = ap.parse_args()
+
+    blocked = next((p for p in (a.slice, a.src, a.done, a.failed) if p and web_page_blocked(p)), "")
+    blocked = blocked or project_web_recovery()
+    if blocked:
+        print(f"build_plan: {WEB_RECOVERY_REQUIRED}: {blocked}", file=sys.stderr)
+        return 2
 
     if not os.path.isdir(KB_ROOT):
         print(f"build_plan: нет {KB_ROOT}/ — запускайте из корня проекта", file=sys.stderr)

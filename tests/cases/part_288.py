@@ -113,11 +113,146 @@ def _bundle(folder):
     return {p.relative_to(folder): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
 
+@contextlib.contextmanager
+def _in_project(root):
+    cwd = os.getcwd()
+    os.chdir(root)
+    try:
+        yield
+    finally:
+        os.chdir(cwd)
+
+
+@test
+def test_web_disk_existing_stage_must_prove_privacy(tmp):
+    W = _w()
+    sid = "S-1-5-21-123-456-789-1001"
+    ace = f"(A;OICI;FA;;;{sid})"
+    assert W._private_windows_sddl(f"O:{sid}D:P{ace}", sid)
+    for bad in (f"O:BAD:{ace}", f"O:{sid}D:{ace}", f"O:{sid}D:P{ace}(A;;FA;;;WD)", f"O:{sid}D:P"):
+        assert not W._private_windows_sddl(bad, sid), bad
+    seed, cfg, folder = _disk_fixture(tmp)
+    state = tmp / "p/.aurora"
+    stage = state / "state/web-stage"
+    if os.name == "nt":
+        bad_privacy = patch.object(W, "_windows_stage_sddl", return_value=f"O:{sid}D:P{ace}(A;;FA;;;WD)")
+    else:
+        stage.chmod(0o755)
+        bad_privacy = contextlib.nullcontext()
+    before = _bundle(state), _bundle(folder.parent)
+    with bad_privacy, patch.object(W.Lock, "acquire", side_effect=AssertionError("lock before privacy")):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links()})
+    assert rc == 2 and "staging не приватный" in text, text
+    assert before == (_bundle(state), _bundle(folder.parent)) and not list(stage.iterdir())
+    if sys.platform == "darwin":
+        stage.chmod(0o700)
+        subprocess.run(["chmod", "+a", "everyone allow list,search", str(stage)], check=True)
+        try:
+            rc, _, text = _run(tmp, cfg, {seed: _page_links()})
+            assert rc == 2 and "staging не приватный" in text, text
+        finally:
+            subprocess.run(["chmod", "-N", str(stage)], check=True)
+
+
+@test
+def test_web_disk_inventory_follows_lock_and_counts_unknown_paths(tmp):
+    W = _w()
+    seed = "https://site.example/"
+    cfg = _cfg(0, 0, extra="      max_disk_mb: 1\n  max_disk_mb: 1\n")
+    _, _, folder = _disk_fixture(tmp)
+    foreign = folder / "other" / "unclassified.bin"
+    foreign.parent.mkdir()
+    foreign.write_bytes(b"x" * 30_000)
+    acquire, snapshot = W.Lock.acquire, W._PublicationArea.admit
+    events, held = [], []
+
+    def ordered(lock):
+        if not events:
+            events.append("second-before-lock")
+            first, _, msg = _run(tmp, cfg, {seed: _page_links("/first.jpg"), seed + "first.jpg": b"a" * 510_000})
+            assert first == 0 and "disk-budget" not in msg, msg
+        assert acquire(lock)
+        held.append(lock)
+        events.append("lock")
+        return True
+
+    def inventory(area):
+        assert held[-1].held, events
+        events.append("snapshot")
+        return snapshot(area)
+
+    with patch.object(W.Lock, "acquire", ordered), patch.object(W._PublicationArea, "admit", inventory):
+        rc, out, text = _run(tmp, cfg, {seed: _page_links("/second.jpg"), seed + "second.jpg": b"b" * 510_000})
+    assert events == ["second-before-lock", "lock", "snapshot", "lock", "snapshot"], events
+    assert rc == 0 and "Stop: disk-budget" in text, text
+    stored = {p.read_bytes() for p in out.rglob("*.jpg")}
+    assert b"a" * 510_000 in stored and b"b" * 510_000 not in stored, [len(data) for data in stored]
+    assert foreign.read_bytes() == b"x" * 30_000
+    assert sum(map(len, _bundle(out).values())) <= 1024**2
+    assert not list(out.rglob("*.part")) and not list((tmp / "p/.aurora/state/web-stage").iterdir())
+
+
+@test
+def test_web_disk_sigint_immediately_after_marker_link_allows_retry(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    before, hits, link = _bundle(folder), [], os.link
+    stage = tmp / "p/.aurora/state/web-stage"
+    routes = {seed: _page_links("/new.jpg"), seed + "new.jpg": b"new"}
+
+    def interrupt(src, dst, **kwargs):
+        result = link(src, dst, **kwargs)
+        if Path(dst).name == W.WEB_PUBLICATION_PENDING:
+            hits.append(dst)
+            assert list(stage.rglob("backup-*")), "visible marker has no reserved publication"
+            assert os.path.samefile(src, folder / W.WEB_PUBLICATION_PENDING)
+            raise KeyboardInterrupt()
+        return result
+
+    with patch.object(os, "link", interrupt):
+        rc, _, text = _run(tmp, cfg, routes)
+    assert rc == 130 and len(hits) == 1 and _bundle(folder) == before, text
+    assert not W.web_page_blocked(str(folder / "index.md")) and not list(stage.iterdir())
+    rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 0 and any(p.read_bytes() == b"new" for p in out.rglob("*.jpg")), text
+    assert not list(out.rglob(W.WEB_PUBLICATION_PENDING)) and not list(out.rglob("*.part"))
+
+
+@test
+def test_web_disk_cleanup_keeps_primary_rc(tmp):
+    W = _w()
+    for i, (fault, expected, cleanup_fault) in enumerate(((KeyboardInterrupt(), 130, PermissionError()),
+                                                          (OSError(errno.ENOSPC, "injected"), 2, KeyboardInterrupt()))):
+        case = tmp / str(i)
+        seed, cfg, folder = _disk_fixture(case)
+        before, hits, replace = _bundle(folder), [], os.replace
+
+        def fail(src, dst):
+            if Path(src).name.startswith("asset-"):
+                hits.append("replace")
+                raise fault
+            return replace(src, dst)
+
+        def fail_close(_path):
+            hits.append("stage cleanup")
+            raise cleanup_fault
+
+        def fail_run_cleanup(_area):
+            hits.append("run cleanup")
+            raise cleanup_fault
+
+        with patch.object(os, "replace", fail), patch.object(W.shutil, "rmtree", fail_close), \
+                patch.object(W._PublicationArea, "close", fail_run_cleanup):
+            rc, _, text = _run(case, cfg, {seed: _page_links("/new.jpg"), seed + "new.jpg": b"new"})
+        assert rc == expected and hits == ["replace", "stage cleanup", "run cleanup"], (hits, text)
+        assert _bundle(folder) == before and not (case / "p" / W.LOCK_FILE).exists(), text
+
+
 def _check_web_disk_stop(tmp, *, source):
     W = _w()
     seed, _, folder = _disk_fixture(tmp / "measure")
     before = _bundle(folder)
-    initial = sum(len(data) for name, data in before.items() if name.name != "foreign.txt")
+    initial = sum(map(len, before.values()))
     initial += (folder.parent / "update_log.md").stat().st_size
     page = _page_links("/new.jpg")
     huge = b"a" * (1024**2 + 1)
@@ -209,8 +344,8 @@ def test_web_disk_publication_order(tmp):
     replace, installed, reserved = os.replace, [], set()
     link = os.link
 
-    def reserve(src, dst):
-        result = link(src, dst)
+    def reserve(src, dst, **kwargs):
+        result = link(src, dst, **kwargs)
         if folder in Path(src).parents:
             assert os.path.samefile(src, dst) and Path(dst).stat().st_dev == folder.stat().st_dev
             reserved.add(Path(src).name)
@@ -478,6 +613,81 @@ def test_web_disk_shared_manifest_interruption_preserves_local_assets(tmp):
         assert rc == expected, text
 
 
+def _shared_local_fixture(tmp, n, body_size=0):
+    W = _w()
+    seed = "https://site.example/"
+    cfg = _cfg(1, n, extra="  max_disk_mb: 1\n")
+    text = ("Readable page body with words. " * (body_size // 30)) or "Page body."
+    routes = {seed: (_page_links("/same.jpg", *(f"/child-{i}" for i in range(n)), text=text), '"seed"'),
+              seed + "same.jpg": b"shared bytes"}
+    routes.update({seed + f"child-{i}": (_page_links("/same.jpg", text=text), f'"child-{i}"') for i in range(n)})
+    with patch.object(W, "share_assets", return_value=0):
+        rc, out, output = _run(tmp, cfg, routes)
+    assert rc == 0 and "Stop:" not in output and len(_indexes(out)) == n + 1, output
+    return cfg, routes, out
+
+
+@test
+def test_web_disk_shared_checks_every_local_hash_and_identity(tmp):
+    W = _w()
+    changed = b"WRONG bytes!"
+    cfg, routes, out = _shared_local_fixture(tmp, 2)
+    seed_idx, stale_idx, swapped_idx = _indexes(out)
+    first, stale, swapped = [next(p.parent.glob("_files/*.jpg")) for p in (seed_idx, stale_idx, swapped_idx)]
+    stale.unlink()  # Не портим валидный hardlink первого владельца.
+    stale.write_bytes(changed)
+    stale_manifest = (stale.parent / "manifest.json").read_bytes()
+    replace, swaps = os.replace, []
+
+    def change_identity(src, dst):
+        result = replace(src, dst)
+        if Path(src).name == "shared-complete" and Path(dst) == swapped_idx.resolve():
+            new = tmp / "same-bytes-different-inode"
+            new.write_bytes(swapped.read_bytes())
+            replace(new, swapped)
+            swaps.append(swapped.stat().st_ino)
+        return result
+
+    with patch.object(os, "replace", change_identity):
+        rc, _, output = _run(tmp, cfg, routes)
+    assert rc == 0 and len(swaps) == 1, output
+    assert stale.read_bytes() == changed and (stale.parent / "manifest.json").read_bytes() == stale_manifest
+    assert swapped.read_bytes() == b"shared bytes" and swapped.stat().st_ino == swaps[0]
+    assert not first.exists() and next((out / "_files").glob("*.jpg")).read_bytes() == b"shared bytes"
+    assert not list(out.rglob("*.part"))
+
+
+@test
+def test_web_disk_shared_prepares_only_one_page_under_limit(tmp):
+    W = _w()
+    cfg, routes, out = _shared_local_fixture(tmp, 4, body_size=130_000)
+    stage = tmp / "p/.aurora/state/web-stage"
+    assert sum(map(len, _bundle(out).values())) * 2 > 1024**2, "fixture cannot distinguish all-page staging"
+    commits, write = [], W._PageStage._write
+
+    def measure(self, name, blocks, scopes):
+        path = write(self, name, blocks, scopes)
+        if name == "shared-complete":
+            assert len(list(stage.rglob("shared-complete"))) == 1
+            physical = {}
+            for p in (*out.rglob("*"), *stage.rglob("*")):
+                if p.is_file():
+                    stat = p.stat()
+                    physical[(stat.st_dev, stat.st_ino or p)] = stat.st_size
+            commits.append(sum(physical.values()))
+        return path
+
+    with patch.object(W._PageStage, "_write", measure):
+        rc, _, output = _run(tmp, cfg, routes)
+    assert rc == 0 and "Stop:" not in output, output
+    assert len(commits) == 5 and max(commits) <= 1024**2, commits
+    assert len(list(out.rglob("*.jpg"))) == 1
+    for index in _indexes(out):
+        entries = json.loads((index.parent / "_files/manifest.json").read_text())["assets"]
+        assert len(entries) == 1 and next(iter(entries.values()))["stored"] == "shared"
+    assert not list(stage.iterdir()) and not list(out.rglob("*.part"))
+
+
 @test
 def test_web_disk_asset_404_keeps_previous_publication(tmp):
     seed, cfg, folder = _disk_fixture(tmp)
@@ -554,16 +764,19 @@ def test_web_symlink_refuses_files_parent_before_admission(tmp):
 def test_web_symlink_rechecks_created_files_parent_before_replace(tmp):
     W = _w()
     seed = "https://site.example/"
-    real_mkdirs, calls = os.makedirs, []
+    real_mkdir, calls = os.mkdir, []
     outside = tmp / "outside"
     outside.mkdir()
 
     def substitute(path, *args, **kwargs):
-        if Path(path).name == "_files" and not Path(path).exists():
+        if Path(path).name == "_files":
             calls.append(path)
-            Path(path).symlink_to(outside, target_is_directory=True)
+            if kwargs.get("dir_fd") is not None:
+                os.symlink(outside, path, target_is_directory=True, dir_fd=kwargs["dir_fd"])
+            else:
+                Path(path).symlink_to(outside, target_is_directory=True)
         else:
-            real_mkdirs(path, *args, **kwargs)
+            real_mkdir(path, *args, **kwargs)
 
     if os.name == "nt":
         probe = tmp / "symlink-probe"
@@ -574,7 +787,7 @@ def test_web_symlink_rechecks_created_files_parent_before_replace(tmp):
                 raise SkipTest("Windows без права SeCreateSymbolicLinkPrivilege") from exc
             raise
         probe.unlink()
-    with patch.object(W.os, "makedirs", substitute):
+    with patch.object(W.os, "mkdir", substitute):
         routes = {seed: _page_links("/a.jpg"), seed + "a.jpg": b"never escapes"}
         rc, out, text = _run(tmp, _cfg(0, 0), routes)
     assert rc == 2 and len(calls) == 1 and "symlink/junction/reparse" in text, text
@@ -621,8 +834,7 @@ def test_web_disk_unconfirmed_header_rollback_blocks_all_readers(tmp):
     assert kb_trust.declared_trust(str(index)) is False
     pages, blocked, _ = audit._site_inventory(str(root), "update_log.md")
     assert not pages and blocked == {folder.name}
-    diag_rc, _, diag = _run(tmp, cfg, routes, argv=("--diagnose-tree",))
-    assert diag_rc == 0 and "status=incomplete" in diag and "status=complete" not in diag, diag
+    _assert_public_recovery(tmp, cfg, routes, index)
     stage = tmp / "p/.aurora/state/web-stage"
     assert list(stage.rglob("backup-*")) and not list(stage.rglob("*.part"))
     assert not list(root.rglob("*.part"))
@@ -631,6 +843,81 @@ def test_web_disk_unconfirmed_header_rollback_blocks_all_readers(tmp):
     retry, _, msg = _run(tmp, cfg, routes)
     assert retry == 2 and "требуется восстановление резерва" in msg, msg
     assert _bundle(tmp / "p/.aurora") == after
+
+
+@test
+def test_web_symlink_refuses_parent_swap_before_marker(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    old, outside = tmp / "old-page", tmp / "outside"
+    outside.mkdir()
+    try:
+        (tmp / "probe").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            raise SkipTest("Windows без права SeCreateSymbolicLinkPrivilege") from exc
+        raise
+    before = _bundle(folder)
+    link_marker, calls = W._PublicationArea.link_marker, []
+
+    def substitute(area, token, marker):
+        calls.append(marker)
+        folder.rename(old)
+        folder.symlink_to(outside, target_is_directory=True)
+        return link_marker(area, token, marker)
+
+    with patch.object(W._PublicationArea, "link_marker", substitute):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links("/new.jpg"), seed + "new.jpg": b"new"})
+    assert rc == 2 and len(calls) == 1 and not list(outside.iterdir()), text
+    assert _bundle(old) == before, "foreign mirror or previously published bytes changed"
+
+
+def _assert_public_recovery(tmp, cfg, routes, index):
+    W = _w()
+    proj = tmp / "p"
+    (proj / "AuroraKnowledgeDB").mkdir()
+    connector = proj / ".aurora/connectors/web.json"
+    connector.parent.mkdir()
+    connector.write_text(json.dumps({"id": "web", "kind": "site", "role": "artifacts",
+                                     "mirror": {"default_path": "Sources/Web"},
+                                     "run": {"command": "sync:web", "script": "web_export.py"}}))
+    cfg += "\nsources:\n  - id: Web\n    module: web\n    path: Sources/Web\n"
+    common = importlib.import_module("aurora_common")
+    audit = importlib.import_module("sync_audit")
+    trust = importlib.import_module("kb_trust")
+    plan = importlib.import_module("build_plan")
+    real_head = common.file_head
+
+    def no_head(path, *args, **kwargs):
+        assert Path(path).resolve() != index.resolve(), "blocked header was opened"
+        return real_head(path, *args, **kwargs)
+
+    with patch.object(common, "file_head", no_head), patch.object(audit, "file_head", no_head), \
+            patch.object(trust, "file_head", no_head), patch.object(W, "file_head", no_head):
+        tree = W.SiteMirror(str(index.parent.parent)).load_tree()
+        assert all(row["status"] == "incomplete" and not row["trusted"] for row in tree.values()), tree
+        diag_rc, _, diag = _run(tmp, cfg, routes, argv=("--diagnose-tree",))
+        assert diag_rc == 2 and W.WEB_RECOVERY_REQUIRED in diag and "status=complete" not in diag, diag
+        foreign = tmp / "foreign"
+        foreign.mkdir()
+        assert _run(tmp, cfg, routes, argv=("--diagnose-tree", "--out", str(foreign)))[0] == 0
+        assert not list(foreign.iterdir())
+        with _in_project(proj):
+            for module, args, expected in ((audit, ["--json"], 1), (audit, ["--drift"], 2),
+                                           (plan, ["--status"], 2), (plan, ["--slice", str(index)], 2),
+                                           (trust, [], 2)):
+                buf = io.StringIO()
+                with patch.object(sys, "argv", [module.__name__, *args]), \
+                        contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    rc = module.main()
+                output = buf.getvalue()
+                assert rc == expected and W.WEB_RECOVERY_REQUIRED in output, (module.__name__, rc, output)
+                if args == ["--json"]:
+                    data = json.loads(output)
+                    assert data["problems"] > 0 and data["mirrors"]["Web"]["status"] == "recovery-required", data
+                    assert "pages" not in data["mirrors"]["Web"], data
+    connector.unlink()
+    (proj / "aurora.config.yaml").write_text(cfg.split("\nsources:", 1)[0], encoding="utf-8")
 
 
 def _disk_three_applies(tmp, *, fallback):
@@ -663,11 +950,11 @@ def _disk_three_applies(tmp, *, fallback):
         measure()
         return result
 
-    def maybe_copy(src, dst):
+    def maybe_copy(src, dst, **kwargs):
         if fallback and Path(dst).name.startswith(("asset-", "shared-asset-")):
             copies.append(dst)
             raise OSError(errno.EPERM, "synthetic unavailable hardlink")
-        return link(src, dst)
+        return link(src, dst, **kwargs)
 
     with patch.object(os, "replace", observe_replace), patch.object(W._PageStage, "_write", observe_write), \
             patch.object(os, "link", maybe_copy):

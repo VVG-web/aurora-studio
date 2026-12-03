@@ -1045,9 +1045,11 @@ class SiteMirror(Mirror):
             full = real_inside(self.out, (page_dir + "/index.md") if page_dir else "index.md")
             if not full:
                 continue
-            head, state = file_head(full)
-            head = head or ""
             blocked = web_page_blocked(full)
+            head, state = (None, "blocked") if blocked else file_head(full)
+            if not blocked and web_page_blocked(full):
+                head, state, blocked = None, "blocked", True
+            head = head or ""
             pid = head_scalar(head, "id") or ""
             url = (head_scalar(head, "url") or "").split(" ")[0]
             rec = {
