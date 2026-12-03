@@ -1705,6 +1705,12 @@
    "calls": 1,
    "git": "none"
   },
+  "scripts/web_export.py:_PublicationArea.link_marker": {
+   "kind": "other",
+   "reason": "временный барьер чтения веб-страницы, связан с приватным резервом транзакции",
+   "calls": 2,
+   "git": "none"
+  },
   "scripts/web_export.py:_PublicationArea.replace": {
    "kind": "other",
    "git": "shared",

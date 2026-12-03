@@ -42,7 +42,6 @@ import ssl
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from contextlib import contextmanager
 from datetime import date, timedelta
@@ -54,11 +53,13 @@ import urllib.request
 import aurora_common as _common
 from aurora_common import http_mapping as _http_mapping
 from aurora_common import body as body_of
-from aurora_common import (allow_cleartext, cleartext_secret_problem, config_hosts,
-                           file_head, guarded_urlopen, head_scalar, head_trust, head_value, WEB_PUBLICATION_PENDING, web_page_blocked,
+from aurora_common import (WEB_PUBLICATION_PENDING, WEB_RECOVERY_REQUIRED,
+                           allow_cleartext, cleartext_secret_problem, config_hosts,
+                           file_head, guarded_urlopen, head_scalar, head_trust, head_value,
                            is_loopback_host, is_public_suffix, portable_name,
                            psl_warning, public_suffix, real_inside, registrable_domain,
-                           same_origin, url_origin, utc_today)
+                           same_origin, url_origin, utc_today, web_page_blocked,
+                           web_recovery_path)
 from sources_core import (SiteMirror, block, config_text, loss_summary, lose_path,
                           path_overflow, path_probe, read_env, is_promoted_document,
                           origin_text, remember_hosts, trusted_hosts, verify)
@@ -465,20 +466,29 @@ def _local_state_write(path, *, area, binary=False):
     if area:
         area.check(path)
         area.check(tmp)
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    if area:
+        area.ensure_dir(os.path.dirname(path))
         area.check(tmp)
+    else:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+    failed = False
     try:
         mode = "wb" if binary else "w"
         with os.fdopen(fd, mode, encoding=None if binary else "utf-8") as f:
             yield f
         (area.replace if area else os.replace)(tmp, path)
+    except BaseException:
+        failed = True
+        raise
     finally:
         try:
             os.unlink(tmp)
         except FileNotFoundError:
             pass
+        except (OSError, KeyboardInterrupt):
+            if not failed:
+                raise
+            print("web_export: временное состояние не очищено, исходная ошибка сохранена")
 
 
 def _local_state_error(exc, area):
@@ -1113,6 +1123,73 @@ def _private_mkdir(path):
         C.windll.kernel32.LocalFree(descriptor)
 
 
+def _windows_stage_sddl(path):
+    import ctypes as C
+    from ctypes import wintypes as W
+
+    adv = C.windll.advapi32
+    parts = 5  # OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+    needed = W.DWORD()
+    name = C.c_wchar_p(path)
+    adv.GetFileSecurityW(name, parts, None, 0, C.byref(needed))
+    if not needed.value:
+        raise C.WinError()
+    descriptor = C.create_string_buffer(needed.value)
+    if not adv.GetFileSecurityW(name, parts, descriptor, needed, C.byref(needed)):
+        raise C.WinError()
+    text = W.LPWSTR()
+    if not adv.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor, 1, parts, C.byref(text), None):
+        raise C.WinError()
+    try:
+        return text.value
+    finally:
+        C.windll.kernel32.LocalFree(C.cast(text, W.LPVOID))
+
+
+def _private_windows_sddl(text, sid):
+    # ConvertSecurityDescriptorToStringSecurityDescriptor can abbreviate these principals.
+    aliases = {"S-1-5-18": "SY", "S-1-5-19": "LS", "S-1-5-20": "NS"}
+    principals = {sid, aliases.get(sid, sid)}
+    return any(text == f"O:{owner}D:{flags}(A;OICI;FA;;;{ace})"
+               for owner in principals for ace in principals for flags in ("P", "PAI"))
+
+
+def _darwin_has_acl(path):
+    import ctypes as C
+
+    libc = C.CDLL(None, use_errno=True)
+    libc.acl_get_file.restype = C.c_void_p
+    acl = libc.acl_get_file(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED
+    if not acl:
+        err = C.get_errno()
+        if err == errno.ENOENT:  # Darwin reports no extended ACL as ENOENT.
+            return False
+        raise OSError(err, os.strerror(err), path)
+    try:
+        entry = C.c_void_p()
+        result = libc.acl_get_entry(C.c_void_p(acl), 0, C.byref(entry))  # ACL_FIRST_ENTRY
+        if result < 0:
+            err = C.get_errno()
+            if err != errno.EINVAL:  # Empty Darwin ACL.
+                raise OSError(err, os.strerror(err), path)
+        return result == 0  # Darwin returns 0 on success (entry found).
+    finally:
+        libc.acl_free(C.c_void_p(acl))
+
+
+def _require_private_stage(path):
+    info = _physical_lstat(path)
+    if stat.S_ISDIR(info.st_mode):
+        if os.name == "nt":
+            if _private_windows_sddl(_windows_stage_sddl(path), _windows_user_sid()):
+                return
+        elif (info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700
+              and not (sys.platform == "darwin" and _darwin_has_acl(path))):
+            return
+    raise _UnsafePublicationPath(f"каталог staging не приватный: {path}")
+
+
 def _physical_lstat(path):
     info = os.lstat(path)
     if (stat.S_ISLNK(info.st_mode)
@@ -1139,6 +1216,13 @@ class _PublicationArea:
         if os.path.commonpath(roots) in roots:
             raise _UnsafePublicationPath("зеркало и приватный staging пересекаются")
         self.check(self.base)
+        self.inventory = []
+        if os.path.lexists(self.base):
+            _require_private_stage(self.base)
+        for _ in self._mirror_files(recovery=False):
+            pass
+
+    def admit(self):
         self.inventory = self._scan()
 
     def _nearest(self, path):
@@ -1167,32 +1251,41 @@ class _PublicationArea:
         if not info.st_ino or self.pins.setdefault(os.path.normcase(path), identity) != identity:
             raise _UnsafePublicationPath(f"не подтверждена идентичность каталога: {path}")
 
-    def check(self, path):
+    def _checked_nearest(self, path):
         near, info = self._nearest(path)
         if info.st_dev != self.device or _local_volume(near) != self.volume:
             raise _UnsafePublicationPath(f"другой том или область rename: {path}")
+        return near, info
+
+    def check(self, path):
+        self._checked_nearest(path)
         return path
 
     def _scan(self):
+        self.check(self.base)
         if os.path.lexists(self.base):
-            info = _physical_lstat(self.base)
-            if (not stat.S_ISDIR(info.st_mode) or (os.name != "nt" and
-                    (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700))):
-                raise _UnsafePublicationPath("каталог staging не приватный")
+            _require_private_stage(self.base)
             if os.listdir(self.base):
                 raise _UnsafePublicationPath("требуется восстановление резерва")
+        return list(self._mirror_files(recovery=True))
+
+    def _mirror_files(self, *, recovery):
         if os.path.lexists(self.out) and not os.path.isdir(self.out):
             raise _UnsafePublicationPath("зеркало не каталог")
-        files = []
         stack = [self.out] if os.path.isdir(self.out) else []
         while stack:
             folder = stack.pop()
             with os.scandir(self.check(folder)) as entries:
                 for entry in entries:
                     path = entry.path
-                    if entry.name.startswith(".web-stage-") or entry.name == WEB_PUBLICATION_PENDING:
+                    if recovery and (entry.name.startswith(".web-stage-") or entry.name == WEB_PUBLICATION_PENDING):
                         raise _UnsafePublicationPath("требуется восстановление резерва")
-                    info = _physical_lstat(path)
+                    try:
+                        info = _physical_lstat(path)
+                    except FileNotFoundError:
+                        if recovery:
+                            raise
+                        continue  # Другой Apply удалил имя до захвата lock.
                     if info.st_dev != self.device or _local_volume(path) != self.volume:
                         raise _UnsafePublicationPath(f"другой том или область rename: {path}")
                     is_dir = stat.S_ISDIR(info.st_mode)
@@ -1205,21 +1298,41 @@ class _PublicationArea:
                         self._pin(path, info)
                         stack.append(path)
                     elif stat.S_ISREG(info.st_mode):
-                        files.append((path, info))
+                        yield path, info
                     else:
                         raise _UnsafePublicationPath(f"необычный файл в зеркале: {path}")
-        return files
+
+    def _mkdir(self, path, parent, private):
+        self.check(parent)
+        if os.name == "nt":
+            (_private_mkdir if private else os.mkdir)(path)
+            return
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            self._pin(parent, os.fstat(fd))
+            os.mkdir(os.path.basename(path), 0o700 if private else 0o777, dir_fd=fd)
+        finally:
+            os.close(fd)
+
+    def ensure_dir(self, path, private=False):
+        near, info = self._checked_nearest(path)
+        if not stat.S_ISDIR(info.st_mode):
+            raise _UnsafePublicationPath(f"путь не каталог: {near}")
+        if near != path:
+            parent = os.path.dirname(path)
+            self.ensure_dir(parent)
+            self._mkdir(path, parent, private)
+            self.check(path)
+        if private:
+            _require_private_stage(path)
+            self.check(path)
+        return path
 
     def workdir(self):
         if self.work is None:
-            self.check(self.base)
-            os.makedirs(os.path.dirname(self.base), exist_ok=True)
-            if not os.path.exists(self.base):
-                _private_mkdir(self.base)
-            self.check(self.base)
+            self.ensure_dir(self.base, private=True)
             path = os.path.join(self.base, "run-" + secrets.token_hex(12))
-            _private_mkdir(path)
-            self.work = self.check(path)
+            self.work = self.ensure_dir(path, private=True)
         return self.work
 
     def close(self):
@@ -1230,6 +1343,21 @@ class _PublicationArea:
         self.check(src)
         self.check(dst)
         os.replace(src, dst)
+
+    def link_marker(self, token, marker):
+        parent = os.path.dirname(marker)
+        self.ensure_dir(parent)
+        if os.name == "nt":
+            os.link(self.check(token), self.check(marker))
+        else:
+            fd = os.open(self.check(parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                self._pin(parent, os.fstat(fd))
+                self.check(marker)
+                os.link(self.check(token), os.path.basename(marker), dst_dir_fd=fd)
+            finally:
+                os.close(fd)
+        self.check(marker)
 
 
 def _publication_path(root, rel):
@@ -1315,8 +1443,8 @@ class _PageStage:
     def _path(self, name):
         if self.temp is None:
             parent = self.area.workdir()
-            self.temp = tempfile.mkdtemp(prefix="transaction-", dir=parent)
-            self.area.check(self.temp)
+            path = os.path.join(parent, "transaction-" + secrets.token_hex(12))
+            self.temp = self.area.ensure_dir(path, private=True)
         return self.area.check(os.path.join(self.temp, name))
 
     def _write(self, name, blocks, scopes):
@@ -1361,11 +1489,22 @@ class _PageStage:
             shutil.rmtree(self.area.check(self.temp))
             self.temp = None
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, _exc, _tb):
+        try:
+            self.close()
+        except (OSError, KeyboardInterrupt):
+            if kind is None:
+                raise
+            print("web_export: подготовка не очищена, исходная ошибка сохранена")
+
     def target(self, rel):
         return self.area.check(_publication_path(self.root, rel))
 
     def install(self, src, dst):
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        self.area.ensure_dir(os.path.dirname(dst))
         self.area.replace(src, dst)
 
     def publish(self, files, headers, owners=None):
@@ -1387,12 +1526,12 @@ class _PageStage:
         changed, markers = [], []
         self.keep = True
         try:
-            for rel in headers:
+            for i, rel in enumerate(headers):
                 marker_rel = os.path.join(os.path.dirname(rel), WEB_PUBLICATION_PENDING)
                 marker = self.target(marker_rel)
-                os.makedirs(os.path.dirname(marker), exist_ok=True)
-                os.close(os.open(self.target(marker_rel), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-                markers.append(marker)
+                token = self.write(f"marker-token-{i}", b"")
+                markers.append((marker, token))
+                self.area.link_marker(token, marker)
             for rel, src in files:
                 dst = self.target(rel)
                 changed.append(rel)
@@ -1408,14 +1547,30 @@ class _PageStage:
             else:
                 self.keep = False
             raise
-        self._clear_markers(markers)
+        try:
+            self._clear_markers(markers)
+        except KeyboardInterrupt:
+            # Публикация завершена. Дочистить барьер, но не откатывать видимые страницы.
+            try:
+                self._clear_markers(markers)
+            except (OSError, KeyboardInterrupt):
+                pass
+            else:
+                self.keep = False
+            raise
         self.keep = False
         for rel in backups:
             dst = self.target(rel)
             self.usage.record(dst, owners[rel] if owners is not None else self.added.keys() - {None})
 
     def _clear_markers(self, markers):
-        for marker in markers:
+        for marker, token in markers:
+            try:
+                ours = os.path.samestat(_physical_lstat(self.area.check(marker)), _physical_lstat(token))
+            except FileNotFoundError:
+                continue
+            if not ours:
+                raise _UnsafePublicationPath(f"не подтверждена идентичность маркера: {marker}")
             os.unlink(self.area.check(marker))
 
     def _restore(self, changed, backups, undo):
@@ -1772,7 +1927,7 @@ class TreeRun:
                 seed = self.page_seeds.get("/".join(parts[:-1]))
                 scopes = {seed} if seed else all_seeds
             else:
-                continue
+                scopes = all_seeds  # Нераспознанные физические байты не бесплатны.
             self.disk.record(path, scopes, info)
         self.area.inventory.clear()
 
@@ -1782,21 +1937,19 @@ class TreeRun:
 
     def write_artifact(self, rel, text, origin=None):
         scope = self.disk.scopes(origin) or (self.disk_limits.keys() - {None})
-        stage = self.stage(scope)
-        try:
+        with self.stage(scope) as stage:
             dst = stage.target(rel)
             src = stage.write("artifact", text.encode("utf-8"))
             stage.install(src, dst)
             self.disk.record(dst, scope)
-        finally:
-            stage.close()
 
     def run(self):
         out = self.mirror.out
         try:
-            os.makedirs(out, exist_ok=True)
             if self.area:
-                self.area.check(out)
+                self.area.ensure_dir(out)
+            else:
+                os.makedirs(out, exist_ok=True)
         except OSError as e:
             print(f"web_export: зеркало {out} не создаётся: {e}")
             return 2
@@ -2128,14 +2281,10 @@ class TreeRun:
         seed = (rec["seed"], rec["seed_query_sha256"])
         stage = self.stage((seed,))
         try:
-            rec2, saved_entries = self._prepare_page(stage, rec, body, assets, idx_rel)
+            with stage:
+                rec2, saved_entries = self._prepare_page(stage, rec, body, assets, idx_rel)
         except KeyboardInterrupt:
             self.publication_failed = stage.keep
-            try:
-                stage.close()
-            except OSError:
-                print("web_export: прерванная подготовка не очищена")
-            stage.keep = True  # Не повторять уборку в finally и не потерять RC 130.
             raise
         except OSError as exc:
             if _disk_full(exc) or exc.errno == errno.EXDEV or isinstance(exc, _UnsafePublicationPath):
@@ -2156,8 +2305,6 @@ class TreeRun:
                    else "комплект не опубликован")
             print(f"  ✗ {rec['url']} — {why}")
             return False
-        finally:
-            stage.close()
         self.page_seeds[page_dir] = seed
         rec.update(rec2)
         rec["_assets"] = sorted(saved_entries)
@@ -3325,11 +3472,42 @@ def _shared_page(stage, folder, manifest, changes):
     return rel, re.sub(r"(?m)^content_sha256: .*$", f"content_sha256: {digest}", new, count=1)
 
 
-def share_assets(root, run):
-    """Транзакция shared: локальные цели ссылок удаляются только после общего коммита."""
+def _file_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _asset_identity(stage, rel, sha):
+    """Подтверждаем именно открытый inode и его байты, а не строку манифеста."""
+    try:
+        path = stage.target(rel)
+        before = _physical_lstat(path)
+        if not stat.S_ISREG(before.st_mode) or not before.st_ino:
+            return None
+        digest = hashlib.sha256()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if _file_identity(opened) != _file_identity(before):
+                return None
+            for chunk in iter(lambda: stream.read(_CHUNK), b""):
+                digest.update(chunk)
+            after = os.fstat(stream.fileno())
+        if (digest.hexdigest() == sha and opened.st_ctime_ns == after.st_ctime_ns
+                and _file_identity(after) == _file_identity(_physical_lstat(stage.target(rel))) == _file_identity(before)):
+            return _file_identity(before)
+    except OSError as exc:
+        if _disk_full(exc) or exc.errno == errno.EXDEV:
+            raise
+        # Неподтверждённый файл принадлежит владельцу проекта.
+    return None
+
+
+def _shared_candidates(root, all_seeds, page_seeds):
     owners, manifests = {}, {}
     for folder in _page_dirs(root):
         idx = os.path.join(root, folder, "index.md")
+        if web_page_blocked(idx):
+            continue
         head, _ = file_head(idx)
         if web_page_blocked(idx) or head_scalar(head or "", "status") != "complete":
             continue
@@ -3339,86 +3517,106 @@ def share_assets(root, run):
             url, sha = ent.get("url"), ent.get("sha256")
             if url and sha and os.path.basename(name) == name and name not in (".", "..", "manifest.json"):
                 owners.setdefault((url, sha), []).append((folder, name, ent))
-    all_seeds = run.disk_limits.keys() - {None}
-    page_scopes = {folder: {run.page_seeds[folder]} if folder in run.page_seeds else all_seeds
-                   for folder in manifests}
-    stage = run.stage(all_seeds | set(run.page_seeds.values()))
-    root_man = load_manifest(root, "")
+    page_scopes = {folder: {page_seeds[folder]} if folder in page_seeds else all_seeds for folder in manifests}
+    return owners, manifests, page_scopes
+
+
+def _shared_locals(stage, rows, sha):
+    for folder, name, ent in rows:
+        if ent.get("shared") or ent.get("stored") == "shared":
+            continue
+        rel = f"{folder}/{ASSET_DIR}/{name}".lstrip("/")
+        identity = _asset_identity(stage, rel, sha)
+        if identity is not None:
+            yield folder, name, ent, rel, identity
+
+
+def _shared_root(stage, run, owners, page_scopes, manifests, all_seeds):
+    root_man = load_manifest(stage.root, "")
     root_man["shared"] = True
-    moves, changes, remove, scopes = [], {}, [], {}
+    moves, changes, scopes = [], {}, {}
     moved = 0
-    try:
-        for (url, sha), rows in sorted(owners.items()):
-            if len({folder for folder, _, _ in rows}) < 2:
-                continue
-            local = [(d, n, ent) for d, n, ent in rows if not ent.get("shared")
-                     and ent.get("stored") != "shared"]
-            if not local:
-                continue
-            first_dir, first_name, first_ent = local[0]
-            src = stage.target(f"{first_dir}/{ASSET_DIR}/{first_name}".lstrip("/"))
-            if _sha256_file(src) != sha:
-                continue
-            name, already = _shared_name(stage, root_man, first_name, url, sha)
-            if not name:
-                continue
-            asset_rel = f"{ASSET_DIR}/{name}"
-            asset_scopes = set().union(*(page_scopes[d] for d, _, _ in rows))
-            if already:
-                # Та же физическая цель теперь относится и к новым источникам.
-                existing = stage.target(asset_rel)
-                asset_scopes |= run.disk.scopes(existing)
-                missing = {k for k in asset_scopes if not run.disk.present(existing, k)}
-                stage._charge(os.path.getsize(existing), missing)
-                scopes[asset_rel] = asset_scopes
-            else:
-                if asset_rel in scopes:  # Имя мог занять другой asset в этом же комплекте.
-                    continue
-                moves.append((asset_rel, stage.reuse(src, f"shared-asset-{moved}", asset_scopes)))
-                scopes[asset_rel] = asset_scopes
-            shared = dict(first_ent, stored="shared", owner_page=None, shared=True, name=name)
-            root_man["assets"][name] = shared
-            for folder, old, _ in local:
-                man = manifests[folder]["assets"]
-                if old != name and name in man and man[name].get("url") != url:
-                    continue
-                man.pop(old)
-                man[name] = dict(shared)
-                changes.setdefault(folder, {})[old] = name
-                remove.append(f"{folder}/{ASSET_DIR}/{old}".lstrip("/"))
-            moved += 1
-        if not changes:
-            return 0
+    for (url, sha), rows in sorted(owners.items()):
+        if len({folder for folder, _, _ in rows}) < 2:
+            continue
+        local = list(_shared_locals(stage, rows, sha))
+        if not local:
+            continue
+        _, first_name, first_ent, src, identity = local[0]
+        name, already = _shared_name(stage, root_man, first_name, url, sha)
+        asset_rel = f"{ASSET_DIR}/{name}"
+        if not name or asset_rel in scopes:
+            continue
+        valid = [row for row in local if row[1] == name or name not in manifests[row[0]]["assets"]]
+        if not valid:
+            continue
+        asset_scopes = set().union(*(page_scopes[d] for d, _, _ in rows))
+        if already:
+            existing = stage.target(asset_rel)
+            asset_scopes |= run.disk.scopes(existing)
+            missing = {k for k in asset_scopes if not run.disk.present(existing, k)}
+            stage._charge(os.path.getsize(existing), missing)
+        else:
+            staged = stage.reuse(stage.target(src), f"shared-asset-{moved}", asset_scopes)
+            if _sha256_file(staged) != sha or _asset_identity(stage, src, sha) != identity:
+                raise _UnsafePublicationPath("вложение изменилось во время подготовки shared")
+            moves.append((asset_rel, staged))
+        scopes[asset_rel] = asset_scopes
+        shared = dict(first_ent, stored="shared", owner_page=None, shared=True, name=name)
+        root_man["assets"][name] = shared
+        for folder, old, _, rel, identity in valid:
+            man = manifests[folder]["assets"]
+            man.pop(old)
+            man[name] = dict(shared)
+            changes.setdefault(folder, {})[old] = (name, rel, sha, identity)
+        moved += 1
+    if changes:
         root_rel = f"{ASSET_DIR}/manifest.json"
         scopes[root_rel] = all_seeds
-        writes = [(root_rel, stage.write("shared-manifest", _manifest_bytes(root_man), all_seeds))]
-        headers, final = {}, []
-        for i, (folder, replacements) in enumerate(changes.items()):
-            man = manifests[folder]
-            rel, complete = _shared_page(stage, folder, man, replacements)
-            incomplete = re.sub(r"(?m)^status: complete$", "status: incomplete", complete, count=1)
-            if incomplete == complete:
-                raise OSError("не подтверждена шапка complete для shared")
-            man_rel = f"{folder}/{ASSET_DIR}/manifest.json".lstrip("/")
-            scope = scopes[rel] = scopes[man_rel] = page_scopes[folder]
-            headers[rel] = stage.write(f"shared-incomplete-{i}", incomplete.encode(), scope)
-            writes.append((man_rel, stage.write(f"shared-manifest-{i}", _manifest_bytes(man), scope)))
-            final.append((rel, stage.write(f"shared-complete-{i}", complete.encode(), scope)))
-        stage.publish([*headers.items(), *moves, *writes, *final], headers, scopes)
-        for asset_rel, asset_scopes in scopes.items():
-            if asset_rel.startswith(f"{ASSET_DIR}/"):
-                run.disk.record(stage.target(asset_rel), asset_scopes)
-        # В случае прерывания здесь останутся только учтённые локальные дубли.
-        for rel in remove:
-            path = stage.target(rel)
-            try:
+        manifest = stage.write("shared-manifest", _manifest_bytes(root_man), all_seeds)
+        stage.publish([*moves, (root_rel, manifest)], {}, scopes)
+        for rel, scope in scopes.items():
+            run.disk.record(stage.target(rel), scope)
+    return moved, changes
+
+
+def _publish_shared_page(stage, folder, manifest, replacements, scope):
+    rel, complete = _shared_page(stage, folder, manifest, {old: row[0] for old, row in replacements.items()})
+    incomplete = re.sub(r"(?m)^status: complete$", "status: incomplete", complete, count=1)
+    if incomplete == complete:
+        raise OSError("не подтверждена шапка complete для shared")
+    man_rel = f"{folder}/{ASSET_DIR}/manifest.json".lstrip("/")
+    partial = stage.write("shared-incomplete", incomplete.encode(), scope)
+    man = stage.write("shared-page-manifest", _manifest_bytes(manifest), scope)
+    final = stage.write("shared-complete", complete.encode(), scope)
+    stage.publish([(rel, partial), (man_rel, man), (rel, final)], {rel: partial}, {rel: scope, man_rel: scope})
+    # Старые ссылки живы до коммита страницы, неподтверждённые дубли не удаляем.
+    for _, asset_rel, sha, identity in replacements.values():
+        confirmed = _asset_identity(stage, asset_rel, sha)
+        try:
+            path = stage.target(asset_rel)
+            info = _physical_lstat(path)
+            if confirmed == identity == _file_identity(info):
                 os.unlink(path)
-            except FileNotFoundError:
-                pass
-            run.disk.record(path, ())
-        return moved
-    finally:
-        stage.close()
+                info = None
+        except _UnsafePublicationPath:
+            continue  # Подменённый путь не трогаем и не вычитаем из бюджета.
+        except FileNotFoundError:
+            info = None
+        stage.usage.record(path, scope, info)
+
+
+def share_assets(root, run):
+    """Сначала общие цели, затем независимые коммиты по одному телу страницы."""
+    all_seeds = run.disk_limits.keys() - {None}
+    owners, manifests, page_scopes = _shared_candidates(root, all_seeds, run.page_seeds)
+    with run.stage(all_seeds | set(run.page_seeds.values())) as stage:
+        moved, changes = _shared_root(stage, run, owners, page_scopes, manifests, all_seeds)
+    for folder, replacements in changes.items():
+        scope = page_scopes[folder]
+        with run.stage(scope) as stage:
+            _publish_shared_page(stage, folder, manifests[folder], replacements, scope)
+    return moved
 
 
 def _prune_site(mirror, run, apply: bool) -> int:
@@ -3497,10 +3695,18 @@ def _run_impl(a) -> int:
     if not opt["allow_proxy"]:
         _common.EGRESS_PROXIES = {}
     lock = Lock()
-    if a.apply and not _VERIFY and not lock.acquire():
-        print(f"web_export: lock — другой прогон держит {LOCK_FILE}")
-        return 2
+    primary_rc = 0
     try:
+        if a.apply and not _VERIFY and not lock.acquire():
+            print(f"web_export: lock — другой прогон держит {LOCK_FILE}")
+            primary_rc = 2
+            return primary_rc
+        if area:
+            area.admit()
+        else:
+            blocked = web_recovery_path(a.out)
+            if blocked:
+                raise _UnsafePublicationPath(f"{WEB_RECOVERY_REQUIRED}: {blocked}")
         key = load_query_key(create=bool(a.apply and not _VERIFY), area=area if not _VERIFY else None)
         seeds = load_seeds()
         env = read_env()
@@ -3516,13 +3722,20 @@ def _run_impl(a) -> int:
             opt["run"]["max_assets"] = min(opt["run"]["max_assets"] or 5000, 5000)
         rc = run.run()
         if rc == 130:
+            primary_rc = 130
             if a.apply and not _VERIFY and not run.publication_failed:
-                if not save_cursor((load_cursor() + run.attempted) % len(opt["pages"]), interrupted=True, area=area):
+                try:
+                    saved = save_cursor((load_cursor() + run.attempted) % len(opt["pages"]),
+                                        interrupted=True, area=area)
+                except (OSError, KeyboardInterrupt):
+                    saved = False
+                if not saved:
                     print("web_export: не удалось сохранить курсор прерванного прогона")
             print("web_export: прервано (SIGINT)")
             return 130
         if rc == 2 or run.publication_failed:
-            return 2
+            primary_rc = 2
+            return primary_rc
         postprocess = a.apply and not _VERIFY and rc == 0 and not run.stop
         if not _VERIFY and run.learn and run.tried:
             stored = remember_hosts("WEB", run.answered) if run.answered else None
@@ -3591,7 +3804,8 @@ def _run_impl(a) -> int:
         return 0 if rc == 0 or run.stop else rc
     except KeyboardInterrupt:
         print("web_export: прервано (SIGINT)")
-        return 130
+        primary_rc = 130
+        return primary_rc
     except OSError as exc:
         if _disk_full(exc):
             print("web_export: ENOSPC — недостаточно места на диске")
@@ -3599,15 +3813,22 @@ def _run_impl(a) -> int:
             print(f"web_export: staging и цель не поддерживают атомарную замену: {exc}")
         else:
             print(f"web_export: публикация не завершена: {exc}")
-        return 2
+        primary_rc = 2
+        return primary_rc
     finally:
+        active_error = sys.exc_info()[0] is not None
         try:
-            if area:
-                area.close()
-        finally:
-            if not opt["allow_proxy"]:
-                _common.EGRESS_PROXIES = old_proxies
-            lock.release()
+            try:
+                if area:
+                    area.close()
+            finally:
+                if not opt["allow_proxy"]:
+                    _common.EGRESS_PROXIES = old_proxies
+                lock.release()
+        except (OSError, KeyboardInterrupt) as exc:
+            print(f"web_export: очистка прогона не завершена: {exc}")
+            if not primary_rc and not active_error:
+                return 130 if isinstance(exc, KeyboardInterrupt) else 2
 
 def _legacy_head(path):
     head, state = file_head(path)
@@ -3790,6 +4011,10 @@ def _rollback_layout(a) -> int:
 
 def diagnose_tree(a) -> int:
     """Read-only дерево: страницы, вложения, сироты; без summary/limit."""
+    blocked = web_recovery_path(a.out)
+    if blocked:
+        print(f"web_export: {WEB_RECOVERY_REQUIRED}: {blocked}")
+        return 2
     mirror = SiteMirror(a.out)
     tree = mirror.load_tree()
     print(f"# Дерево {a.out}\n")

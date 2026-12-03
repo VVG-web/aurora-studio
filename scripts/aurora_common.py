@@ -2374,19 +2374,57 @@ def _under_real(rr: str, ff: str) -> bool:
 
 
 WEB_PUBLICATION_PENDING = ".web-publication-pending"
+WEB_RECOVERY_REQUIRED = "требуется восстановление резерва веб-зеркала"
 
 
 def web_page_blocked(index: str) -> bool:
     """Экспортёр закрывает чтение до установки проверенного комплекта страницы."""
-    if os.path.basename(index) != "index.md":
-        return False
     try:
-        os.lstat(os.path.join(os.path.dirname(index), WEB_PUBLICATION_PENDING))
-    except FileNotFoundError:
-        return False
+        candidates = (index, os.path.realpath(index)) if os.path.islink(index) else (index,)
+        for path in candidates:
+            if os.path.basename(path) != "index.md":
+                continue
+            try:
+                os.lstat(os.path.join(os.path.dirname(path), WEB_PUBLICATION_PENDING))
+            except FileNotFoundError:
+                continue
+            return True
     except OSError:
         return True  # Не доказано, что барьера нет.
-    return True
+    return False
+
+
+def web_recovery_path(root: str) -> str:
+    """Ищет барьер, не открывая шапки и не обходя ссылки или вложения."""
+    import stat
+
+    stack = [root]
+    while stack:
+        folder = stack.pop()
+        try:
+            info = os.lstat(folder)
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                continue
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.name == WEB_PUBLICATION_PENDING:
+                        return entry.path
+                    if not entry.name.startswith(".") and entry.name != "_files" and entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return folder
+    return ""
+
+
+def project_web_recovery(root: str = ".") -> str:
+    from sources_registry import instances
+
+    roots = {os.path.join(root, "Sources", "Web")}
+    roots.update(os.path.join(root, s["path"]) for s in instances(root) if s["kind"] == "site" and s["path"])
+    return next((blocked for path in sorted(roots) if (blocked := web_recovery_path(path))), "")
 
 
 def real_inside(root: str, rel: str) -> str:
