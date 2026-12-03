@@ -133,7 +133,7 @@ def trusted_origin(prefix: str, root: str = "") -> str:
     return got if isinstance(got, str) else ""
 
 
-def _store_trusted(prefix: str, value, root: str = "") -> bool:
+def _store_trusted(prefix: str, value, root: str = "", *, write=None) -> bool:
     """Записать `value` под ключом `prefix` в файл доверенных серверов машины (вне git).
     True — записалось."""
     path = _trusted_path(root)
@@ -146,6 +146,10 @@ def _store_trusted(prefix: str, value, root: str = "") -> bool:
         if not isinstance(data, dict):
             data = {}
         data[prefix] = value
+        if write is not None:
+            with write(path) as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+            return True
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + f".{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -153,6 +157,8 @@ def _store_trusted(prefix: str, value, root: str = "") -> bool:
         os.replace(tmp, path)
         return True
     except OSError:
+        if write is not None:
+            raise
         return False    # не записалось — защиты чуть меньше, синк от этого не страдает
 
 
@@ -186,7 +192,7 @@ def trusted_hosts(prefix: str, root: str = "") -> list:
     return [h for h in got if isinstance(h, str)] if isinstance(got, list) else []
 
 
-def remember_hosts(prefix: str, hosts, root: str = "") -> bool:
+def remember_hosts(prefix: str, hosts, root: str = "", *, write=None) -> bool:
     """Источники (`схема://хост[:порт]`), на которых ключ впервые сработал, — для токена обхода
     сайтов: их может быть несколько, и они запоминаются один раз, целиком. Страница, добавленная
     в общий список позже, на другом хосте или порту токен не получит, пока человек не впишет её
@@ -196,7 +202,7 @@ def remember_hosts(prefix: str, hosts, root: str = "") -> bool:
     if not prefix or not hosts or trusted_hosts(prefix, root) \
             or not os.path.isdir(os.path.join(root or ".", ".aurora")):
         return False
-    return _store_trusted(prefix, hosts, root)
+    return _store_trusted(prefix, hosts, root, write=write)
 
 
 def net_refusal() -> str:
@@ -1216,7 +1222,7 @@ class SiteMirror(Mirror):
             keep.add(os.path.dirname(page))
         return keep
 
-    def prune(self, rels, keep=(), dry: bool = False) -> int:
+    def prune(self, rels, keep=(), dry: bool = False, *, unlink=None, rmdir=None) -> int:
         """Удалить перечисленное, кроме `keep`; сначала файлы, потом пустые папки снизу вверх.
 
         Каждый путь проходит `real_inside`: ссылка наружу не удаляется никогда. Папка
@@ -1244,6 +1250,9 @@ class SiteMirror(Mirror):
             if dry:
                 gone += 1
                 continue
+            if unlink is not None:
+                gone += bool(unlink(full))
+                continue
             try:
                 os.remove(full)
                 gone += 1
@@ -1260,12 +1269,18 @@ class SiteMirror(Mirror):
             if [n for n in here if not n.startswith(".")]:
                 continue
             for junk in here:
+                if unlink is not None:
+                    unlink(os.path.join(full, junk))
+                    continue
                 try:
                     os.remove(os.path.join(full, junk))
                 except OSError:
                     pass
             if dry:
                 gone += 1
+                continue
+            if rmdir is not None:
+                gone += bool(rmdir(full))
                 continue
             try:
                 os.rmdir(full)
