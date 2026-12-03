@@ -15,7 +15,7 @@ U32, I32, HANDLE = C.c_uint32, C.c_int32, C.c_void_p
 DELETE, READ_CONTROL, SYNCHRONIZE = 0x10000, 0x20000, 0x100000
 READ_ATTRIBUTES, DIRECTORY_LIST, TRAVERSE = 0x80, 1, 0x20
 FILE_GENERIC_READ, FILE_GENERIC_WRITE = 0x120089, 0x120116
-SHARE_ALL = 7
+SHARE_READ_WRITE, SHARE_ALL = 3, 7
 FILE_OPEN, FILE_CREATE = 1, 2
 FILE_DIRECTORY, FILE_NON_DIRECTORY = 1, 0x40
 FILE_RENAME_INFO_EX, FILE_DISPOSITION_INFO, FILE_LINK_INFORMATION = 22, 4, 11
@@ -180,7 +180,8 @@ class WinFS:
         # Absolute names are used only to obtain a handle, never to mutate.
         if os.name == 'nt' and not path.startswith('\\\\'):
             path = '\\\\?\\' + path
-        handle = self._open_dir(path, access, SHARE_ALL, None, 3, BACKUP_SEMANTICS | OPEN_REPARSE_POINT, None)
+        handle = self._open_dir(path, access, SHARE_READ_WRITE, None, 3,
+                                BACKUP_SEMANTICS | OPEN_REPARSE_POINT, None)
         self._ok('CreateFileW', handle not in (None, HANDLE(-1).value))
         with self.owned(handle):
             self._assert_kind(handle, directory=True)
@@ -281,17 +282,30 @@ class WinFS:
         chars = C.create_string_buffer(raw + b'\0\0')
         nt_name = _Unicode(len(raw), len(raw) + 2, C.addressof(chars))
         io, handle = _IOStatus(), HANDLE()
-        with self._descriptor(private) as descriptor:
-            obj = _ObjectAttributes(C.sizeof(_ObjectAttributes), parent, C.pointer(nt_name),
-                                    0x40, descriptor, None)  # OBJ_CASE_INSENSITIVE
-            # There are no intermediate components. Open the leaf itself, including
-            # a reparse point, then inspect it on the returned handle before any use.
-            options = (FILE_DIRECTORY if directory else FILE_NON_DIRECTORY) | 0x20 | OPEN_REPARSE_POINT
-            status = self._create(C.byref(handle), access | SYNCHRONIZE | READ_ATTRIBUTES,
-                                  C.byref(obj), C.byref(io), None, 0 if directory else 0x80,
-                                  share, FILE_CREATE if create else FILE_OPEN, options, None, 0)
-            self._status('NtCreateFile', status)
-        return handle.value
+        if directory:
+            share &= SHARE_READ_WRITE
+        try:
+            with self._descriptor(private) as descriptor:
+                obj = _ObjectAttributes(C.sizeof(_ObjectAttributes), parent, C.pointer(nt_name),
+                                        0x40, descriptor, None)  # OBJ_CASE_INSENSITIVE
+                # Only a leaf: open a reparse point itself and inspect it on the returned handle.
+                options = (FILE_DIRECTORY if directory else FILE_NON_DIRECTORY) | 0x20 | OPEN_REPARSE_POINT
+                status = self._create(C.byref(handle), access | SYNCHRONIZE | READ_ATTRIBUTES,
+                                      C.byref(obj), C.byref(io), None, 0 if directory else 0x80,
+                                      share, FILE_CREATE if create else FILE_OPEN, options, None, 0)
+                self._status('NtCreateFile', status)
+            return handle.value
+        except BaseException:
+            # A signal can arrive after the kernel fills the HANDLE, before Python has the status.
+            if handle.value is not None:
+                with self.owned(handle.value):
+                    if create and access & DELETE:
+                        try:
+                            self.dispose(handle.value)
+                        except OSError:
+                            pass  # Preserve the original interruption, but always close.
+                    raise
+            raise
 
     def adopt(self, handle, flags):
         return self._adopt(handle, (flags & (os.O_WRONLY | os.O_RDWR)) | getattr(os, 'O_BINARY', 0))

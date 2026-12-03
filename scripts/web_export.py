@@ -36,14 +36,13 @@ import json
 import os
 import re
 import secrets
-import shutil
 import socket
 import ssl
 import stat
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, timedelta
 from functools import lru_cache
 import urllib.parse
@@ -932,30 +931,7 @@ class Lock:
         self.identity = None
 
     def acquire(self) -> bool:
-        if self.area:
-            return self._acquire_windows()
-        try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        except OSError:
-            return False
-        try:
-            if os.path.exists(self.path):
-                age = time.time() - os.path.getmtime(self.path)
-                if age < 6 * 3600:
-                    return False
-                os.remove(self.path)
-        except OSError:
-            pass
-        try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            self._write_lock(fd)
-            return True
-        except OSError:
-            return False
-
-    def _acquire_windows(self):
         path = os.path.abspath(self.path)
-        self.area.ensure_dir(os.path.dirname(path))
         try:
             before = _physical_lstat(path)
         except FileNotFoundError:
@@ -965,6 +941,7 @@ class Lock:
                 return False
             if not self.area.unlink(path, expected=_file_identity(before)):
                 return False
+        self.area.ensure_dir(os.path.dirname(path))
         try:
             fd = self.area.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
@@ -974,24 +951,20 @@ class Lock:
 
     def _write_lock(self, fd):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            if self.area:
-                self.identity = self.area.win.fd_identity(f.fileno())
-                self.held = True
+            self.identity = (self.area.win.fd_identity(f.fileno()) if self.area.win
+                             else _file_identity(os.fstat(f.fileno()))[:2])
+            self.held = True
             json.dump({"pid": os.getpid(), "host": socket.gethostname(),
                        "at": int(time.time())}, f)
         self.held = True
 
     def release(self) -> None:
         if self.held:
-            if self.area:
-                if not self.area._win_unlink(os.path.abspath(self.path), None, None, native_id=self.identity):
-                    raise WinFSError(errno.EIO, "Windows lock file ID changed")
-                self.held = False
-                return
-            try:
-                os.remove(self.path)
-            except OSError:
-                pass
+            path = os.path.abspath(self.path)
+            removed = (self.area._win_unlink(path, None, None, native_id=self.identity) if self.area.win
+                       else self.area.unlink(path, expected=self.identity))
+            if not removed:
+                raise _UnsafePublicationPath("изменился ID файла lock")
             self.held = False
 
 
@@ -1043,6 +1016,10 @@ def _disk_full(exc):
 
 
 class _UnsafePublicationPath(OSError):
+    pass
+
+
+class _MovedPublicationDirectory(_UnsafePublicationPath):
     pass
 
 
@@ -1149,6 +1126,17 @@ def _physical_lstat(path):
     return info
 
 
+def _posix_fd_path(fd):
+    if sys.platform == "darwin":
+        import fcntl
+
+        raw = fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), bytes(1024))
+        return os.fsdecode(raw.split(b"\0", 1)[0])
+    if sys.platform == "linux":
+        return os.readlink(f"/proc/self/fd/{fd}")
+    raise OSError(errno.ENOTSUP, "путь закреплённого каталога не поддерживается")
+
+
 def _windows_publication_api():
     if os.name != "nt":
         return None
@@ -1173,8 +1161,7 @@ class _PublicationArea:
 
     def __init__(self, out):
         self.win = _windows_publication_api()
-        if not self.win and (not self._dir_fd_supported or not hasattr(os, "O_NOFOLLOW")
-                             or not shutil.rmtree.avoids_symlink_attacks):
+        if not self.win and (not self._dir_fd_supported or not hasattr(os, "O_NOFOLLOW")):
             raise _UnsafePublicationPath("платформа не подтверждает мутации через закреплённые каталоги")
         self.out = os.path.realpath(out) if _VERIFY else os.path.abspath(out)
         state = os.path.join(os.path.dirname(self.out), STATE_DIR) if _VERIFY else STATE_DIR
@@ -1199,8 +1186,6 @@ class _PublicationArea:
         self.inventory = []
         if os.path.lexists(self.base):
             self._require_private(self.base)
-        for _ in self._mirror_files(recovery=False):
-            pass
 
     def preflight(self, path):
         near, info = self._checked_nearest(path)
@@ -1254,27 +1239,20 @@ class _PublicationArea:
             self._require_private(self.base)
             if os.listdir(self.base):
                 raise _UnsafePublicationPath("требуется восстановление резерва")
-        return list(self._mirror_files(recovery=True))
+        return list(self._mirror_files())
 
-    def _mirror_files(self, *, recovery):
+    def _mirror_files(self):
         if os.path.lexists(self.out) and not os.path.isdir(self.out):
             raise _UnsafePublicationPath("зеркало не каталог")
         stack = [self.out] if os.path.isdir(self.out) else []
         while stack:
             folder = stack.pop()
-            if self.win and not recovery:
-                self.preflight(folder)
             with os.scandir(self.check(folder)) as entries:
                 for entry in entries:
                     path = entry.path
-                    if recovery and (entry.name.startswith(".web-stage-") or entry.name == WEB_PUBLICATION_PENDING):
+                    if entry.name.startswith(".web-stage-") or entry.name == WEB_PUBLICATION_PENDING:
                         raise _UnsafePublicationPath("требуется восстановление резерва")
-                    try:
-                        info = _physical_lstat(path)
-                    except FileNotFoundError:
-                        if recovery:
-                            raise
-                        continue  # Другой Apply удалил имя до захвата lock.
+                    info = _physical_lstat(path)
                     if info.st_dev != self.device or _local_volume(path) != self.volume:
                         raise _UnsafePublicationPath(f"другой том или область rename: {path}")
                     is_dir = stat.S_ISDIR(info.st_mode)
@@ -1314,6 +1292,16 @@ class _PublicationArea:
         if not _private_windows_sddl(self.win.private_sddl(handle), _windows_user_sid()):
             raise _UnsafePublicationPath(f"каталог staging не приватный: {path}")
 
+    def _posix_verify(self, path, fd):
+        try:
+            actual = _posix_fd_path(fd)
+            info = _physical_lstat(path)
+        except OSError as exc:
+            raise _MovedPublicationDirectory(f"не подтверждён путь закреплённого каталога: {path}") from exc
+        if (actual != path or not stat.S_ISDIR(info.st_mode)
+                or (info.st_dev, info.st_ino) != self.pins.get(os.path.normcase(path))):
+            raise _MovedPublicationDirectory(f"изменился путь закреплённого каталога: {path}")
+
     @contextmanager
     def directory(self, parent, *, private=False, mutate=True):
         near, _ = self._checked_nearest(parent)
@@ -1341,6 +1329,7 @@ class _PublicationArea:
             if self.win:
                 self._win_mkdir(path, parent, fd, private)
             else:
+                self._posix_verify(parent, fd)
                 os.mkdir(os.path.basename(path), 0o700 if private else 0o777, dir_fd=fd)
 
     def ensure_dir(self, path, private=False):
@@ -1379,6 +1368,7 @@ class _PublicationArea:
             else:
                 raise FileExistsError(path)
             try:
+                self._posix_verify(parent, fd)
                 os.mkdir(name, 0o700, dir_fd=fd)
                 _require_private_stage(self.check(path))
                 register(path)
@@ -1386,6 +1376,7 @@ class _PublicationArea:
                 # Эксклюзивное случайное имя внутри уже приватного родителя.
                 # rmdir не удалит ни чужую ссылку, ни каталог с резервом.
                 try:
+                    self._posix_verify(parent, fd)
                     os.rmdir(name, dir_fd=fd)
                     register(None)
                 except (OSError, KeyboardInterrupt):
@@ -1398,26 +1389,38 @@ class _PublicationArea:
 
     def remove_stage(self, path, *, empty=False):
         parent = os.path.dirname(path)
+        if not self.win and not empty:
+            # Transaction staging is flat; never traverse an unexpected subdirectory.
+            with self.directory(path) as fd:
+                for name in os.listdir(fd):
+                    self._posix_verify(path, fd)
+                    os.unlink(name, dir_fd=fd)
         with self.directory(parent, private=bool(self.win)) as fd:
-            name = os.path.basename(path)
             if self.win:
                 self._win_remove_stage(path, parent, fd, empty)
                 return
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            self._pin(path, info)
-            if empty:
-                try:
-                    os.rmdir(name, dir_fd=fd)
-                except OSError as exc:
-                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                        raise
-            else:
-                shutil.rmtree(name, dir_fd=fd)
+            self._posix_rmdir(path, parent, fd, allow_nonempty=empty)
+
+    def _posix_rmdir(self, path, parent, fd, *, allow_nonempty):
+        name = os.path.basename(path)
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        self._pin(path, info)
+        self._posix_verify(parent, fd)
+        try:
+            os.rmdir(name, dir_fd=fd)
+        except OSError as exc:
+            if not allow_nonempty or exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+            return False
+        return True
 
     def open(self, path, flags, mode=0o600):
         if self.win:
             return self._win_open(path, flags)
-        with self.directory(os.path.dirname(path)) as fd:
+        parent = os.path.dirname(path)
+        with self.directory(parent) as fd:
+            if flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_TRUNC):
+                self._posix_verify(parent, fd)
             return os.open(os.path.basename(path), flags | os.O_NOFOLLOW, mode, dir_fd=fd)
 
     def read(self, path, *, binary=False):
@@ -1432,8 +1435,15 @@ class _PublicationArea:
     def _pair(self, src, dst):
         self.check(src)
         self.check(dst)
-        with self.directory(os.path.dirname(src)) as src_fd, self.directory(os.path.dirname(dst)) as dst_fd:
-            yield os.path.basename(src), os.path.basename(dst), {"src_dir_fd": src_fd, "dst_dir_fd": dst_fd}
+        source, target = map(os.path.dirname, (src, dst))
+        with self.directory(source) as src_fd:
+            same = os.path.normcase(source) == os.path.normcase(target)
+            with (nullcontext(src_fd) if same else self.directory(target)) as dst_fd:
+                if not self.win:
+                    self._posix_verify(source, src_fd)
+                    if not same:
+                        self._posix_verify(target, dst_fd)
+                yield os.path.basename(src), os.path.basename(dst), {"src_dir_fd": src_fd, "dst_dir_fd": dst_fd}
 
     def replace(self, src, dst):
         if self.win:
@@ -1457,7 +1467,8 @@ class _PublicationArea:
         self.check(path)
         if self.win:
             return self._win_unlink(path, expected, verified_ctime)
-        with self.directory(os.path.dirname(path)) as fd:
+        parent = os.path.dirname(path)
+        with self.directory(parent) as fd:
             name = os.path.basename(path)
             if verified_ctime is not None:
                 opened = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -1468,6 +1479,7 @@ class _PublicationArea:
                             or info.st_ctime_ns != verified_ctime.get(expected)
                             or _file_identity(current) != expected or current.st_ctime_ns != info.st_ctime_ns):
                         return False
+                    self._posix_verify(parent, fd)
                     os.unlink(name, dir_fd=fd)
                     after = os.fstat(opened)
                     if _file_identity(after) == expected and after.st_nlink == info.st_nlink - 1:
@@ -1477,8 +1489,9 @@ class _PublicationArea:
                 return True
             if expected is not None:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if not stat.S_ISREG(info.st_mode) or _file_identity(info) != expected:
+                if not stat.S_ISREG(info.st_mode) or _file_identity(info)[:len(expected)] != expected:
                     return False
+            self._posix_verify(parent, fd)
             os.unlink(name, dir_fd=fd)
         return True
 
@@ -1532,10 +1545,12 @@ class _PublicationArea:
                 return False
         return True
 
-    def _win_rmdir(self, path):
+    def rmdir(self, path):
         parent = os.path.dirname(path)
         with self.directory(parent) as fd:
-            return self._win_remove_stage(path, parent, fd, True, private=False)
+            if self.win:
+                return self._win_remove_stage(path, parent, fd, True, private=False)
+            return self._posix_rmdir(path, parent, fd, allow_nonempty=True)
 
     def _win_open(self, path, flags):
         create = bool(flags & os.O_CREAT)
@@ -3709,7 +3724,7 @@ def _read_shared_manifest(area):
                 or not isinstance(data.get("assets"), dict)
                 or any(not _valid_shared_entry(name, entry) for name, entry in data["assets"].items())):
             raise ValueError("неизвестный формат shared")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         if isinstance(exc, OSError) and _disk_full(exc):
             raise
         raise _UnsafePublicationPath(f"FOREIGN: не подтверждён корневой manifest: {path}") from exc
@@ -3892,6 +3907,8 @@ def _remove_shared_locals(stage, committed, sha, hashes):
                 except FileNotFoundError:
                     pass
             stage.usage.record(path, scope)
+        except _MovedPublicationDirectory:
+            raise
         except _UnsafePublicationPath:
             continue  # Подменённый родитель не трогаем и не вычитаем из бюджета.
 
@@ -3976,8 +3993,7 @@ def _prune_site(mirror, run, apply: bool) -> int:
     if not apply:
         print(f"\n(dry-run) будет удалено файлов: {len(extra)}")
         return 0
-    gone = (mirror.prune(extra, keep, unlink=run.area.unlink, rmdir=run.area._win_rmdir) if run.area.win
-            else mirror.prune(extra, keep))
+    gone = mirror.prune(extra, keep, unlink=run.area.unlink, rmdir=run.area.rmdir)
     print(f"\nУдалено файлов снятых ссылок: {gone} (карточками занято: {len(cited)})")
     return 0
 
@@ -4019,7 +4035,7 @@ def _run_impl(a) -> int:
     if not opt["allow_proxy"]:
         _common.EGRESS_PROXIES = {}
     lock = Lock()
-    if area and area.win:
+    if area:
         lock.area = area
     primary_rc = 0
     try:

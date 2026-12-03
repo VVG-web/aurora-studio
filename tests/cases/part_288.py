@@ -275,7 +275,7 @@ def test_web_disk_sigint_after_private_mkdir_leaves_no_empty_reserve(tmp):
 def test_web_disk_unproven_descriptor_platform_refuses_before_lock(tmp):
     W = _w()
     with patch.object(W, '_windows_publication_api', return_value=None), \
-            patch.object(W.shutil.rmtree, "avoids_symlink_attacks", False), \
+            patch.object(W._PublicationArea, '_dir_fd_supported', False), \
             patch.object(W.Lock, "acquire", side_effect=AssertionError("lock before admission")):
         rc, out, text = _run(tmp, _cfg(0, 0), {"https://site.example/": _page_links()})
     assert rc == 2 and "закреплённые каталоги" in text and not out.exists(), text
@@ -1068,7 +1068,7 @@ def test_web_symlink_refuses_parent_swap_before_marker(tmp):
 
 
 @test
-def test_web_symlink_parent_swap_at_syscall_does_not_mutate_foreign(tmp):
+def test_web_symlink_parent_swap_after_pin_refuses_before_mutation(tmp):
     if os.name == 'nt':
         raise SkipTest('POSIX syscall fixture; Windows handle fixtures exercise the equivalent separately')
     W = _w()
@@ -1091,17 +1091,20 @@ def test_web_symlink_parent_swap_at_syscall_does_not_mutate_foreign(tmp):
             area.admit()
             source = Path(area.workdir()) / "source"
             source.write_bytes(b"new")
-            actual = getattr(os, operation)
+            verify = W._PublicationArea._posix_verify
             moved = root / "displaced"
             calls = []
 
-            def swap(*args, **kwargs):
-                calls.append((args, kwargs))
-                parent.rename(moved)
-                parent.symlink_to(alien, target_is_directory=True)
-                return actual(*args, **kwargs)
+            def swap(area, expected, fd):
+                if expected == str(parent):
+                    calls.append(W._posix_fd_path(fd))
+                    parent.rename(moved)
+                    parent.symlink_to(alien, target_is_directory=True)
+                    assert W._posix_fd_path(fd) == str(moved)
+                return verify(area, expected, fd)
 
-            with patch.object(os, operation, swap):
+            with patch.object(W._PublicationArea, '_posix_verify', swap), \
+                    patch.object(os, operation, side_effect=AssertionError('mutation before path check')):
                 try:
                     if operation == "unlink":
                         area.unlink(str(path))
@@ -1109,15 +1112,18 @@ def test_web_symlink_parent_swap_at_syscall_does_not_mutate_foreign(tmp):
                         area.link_marker(str(source), str(path))
                     else:
                         area.replace(str(source), str(path))
-                except W._UnsafePublicationPath:
-                    pass  # После syscall обнаруживается уже подменённый путь.
-            assert len(calls) == 1 and calls[0][0][-1] == leaf and calls[0][1], calls
+                except W._MovedPublicationDirectory:
+                    pass
+                else:
+                    raise AssertionError('moved directory was accepted')
+            assert calls == [str(parent)], calls
             assert _bundle(alien) == before, operation
             relocated = moved / leaf
-            if operation == "unlink":
+            if operation == "link":
                 assert not relocated.exists(), calls
             else:
-                assert relocated.read_bytes() == b"new", calls
+                assert relocated.read_bytes() == b"old", calls
+            assert source.read_bytes() == b'new'
 
 
 def _assert_public_recovery(tmp, cfg, routes, index):
@@ -1488,6 +1494,7 @@ class _WinDLL:
 
         self.c, self.f = C, F
         self.handles, self.descriptors, self.calls, self.pending = {}, {}, [], {}
+        self.directory_shares = {}
         self.sid = 'S-1-5-21-1-2-3-1001'
         self.acl = f'O:{self.sid}D:P(A;OICI;FA;;;{self.sid})'
         self.fail, self.on_call, self.error = None, None, 5
@@ -1513,14 +1520,28 @@ class _WinDLL:
         return fd
 
     def _CreateFileW(self, path, access, share, security, mode, flags, template):
-        self.log('directory', path, access, flags)
-        assert security is None and template is None and share == 7 and mode == 3
+        self.log('directory', path, access, flags, share)
+        assert security is None and template is None and mode == 3
         assert flags == 0x02200000
         if self.fail == 'directory':
             return self.f.HANDLE(-1).value
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if access & self.f.DELETE and self._delete_denied(os.fstat(fd)):
+            os.close(fd)
+            self.error = 32
+            return self.f.HANDLE(-1).value
         self.handles[fd] = None
+        self.directory_shares[fd] = share
         return fd
+
+    def _delete_denied(self, info):
+        return any(not share & 4 and os.path.samestat(info, os.fstat(fd))
+                   for fd, share in self.directory_shares.items())
+
+    def move_directory(self, parent, moved):
+        if self._delete_denied(parent.stat()):
+            raise PermissionError(errno.EACCES, 'ERROR_SHARING_VIOLATION', str(parent))
+        parent.rename(moved)
 
     def _GetFileInformationByHandleEx(self, fd, kind, dest, size):
         import stat
@@ -1579,6 +1600,7 @@ class _WinDLL:
             parent, name, is_dir = self.pending.pop(fd)
             (os.rmdir if is_dir else os.unlink)(name, dir_fd=parent)
         self.handles.pop(fd)
+        self.directory_shares.pop(fd, None)
         os.close(fd)
         return 1
 
@@ -1588,6 +1610,7 @@ class _WinDLL:
         is_dir, create = bool(options & 1), disp == 2
         self.log('open-at', oa.root, name, create, is_dir, bool(oa.security))
         assert oa.root in self.handles and oa.attributes == 0x40 and options & 0x200020 == 0x200020
+        assert not is_dir or not _share & 4
         assert disp in (1, 2) and attrs == (0 if is_dir else 0x80)
         assert not any(x in name for x in '/\\:')
         if self.fail == 'create' and create:
@@ -1606,7 +1629,10 @@ class _WinDLL:
         except FileExistsError:
             return -183
         self.handles[fd] = oa.root, name, is_dir
+        if is_dir:
+            self.directory_shares[fd] = _share
         out._obj.value = fd
+        self.log('opened-at', fd, name, create, is_dir)
         return 0
 
     def _RtlNtStatusToDosError(self, status):
@@ -1686,7 +1712,7 @@ def test_web_disk_windows_apply_uses_relative_winapi_and_preserves_previous_on_f
         for i, event in enumerate(dll.calls):
             op = event[0]
             if op == 'directory':
-                assert event[2] & dll.f.DELETE and event[3] == 0x02200000
+                assert event[2] & dll.f.DELETE and event[3:] == (0x02200000, 3)
             elif op == 'rename':
                 assert event[4] == 3 and dll.calls[i - 1] == ('identity', event[2])
                 assert ('identity', event[2]) in dll.calls[i + 1:i + 5]
@@ -1793,7 +1819,7 @@ def test_web_disk_windows_create_and_dispose_failure_never_fall_back(tmp):
 
 
 @test
-def test_web_disk_windows_dir_swap_at_rename_cannot_redirect_winapi(tmp):
+def test_web_disk_windows_directory_share_blocks_swap_before_rename(tmp):
     W, dll = _w(), _windows_fake()
     mirror, foreign = tmp / 'mirror', tmp / 'foreign'
     parent, moved = mirror / 'parent', mirror / 'moved'
@@ -1804,22 +1830,29 @@ def test_web_disk_windows_dir_swap_at_rename_cannot_redirect_winapi(tmp):
     source = mirror / 'src'
     source.write_bytes(b'new')
 
+    denied = []
+
     def swap(op, *_args):
         if op == 'rename':
-            parent.rename(moved)
-            parent.symlink_to(foreign, target_is_directory=True)
+            try:
+                dll.move_directory(parent, moved)
+            except PermissionError as exc:
+                denied.append(str(exc))
+                assert (parent / 'dst').read_bytes() == b'old'
+            else:
+                raise AssertionError('directory can be moved with a publication handle open')
 
     with _in_project(tmp), patch.object(W, '_windows_publication_api', dll.api), \
             patch.object(W, '_windows_user_sid', lambda: dll.sid):
         area = W._PublicationArea(str(mirror))
         dll.on_call = swap
-        try:
-            area.replace(str(source), str(parent / 'dst'))
-        except W._UnsafePublicationPath:
-            pass
-        else:
-            raise AssertionError('substitution not detected')
-    assert (moved / 'dst').read_bytes() == b'new'
+        area.replace(str(source), str(parent / 'dst'))
+        dll.on_call = None
+        (parent / 'same-dir-source').write_bytes(b'same dir')
+        area.replace(str(parent / 'same-dir-source'), str(parent / 'same-dir-target'))
+        assert (parent / 'same-dir-target').read_bytes() == b'same dir'
+    assert len(denied) == 1 and 'ERROR_SHARING_VIOLATION' in denied[0]
+    assert not moved.exists() and (parent / 'dst').read_bytes() == b'new'
     assert (foreign / 'dst').read_bytes() == b'foreign' and not dll.handles
 
 
@@ -1872,3 +1905,108 @@ def test_web_disk_windows_posix_rename_keeps_open_reader_and_replaces_name(tmp):
             assert reader.read() == b'old' and dst.read_bytes() == b'new'
         area.close()
     assert not source.exists()
+
+
+@test
+def test_web_disk_windows_sigint_inside_nt_create_leaves_no_handle_or_directory(tmp):
+    W = _w()
+    for prefix in ('run-', 'transaction-'):
+        dll = _windows_fake()
+        case, hits = tmp / prefix, []
+
+        def interrupt(op, *args):
+            if op == 'opened-at' and args[1].startswith(prefix) and args[2:] == (True, True):
+                hits.append(args[0])  # HANDLE already filled, NtCreateFile has not returned to Python.
+                raise KeyboardInterrupt()
+
+        cfg, routes = _cfg(0, 0), {'https://site.example/': _page_links()}
+        dll.on_call = interrupt
+        with patch.object(W, '_windows_publication_api', dll.api), patch.object(W, '_windows_user_sid', lambda: dll.sid):
+            rc, _, text = _run(case, cfg, routes)
+            stage = case / 'p/.aurora/state/web-stage'
+            assert rc == 130 and len(hits) == 1 and not dll.handles and not dll.directory_shares, text
+            assert not list(stage.iterdir()), list(stage.iterdir())
+            dll.on_call = None
+            rc, out, text = _run(case, cfg, routes)
+            assert rc == 0 and len(_indexes(out)) == 1 and not dll.handles and not list(stage.iterdir()), text
+
+
+@test
+def test_web_disk_windows_busy_preflight_does_not_open_or_scan_pages(tmp):
+    W, dll = _w(), _windows_fake()
+    proj = tmp / 'p'
+    state = proj / '.aurora/state'
+    state.mkdir(parents=True)
+    lock = state / 'web-sync.lock'
+    lock.write_bytes(b'business as usual')
+    seed = 'https://site.example/'
+    measured = []
+    with patch.object(W, '_windows_publication_api', dll.api), patch.object(W, '_windows_user_sid', lambda: dll.sid), \
+            patch.object(W._PublicationArea, '_mirror_files', side_effect=AssertionError('inventory before busy')):
+        for n in (0, 128):
+            if n:
+                for i in range(n):
+                    page = proj / 'Sources/Web' / str(i) / '_files'
+                    page.mkdir(parents=True)
+                    (page.parent / 'index.md').write_bytes(b'old')
+            else:
+                (proj / 'Sources/Web').mkdir(parents=True)
+            dll.calls.clear()
+            rc, _, text = _run(tmp, _cfg(0, 0), {seed: _page_links()})
+            assert rc == 2 and 'другой прогон держит' in text and not dll.handles, text
+            dirs = [e[1] for e in dll.calls if e[0] == 'directory']
+            assert not any(str(proj / 'Sources/Web') + os.sep in path for path in dirs), dirs
+            measured.append((len(dirs), sum(e[0] == 'identity' for e in dll.calls)))
+    assert measured == [(8, 16), (8, 16)] and lock.read_bytes() == b'business as usual', measured
+
+
+@test
+def test_web_disk_foreign_recursive_root_manifest_refuses_without_mutation(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    out, state = folder.parent, tmp / 'p/.aurora'
+    manifest = out / '_files/manifest.json'
+    manifest.parent.mkdir(exist_ok=True)
+    n = sys.getrecursionlimit() + 100
+    manifest.write_bytes(b'[' * n + b'0' + b']' * n)
+    before = _bundle(out), _bundle(state)
+    with patch.object(W, 'load_query_key', side_effect=AssertionError('preparation before FOREIGN refusal')):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links()})
+    assert rc == 2 and 'FOREIGN' in text and before == (_bundle(out), _bundle(state)), text
+
+
+@test
+def test_web_symlink_posix_prune_does_not_delete_in_moved_or_substitute_directory(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX fd pathname fixture')
+    W = _w()
+    seed, cfg = 'https://site.example/', _cfg(0, 0)
+    routes = {seed: _page_links()}
+    rc, root, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    # This test targets the deletion callback, not the independent FOREIGN gate.
+    manifest = _indexes(root)[0].parent / '_files/manifest.json'
+    manifest.unlink()
+    manifest.parent.rmdir()
+    folder, moved, foreign = root / 'old-docs', tmp / 'moved', tmp / 'foreign'
+    folder.mkdir()
+    foreign.mkdir()
+    leaf = 'promoted.md'
+    (folder / leaf).write_bytes(b'original')
+    (foreign / leaf).write_bytes(b'foreign')
+    hits, verify = [], W._PublicationArea._posix_verify
+
+    def swap(area, parent, fd):
+        if parent == str(folder):
+            hits.append(W._posix_fd_path(fd))
+            folder.rename(moved)
+            folder.symlink_to(foreign, target_is_directory=True)
+        verify(area, parent, fd)
+
+    with patch.object(W.TreeRun, '_prepare_page', return_value=({'content_sha256': 'unchanged'}, {})), \
+            patch.object(W.SiteMirror, 'extra_files', return_value=[f'old-docs/{leaf}']), \
+            patch.object(W, 'is_promoted_document', return_value=True), \
+            patch.object(W._PublicationArea, '_posix_verify', swap):
+        rc, _, text = _run(tmp, cfg, routes, argv=('--apply', '--prune'))
+    assert rc == 2 and hits == [str(folder)] and 'закреплённого каталога' in text, text
+    assert (moved / leaf).read_bytes() == b'original' and (foreign / leaf).read_bytes() == b'foreign'

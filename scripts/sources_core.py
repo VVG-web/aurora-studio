@@ -29,7 +29,7 @@ import sys
 import tempfile
 import time
 
-from aurora_common import (allow_cleartext, cleartext_secret_problem, head_scalar, root_link_escapes,
+from aurora_common import (allow_cleartext, cleartext_secret_problem, head_scalar, real_inside, root_link_escapes,
                            EgressRefused, is_loopback_host, safe_urlopen, same_origin,
                            split_frontmatter, url_origin, yaml_scalar, yaml_word)
 import unicodedata
@@ -1222,20 +1222,27 @@ class SiteMirror(Mirror):
             keep.add(os.path.dirname(page))
         return keep
 
+    def _prune_target(self, rel, *, secure):
+        full = real_inside(self.out, rel)
+        if secure:
+            literal = os.path.abspath(os.path.join(self.out, rel))
+            if not full or os.path.normcase(full) != os.path.normcase(literal):
+                raise OSError(f"не подтверждён путь удаления: {literal}")
+        return full
+
     def prune(self, rels, keep=(), dry: bool = False, *, unlink=None, rmdir=None) -> int:
         """Удалить перечисленное, кроме `keep`; сначала файлы, потом пустые папки снизу вверх.
 
         Каждый путь проходит `real_inside`: ссылка наружу не удаляется никогда. Папка
         `_files` удаляется только целиком пустой и только вместе с папкой страницы.
         """
-        from aurora_common import real_inside
         gone = 0
         files = []
         dirs = set()
         for rel in sorted(set(rels), key=lambda r: r.count("/"), reverse=True):
             if rel in keep or any(rel == k or rel.startswith(k.rstrip("/") + "/") for k in keep):
                 continue
-            full = real_inside(self.out, rel)
+            full = self._prune_target(rel, secure=unlink is not None)
             if not full:
                 continue
             if os.path.isdir(full) and not os.path.islink(full):
@@ -1244,7 +1251,7 @@ class SiteMirror(Mirror):
             if os.path.islink(full) or os.path.isfile(full):
                 files.append(rel)
         for rel in files:
-            full = real_inside(self.out, rel)
+            full = self._prune_target(rel, secure=unlink is not None)
             if not full or os.path.isdir(full):
                 continue
             if dry:
@@ -1259,7 +1266,7 @@ class SiteMirror(Mirror):
             except OSError as e:
                 print(f"  ! не удалить {rel}: {e}", file=sys.stderr)
         for rel in sorted(dirs, key=lambda r: r.count("/"), reverse=True):
-            full = real_inside(self.out, rel)
+            full = self._prune_target(rel, secure=rmdir is not None)
             if not full or not os.path.isdir(full):
                 continue
             try:
