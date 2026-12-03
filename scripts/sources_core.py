@@ -1038,7 +1038,7 @@ class SiteMirror(Mirror):
         `status: incomplete` остаётся в дереве: журнал и merge её видят, база — нет
         (проверку статуса делают `build_plan`/`kb_trust`/`sync_audit`).
         """
-        from aurora_common import file_head, head_scalar, head_trust, real_inside
+        from aurora_common import file_head, head_scalar, head_trust, real_inside, web_page_blocked
         tree = {}
         for rel in self.page_dirs():
             page_dir = rel
@@ -1047,6 +1047,7 @@ class SiteMirror(Mirror):
                 continue
             head, state = file_head(full)
             head = head or ""
+            blocked = web_page_blocked(full)
             pid = head_scalar(head, "id") or ""
             url = (head_scalar(head, "url") or "").split(" ")[0]
             rec = {
@@ -1057,10 +1058,11 @@ class SiteMirror(Mirror):
                 "query": (head_scalar(head, "query_sha256") or
                           head_scalar(head, "requested_query_sha256") or
                           head_scalar(head, "seed_query_sha256") or ""),
-                "trusted": state == "ok" and head_trust(head) is True,
+                "trusted": not blocked and state == "ok" and head_trust(head) is True,
                 "depth": (head_scalar(head, "depth") or ""),
                 "parent": head_scalar(head, "parent_id") or "",
-                "status": head_scalar(head, "status") or ("complete" if state == "ok" else "incomplete"),
+                "status": ("incomplete" if blocked else head_scalar(head, "status"))
+                or ("complete" if state == "ok" else "incomplete"),
                 "title": head_scalar(head, "title") or "",
                 "seed": (head_scalar(head, "seed") or "").split(" ")[0],
                 "source_kind": head_scalar(head, "source_kind") or "",

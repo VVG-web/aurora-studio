@@ -2373,6 +2373,22 @@ def _under_real(rr: str, ff: str) -> bool:
     return f == r or f.startswith(r.rstrip(os.sep) + os.sep)
 
 
+WEB_PUBLICATION_PENDING = ".web-publication-pending"
+
+
+def web_page_blocked(index: str) -> bool:
+    """Экспортёр закрывает чтение до установки проверенного комплекта страницы."""
+    if os.path.basename(index) != "index.md":
+        return False
+    try:
+        os.lstat(os.path.join(os.path.dirname(index), WEB_PUBLICATION_PENDING))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True  # Не доказано, что барьера нет.
+    return True
+
+
 def real_inside(root: str, rel: str) -> str:
     """Абсолютный путь внутри проекта или пусто: граница песочницы файлов, одна на движок.
 
