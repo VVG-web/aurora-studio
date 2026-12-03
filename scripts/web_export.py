@@ -1137,6 +1137,21 @@ def _posix_fd_path(fd):
     raise OSError(errno.ENOTSUP, "путь закреплённого каталога не поддерживается")
 
 
+def _posix_case_alias(expected, actual):
+    """A different spelling is allowed only if the filesystem resolves both names."""
+    if expected.casefold() != actual.casefold():
+        return False
+    while expected != actual:
+        expected, left = os.path.split(expected)
+        actual, right = os.path.split(actual)
+        if left != right:
+            a, b = os.path.join(expected, left), os.path.join(actual, right)
+            if (not os.path.samestat(_physical_lstat(a), _physical_lstat(b))
+                    or _local_volume(a) != _local_volume(b)):
+                return False
+    return True
+
+
 def _windows_publication_api():
     if os.name != "nt":
         return None
@@ -1169,12 +1184,14 @@ class _PublicationArea:
         self.work = None
         self.pins = {}
         self.win_pins = {}
+        self.checked_ancestors = None
         near, info = self._nearest(self.base)
         self.device = info.st_dev
         self.volume = _local_volume(near)
         _require_local_linux(self.volume)
         self.check(self.out)
-        roots = tuple(map(os.path.normcase, (self.out, self.base)))
+        # An alias must never make the private area part of the exported tree.
+        roots = tuple(os.path.normcase(p).casefold() for p in (self.out, self.base))
         if os.path.commonpath(roots) in roots:
             raise _UnsafePublicationPath("зеркало и приватный staging пересекаются")
         self.check(self.base)
@@ -1197,9 +1214,20 @@ class _PublicationArea:
     def admit(self):
         self.inventory = self._scan()
 
+    @contextmanager
+    def transaction(self):
+        previous = self.checked_ancestors
+        self.checked_ancestors = None if self.win else set()
+        try:
+            yield
+        finally:
+            self.checked_ancestors = previous
+
     def _nearest(self, path):
         nearest = None
         cur = path
+        checked = self.checked_ancestors
+        visited = []
         while True:
             try:
                 info = _physical_lstat(cur)
@@ -1213,10 +1241,19 @@ class _PublicationArea:
                     raise _UnsafePublicationPath(f"родитель не каталог: {cur}")
                 if stat.S_ISDIR(info.st_mode):
                     self._pin(cur, info)
+                    if checked is not None:
+                        # Re-stat the nearest directory even on a cache hit; the leaf fd
+                        # is independently verified immediately before each mutation.
+                        if cur in checked:
+                            break
+                        visited.append(cur)
             upper = os.path.dirname(cur)
             if cur == upper:
-                return nearest
+                break
             cur = upper
+        if checked is not None:
+            checked.update(visited)
+        return nearest
 
     def _pin(self, path, info):
         identity = info.st_dev, info.st_ino
@@ -1231,6 +1268,13 @@ class _PublicationArea:
 
     def check(self, path):
         self._checked_nearest(path)
+        return path
+
+    def check_target(self, path):
+        near, info = self._checked_nearest(path)
+        parent = near if stat.S_ISDIR(info.st_mode) else os.path.dirname(near)
+        with self.directory(parent) as fd:
+            self._posix_verify(parent, fd)
         return path
 
     def _scan(self):
@@ -1296,9 +1340,10 @@ class _PublicationArea:
         try:
             actual = _posix_fd_path(fd)
             info = _physical_lstat(path)
+            same_path = actual == path or _posix_case_alias(path, actual)
         except OSError as exc:
             raise _MovedPublicationDirectory(f"не подтверждён путь закреплённого каталога: {path}") from exc
-        if (actual != path or not stat.S_ISDIR(info.st_mode)
+        if (not same_path or not stat.S_ISDIR(info.st_mode)
                 or (info.st_dev, info.st_ino) != self.pins.get(os.path.normcase(path))):
             raise _MovedPublicationDirectory(f"изменился путь закреплённого каталога: {path}")
 
@@ -1419,13 +1464,13 @@ class _PublicationArea:
             return self._win_open(path, flags)
         parent = os.path.dirname(path)
         with self.directory(parent) as fd:
-            if flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_TRUNC):
+            if self.checked_ancestors is not None or flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_TRUNC):
                 self._posix_verify(parent, fd)
             return os.open(os.path.basename(path), flags | os.O_NOFOLLOW, mode, dir_fd=fd)
 
-    def read(self, path, *, binary=False):
+    def read(self, path, *, binary=False, errors=None):
         fd = self.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-        file = os.fdopen(fd, "rb" if binary else "r", encoding=None if binary else "utf-8")
+        file = os.fdopen(fd, "rb" if binary else "r", encoding=None if binary else "utf-8", errors=errors)
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
             file.close()
             raise _UnsafePublicationPath(f"чтение не обычного файла: {path}")
@@ -1487,11 +1532,11 @@ class _PublicationArea:
                 finally:
                     os.close(opened)
                 return True
+            self._posix_verify(parent, fd)
             if expected is not None:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 if not stat.S_ISREG(info.st_mode) or _file_identity(info)[:len(expected)] != expected:
                     return False
-            self._posix_verify(parent, fd)
             os.unlink(name, dir_fd=fd)
         return True
 
@@ -1751,6 +1796,8 @@ class _PageStage:
             self.temp = None
 
     def __enter__(self):
+        self.transaction = self.area.transaction()
+        self.transaction.__enter__()
         return self
 
     def __exit__(self, kind, _exc, _tb):
@@ -1760,9 +1807,16 @@ class _PageStage:
             if kind is None:
                 raise
             print("web_export: подготовка не очищена, исходная ошибка сохранена")
+        finally:
+            self.transaction.__exit__(kind, _exc, _tb)
 
     def target(self, rel):
-        return self.area.check(_publication_path(self.root, rel))
+        if self.area.checked_ancestors is None:
+            return self.area.check(_publication_path(self.root, rel))
+        path = os.path.abspath(os.path.join(self.root, rel))
+        if os.path.isabs(rel) or os.path.commonpath((self.root, path)) != self.root:
+            raise _UnsafePublicationPath("unsafe mirror path")
+        return self.area.check_target(path)
 
     def install(self, src, dst):
         self.area.ensure_dir(os.path.dirname(dst))
@@ -3958,6 +4012,28 @@ def share_assets(root, run):
                for (url, sha), rows in sorted(owners.items()) if len({d for d, _, _ in rows}) >= 2)
 
 
+def _prune_file_snapshot(area, path, fd):
+    if not area.win:
+        return _file_identity(os.fstat(fd))
+    identity = _file_identity(_physical_lstat(path))
+    if not area.win.fd_matches(fd, identity[:2]):
+        raise _UnsafePublicationPath(f"файл изменился при классификации prune: {path}")
+    return identity
+
+
+def _prune_identity(area, path):
+    if not path.endswith('.md'):
+        return None
+    with area.read(path, errors='ignore') as stream:
+        fd = stream.fileno()
+        before = _prune_file_snapshot(area, path, fd)
+        if not is_promoted_document(path, stream=stream):
+            return None
+        if not before[1] or before != _prune_file_snapshot(area, path, fd):
+            raise _UnsafePublicationPath(f"файл изменился при классификации prune: {path}")
+        return before
+
+
 def _prune_site(mirror, run, apply: bool) -> int:
     known = {"update_log.md"}
     unaccounted = []
@@ -3977,8 +4053,19 @@ def _prune_site(mirror, run, apply: bool) -> int:
         if name.endswith(".md"):
             known.add(name)
     extra = mirror.extra_files(known)
-    foreign = [r for r in extra if r not in unaccounted
-               and not is_promoted_document(os.path.join(mirror.out, r))]
+    foreign, identities = [], {}
+    for rel in extra:
+        if rel in unaccounted:
+            continue
+        if apply:
+            path = _publication_path(mirror.out, rel)
+            identity = _prune_identity(run.area, path)
+            if identity is not None:
+                identities[path] = identity
+                continue
+        elif is_promoted_document(os.path.join(mirror.out, rel)):
+            continue
+        foreign.append(rel)
     if foreign or unaccounted:
         print("\n⚠️  FOREIGN/неучтённые файлы — --prune их не трогает:")
         for rel in sorted(foreign + unaccounted)[:50]:
@@ -3993,7 +4080,13 @@ def _prune_site(mirror, run, apply: bool) -> int:
     if not apply:
         print(f"\n(dry-run) будет удалено файлов: {len(extra)}")
         return 0
-    gone = mirror.prune(extra, keep, unlink=run.area.unlink, rmdir=run.area.rmdir)
+
+    def unlink_classified(path):
+        if path not in identities or not run.area.unlink(path, expected=identities[path]):
+            raise _UnsafePublicationPath(f"изменился классифицированный файл prune: {path}")
+        return True
+
+    gone = mirror.prune(extra, keep, unlink=unlink_classified)
     print(f"\nУдалено файлов снятых ссылок: {gone} (карточками занято: {len(cited)})")
     return 0
 

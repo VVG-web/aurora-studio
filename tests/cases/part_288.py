@@ -1103,19 +1103,21 @@ def test_web_symlink_parent_swap_after_pin_refuses_before_mutation(tmp):
                     assert W._posix_fd_path(fd) == str(moved)
                 return verify(area, expected, fd)
 
-            with patch.object(W._PublicationArea, '_posix_verify', swap), \
-                    patch.object(os, operation, side_effect=AssertionError('mutation before path check')):
-                try:
-                    if operation == "unlink":
-                        area.unlink(str(path))
-                    elif operation == "link":
-                        area.link_marker(str(source), str(path))
+            with W._PageStage(area, W._DiskUsage(), {None: 0}):
+                area.check(str(parent))  # already cached before the parent moves
+                with patch.object(W._PublicationArea, '_posix_verify', swap), \
+                        patch.object(os, operation, side_effect=AssertionError('mutation before path check')):
+                    try:
+                        if operation == "unlink":
+                            area.unlink(str(path))
+                        elif operation == "link":
+                            area.link_marker(str(source), str(path))
+                        else:
+                            area.replace(str(source), str(path))
+                    except W._MovedPublicationDirectory:
+                        pass
                     else:
-                        area.replace(str(source), str(path))
-                except W._MovedPublicationDirectory:
-                    pass
-                else:
-                    raise AssertionError('moved directory was accepted')
+                        raise AssertionError('moved directory was accepted')
             assert calls == [str(parent)], calls
             assert _bundle(alien) == before, operation
             relocated = moved / leaf
@@ -2010,3 +2012,119 @@ def test_web_symlink_posix_prune_does_not_delete_in_moved_or_substitute_director
         rc, _, text = _run(tmp, cfg, routes, argv=('--apply', '--prune'))
     assert rc == 2 and hits == [str(folder)] and 'закреплённого каталога' in text, text
     assert (moved / leaf).read_bytes() == b'original' and (foreign / leaf).read_bytes() == b'foreign'
+
+
+@test
+def test_web_disk_posix_accepts_case_alias_but_not_a_different_directory(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX fd pathname fixture')
+    W = _w()
+    seed, cfg = 'https://site.example/', _cfg(0, 0)
+    out = tmp / 'p/Sources/Web'
+    out.mkdir(parents=True)
+    alias = out.with_name('web')
+    if not alias.exists() or not alias.samefile(out):
+        raise SkipTest('fixture requires a case-insensitive volume')
+    for i, spelling in enumerate((out, alias)):
+        content = f'Тело страницы, версия номер {i}'
+        rc, _, text = _run(tmp, cfg, {seed: _page_links(text=content)},
+                           argv=('--apply', '--out', str(spelling)))
+        assert rc == 0 and content in _indexes(out)[0].read_text(), text
+    assert W._posix_case_alias(str(alias), str(out))
+    before, moved = _bundle(out), out.with_name('moved')
+    with _in_project(tmp / 'p'):
+        private_alias = str(tmp / 'p/.AURORA/STATE/WEB-STAGE')
+        try:
+            W._PublicationArea(private_alias)
+        except W._UnsafePublicationPath as exc:
+            assert 'пересекаются' in str(exc)
+        else:
+            raise AssertionError('staging accepted as a case alias of --out')
+        area = W._PublicationArea(str(alias))
+        with area.directory(str(alias)) as fd:
+            out.rename(moved)
+            alias.mkdir()
+            try:
+                W._PublicationArea._posix_verify(area, str(alias), fd)
+            except W._MovedPublicationDirectory:
+                pass
+            else:
+                raise AssertionError('substituted directory accepted')
+    assert _bundle(moved) == before and not list(alias.iterdir())
+
+
+@test
+def test_web_foreign_prune_refuses_replaced_file_after_classification(tmp):
+    _assert_prune_refuses_replaced_file(tmp)
+    if os.name != 'nt':
+        W, dll = _w(), _windows_fake()
+        with patch.object(W, '_windows_publication_api', dll.api), \
+                patch.object(W, '_windows_user_sid', lambda: dll.sid):
+            _assert_prune_refuses_replaced_file(tmp / 'win-api')
+        assert not dll.handles
+
+
+def _assert_prune_refuses_replaced_file(tmp):
+    W = _w()
+    seed, cfg = 'https://site.example/', _cfg(0, 0)
+    routes = {seed: _page_links()}
+    rc, root, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    manifest = _indexes(root)[0].parent / '_files/manifest.json'
+    manifest.unlink()
+    manifest.parent.rmdir()
+    rel = 'old-docs/promoted.md'
+    path, original = root / rel, tmp / 'original.md'
+    path.parent.mkdir()
+    body, foreign = b'---\nsource_kind: web-document\n---\nold', b'foreign replacement'
+    hits = []
+    prune = W.SiteMirror.prune
+
+    def substitute(mirror, *args, **kwargs):
+        hits.append(path.stat().st_ino)
+        path.rename(original)
+        path.write_bytes(foreign)
+        return prune(mirror, *args, **kwargs)
+
+    with patch.object(W.TreeRun, '_prepare_page', return_value=({'content_sha256': 'unchanged'}, {})), \
+            patch.object(W.SiteMirror, 'prune', substitute):
+        path.write_bytes(body)
+        rc, _, text = _run(tmp, cfg, routes, argv=('--apply', '--prune'))
+        assert rc == 2 and 'изменился классифицированный файл prune' in text, text
+        assert hits == [original.stat().st_ino] and path.stat().st_ino != hits[0]
+        assert original.read_bytes() == body and path.read_bytes() == foreign
+    with patch.object(W.TreeRun, '_prepare_page', return_value=({'content_sha256': 'unchanged'}, {})):
+        path.write_bytes(body)  # control: no swap means the classified file is pruned
+        rc, _, text = _run(tmp, cfg, routes, argv=('--apply', '--prune'))
+        assert rc == 0 and not path.exists() and original.read_bytes() == body, text
+
+
+@test
+def test_web_disk_posix_ancestor_cache_is_scoped_to_one_transaction(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX lstat fixture')
+    W = _w()
+    results = []
+    with _in_project(tmp):
+        for depth in (1, 16):
+            root = tmp / f'mirror-{depth}'
+            parent = root.joinpath(*[f'p{i}' for i in range(depth)])
+            parent.mkdir(parents=True)
+            area = W._PublicationArea(str(root))
+            area.admit()
+            rel = str((parent / 'index.md').relative_to(root))
+
+            def measure(stage, name):
+                source = stage.write(name, b'bytes')
+                with patch.object(os, 'lstat', wraps=os.lstat) as lstat:
+                    stage.install(source, stage.target(rel))
+                return lstat.call_count
+
+            with W._PageStage(area, W._DiskUsage(), {None: 0}) as stage:
+                first, warm = measure(stage, 'first'), measure(stage, 'warm')
+            with W._PageStage(area, W._DiskUsage(), {None: 0}) as stage:
+                assert measure(stage, 'fresh') > warm, 'ancestor cache escaped the transaction'
+            area.close()
+            results.append((first, warm))
+    assert results[1][0] - results[0][0] == 15, results
+    assert results[0][1] == results[1][1] < results[0][0], results
