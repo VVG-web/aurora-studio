@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import errno
 import gzip
 import hashlib
 import hmac
@@ -38,7 +39,10 @@ import secrets
 import shutil
 import socket
 import ssl
+import stat
+import subprocess
 import sys
+import tempfile
 import time
 from datetime import date, timedelta
 import urllib.parse
@@ -633,6 +637,8 @@ def web_config(text: str) -> dict:
         if not m:
             continue
         k, v = m.group(1), m.group(2).strip().strip("\"'")
+        if k == "max_disk_mb" and len(line) - len(line.lstrip()) <= 2:
+            continue
         if k == "trusted":
             cur["trusted"] = v.lower() in ("true", "yes", "да", "1")
         elif k == "feed":
@@ -946,7 +952,9 @@ def _atomic_write(root: str, rel: str, data, binary: bool = False) -> bool:
         return False
     try:
         os.makedirs(os.path.dirname(full), exist_ok=True)
-    except OSError:
+    except OSError as exc:
+        if _disk_full(exc):
+            raise
         return False
     if not real_inside(root, rel):
         return False
@@ -960,12 +968,194 @@ def _atomic_write(root: str, rel: str, data, binary: bool = False) -> bool:
                 f.write(data)
         os.replace(tmp, full)
         return True
-    except OSError:
+    except OSError as exc:
         try:
             os.remove(tmp)
         except OSError:
             pass
+        if _disk_full(exc):
+            raise
         return False
+
+
+def _disk_full(exc):
+    return exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112)
+
+
+class _UnsafePublicationPath(OSError):
+    pass
+
+
+class _DiskLimit(Stop):
+    def __init__(self):
+        super().__init__("disk-budget")
+
+
+def _publication_path(root, rel):
+    path = real_inside(root, rel)
+    literal = os.path.join(root, rel)
+    if (not path or os.path.islink(literal)
+            or os.path.normcase(path) != os.path.normcase(os.path.abspath(literal))):
+        raise _UnsafePublicationPath("unsafe mirror path")
+    return path
+
+
+class _DiskUsage:
+    """Индексы inode на прогон и на источник. Резервные hardlink не добавляют байтов."""
+
+    def __init__(self):
+        self.paths = {}
+        self.counts = {}
+        self.bytes = {}
+
+    def _change(self, scope, inode, size, delta):
+        key = scope, inode
+        before = self.counts.get(key, 0)
+        after = before + delta
+        if after:
+            self.counts[key] = after
+        else:
+            self.counts.pop(key, None)
+        self.bytes[scope] = self.bytes.get(scope, 0) + size * (bool(after) - bool(before))
+
+    def record(self, path, seeds):
+        before = self.paths.pop(path, None)
+        if before:
+            for scope in before[2]:
+                self._change(scope, *before[:2], -1)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode):
+            return
+        scopes = {None, *seeds}
+        inode = (info.st_dev, info.st_ino) if info.st_ino else path
+        self.paths[path] = (inode, info.st_size, scopes)
+        for scope in scopes:
+            self._change(scope, inode, info.st_size, 1)
+
+    def inventory(self, root, rel, seeds):
+        try:
+            path = _publication_path(root, rel)
+        except _UnsafePublicationPath:
+            return
+        old = self.paths.get(path)
+        self.record(path, set(seeds) | (old[2] - {None} if old else set()))
+
+    def present(self, path, scope):
+        row = self.paths.get(path)
+        return bool(row and (scope, row[0]) in self.counts)
+
+
+class _PageStage:
+    """Готовит один комплект, не удерживая в памяти тела нескольких вложений."""
+
+    def __init__(self, root, usage, seed, budget):
+        self.root = os.path.realpath(root)
+        self.usage = usage
+        self.seed = seed
+        self.limits = ((None, budget.run.get("max_disk_mb", 0)),
+                       (seed, budget.source.get("max_disk_mb", 0)))
+        self.added = dict.fromkeys((None, seed), 0)
+        self.links = set()
+        self.pending = {}
+        self.temp = None
+        self.keep = False
+
+    def _charge(self, n, scopes):
+        for scope, limit in self.limits:
+            if scope in scopes and limit and self.usage.bytes.get(scope, 0) + self.added[scope] + n > limit * 1024**2:
+                raise _DiskLimit()
+        for scope in scopes:
+            self.added[scope] += n
+
+    def _path(self, name):
+        if self.temp is None:
+            self.temp = tempfile.mkdtemp(prefix=".web-stage-", dir=self.root)
+            if os.name == "nt":
+                user = os.environ.get("USERNAME")
+                if not user or subprocess.run(
+                    ["icacls", self.temp, "/inheritance:r", "/grant:r", f"{user}:(OI)(CI)F"],
+                    capture_output=True, timeout=15, check=False,
+                ).returncode:
+                    raise OSError("cannot make web staging directory private")
+        return _publication_path(self.root, os.path.join(os.path.basename(self.temp), name))
+
+    def _write(self, name, blocks):
+        target = self._path(name)
+        with open(target, "wb", buffering=0) as f:
+            for block in blocks:
+                self._charge(len(block), self.added)
+                if f.write(block) != len(block):
+                    raise OSError(errno.ENOSPC, "short write in web staging")
+        return target
+
+    def write(self, name, data):
+        view = memoryview(data)
+        return self._write(name, (view[i:i + _CHUNK] for i in range(0, len(view), _CHUNK)))
+
+    def reuse(self, src, name):
+        target = self._path(name)
+        try:
+            os.link(src, target)
+        except OSError as exc:
+            if _disk_full(exc):
+                raise
+            with open(src, "rb") as f:
+                self._write(name, iter(lambda: f.read(_CHUNK), b""))
+        else:
+            inode = self.usage.paths.get(src, (src,))[0]
+            if inode not in self.links:
+                missing = {scope for scope in self.added if not self.usage.present(src, scope)}
+                self._charge(os.path.getsize(src), missing)
+                self.links.add(inode)
+        return target
+
+    def close(self):
+        if self.temp and not self.keep:
+            shutil.rmtree(self.temp)
+
+    def publish(self, files):
+        """Резерв всех затронутых файлов до первой опубликованной замены."""
+        backups = {}
+        for rel, _ in files:
+            if rel in backups:
+                continue
+            dst = _publication_path(self.root, rel)
+            backup = None
+            if os.path.lexists(dst):
+                backup = self._path(f"backup-{len(backups)}")
+                os.link(dst, backup)
+            backups[rel] = backup
+        changed = []
+        try:
+            for rel, src in files:
+                dst = _publication_path(self.root, rel)
+                src = _publication_path(self.root, os.path.relpath(src, self.root))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                os.replace(src, dst)
+                changed.append(rel)
+        except (OSError, KeyboardInterrupt):
+            rollback_disk_full = None
+            for rel in dict.fromkeys(reversed(changed)):
+                try:
+                    dst = _publication_path(self.root, rel)
+                    backup = backups[rel]
+                    if backup:
+                        os.replace(_publication_path(self.root, os.path.relpath(backup, self.root)), dst)
+                    else:
+                        os.unlink(dst)
+                except OSError as exc:
+                    self.keep = True
+                    if _disk_full(exc):
+                        rollback_disk_full = exc
+            if rollback_disk_full:
+                raise rollback_disk_full
+            raise
+        for rel in backups:
+            dst = _publication_path(self.root, rel)
+            self.usage.record(dst, (self.seed,))
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -1230,12 +1420,13 @@ class TreeRun:
         self.files_total = 0
         self.unchanged = 0
         self.attempted = 0
+        self.publication_failed = False
         self.tried = set()
         self.answered = set()
         self.budget = Budget(opt["run"], {"max_pages": 0, "max_assets": 0,
                                           "max_total_mb": 0, "max_minutes": 0},
                              opt["allow_private"])
-        self.tmp_backup = os.path.join(".aurora", "tmp", "web-prev")
+        self.disk = _DiskUsage()
         self.policy = lambda host, port=0: True
         self._resolve = None
 
@@ -1251,6 +1442,30 @@ class TreeRun:
     def _status(self, rec):
         self.rows.append(rec)
         return rec
+
+    def _load_disk_usage(self, root):
+        for rec in self.tree.values():
+            folder = rec["dir"]
+            seed = rec.get("seed")
+            seed_query = ""
+            if seed and rec.get("query"):
+                idx = real_inside(root, rec["rel"])
+                if idx:
+                    head, _ = file_head(idx)
+                    seed_query = head_scalar(head or "", "seed_query_sha256") or ""
+            seeds = ((seed, seed_query),) if seed else ()
+            self.disk.inventory(root, rec["rel"], seeds)
+            manifest = load_manifest(root, folder)
+            man_rel = os.path.join(folder, ASSET_DIR, "manifest.json")
+            self.disk.inventory(root, man_rel, seeds)
+            for name, ent in manifest["assets"].items():
+                asset_rel = os.path.join("" if ent.get("shared") else folder, ASSET_DIR, name)
+                if os.path.basename(name) == name and name not in (".", "..", "manifest.json"):
+                    self.disk.inventory(root, asset_rel, seeds)
+        for name in load_manifest(root, "")["assets"]:
+            if os.path.basename(name) == name and name not in (".", "..", "manifest.json"):
+                self.disk.inventory(root, os.path.join(ASSET_DIR, name), ())
+        self.disk.inventory(root, f"{ASSET_DIR}/manifest.json", ())
 
     def run(self):
         out = self.mirror.out
@@ -1273,6 +1488,8 @@ class TreeRun:
             print(f"web_export: старое плоское зеркало ({len(old)} стр.); "
                   "перенос: `--migrate-layout --apply` (RFC §3.2, код 2)")
             return 2
+        if self.a.apply:
+            self._load_disk_usage(os.path.realpath(out))
         pages = self.opt["pages"]
         if not pages:
             print("web_export: веб-страниц в конфиге нет — выгружать нечего")
@@ -1295,14 +1512,14 @@ class TreeRun:
                 self.next_seed = redact_url(pages[nxt]["url"]) if nxt else ""
                 if nxt == 0:
                     cycle = True
-                if self.stop:
+                if self.stop or self.publication_failed:
                     break
         except Stop as e:
             self.stop = e.reason
         except KeyboardInterrupt:
             self.stop = "interrupted"
             return 130
-        self.seed_cycle_complete = cycle and not self.stop
+        self.seed_cycle_complete = cycle and not self.stop and not self.publication_failed
         if cycle:
             self.next_seed = ""
         self.stop = self.stop or self.asset_stop
@@ -1362,7 +1579,7 @@ class TreeRun:
         # первого уровня и ещё три второго, а не девять.
         levels: dict = {0: {"accepted": 0, "inflight": 0}}
         while queue:
-            if self.stop:
+            if self.stop or self.publication_failed:
                 break
             try:
                 url, depth, parent_id = queue.pop(0)
@@ -1504,7 +1721,8 @@ class TreeRun:
             "id": pid, "dir": page_dir, "slug": slug_name,
             "url": redact_url(final), "requested_url": redact_url(url),
             "title": title, "seed": redact_url(entry["url"]),
-            "seed_query_sha256": query_sha256(entry["url"], self.key) if url_query(entry["url"]) else "",
+            "seed_query_sha256": (entry.get("extra", {}).get("seed_query_sha256")
+                                  or query_sha256(entry["url"], self.key)),
             "query_sha256": query_sha256(final, self.key),
             "requested_query_sha256": query_sha256(url, self.key) if url != final else "",
             "parent_id": parent_id, "depth": depth,
@@ -1579,79 +1797,29 @@ class TreeRun:
                                     "query": rec["query_sha256"] or rec["seed_query_sha256"]}
             print(f"  · {rec['url']} → {idx_rel} (dry-run)")
             return True
-        backup = None
-        if os.path.isfile(full_idx):
-            backup = os.path.join(self.tmp_backup, rec["id"][:16])
-            try:
-                os.makedirs(backup, exist_ok=True)
-                shutil.copy2(full_idx, os.path.join(backup, "index.md"))
-                man = real_inside(root, f"{page_dir}/{ASSET_DIR}/manifest.json")
-                if man and os.path.isfile(man):
-                    shutil.copy2(man, os.path.join(backup, "manifest.json"))
-            except OSError:
-                backup = None
-        manifest = load_manifest(root, page_dir)
-        manifest["assets"] = {}
-        manifest["version"] = 2
-        manifest["shared"] = False
-        rec_incomplete = dict(rec, status="incomplete", content_sha256="pending")
-        is_new = not os.path.isfile(full_idx)
-        old_text = ""
-        if not is_new:
-            try:
-                with open(full_idx, encoding="utf-8") as f:
-                    old_text = f.read()
-            except OSError:
-                is_new = True
-        # Новую страницу пишем сразу: прерванный прогон оставляет её видимой. У лежащей
-        # страницы ждём вложений и сравниваем итог: без изменений файл не трогаем вовсе.
-        if is_new and not _atomic_write(root, idx_rel, page_text(rec_incomplete, body, [])):
-            lose_path(PATH_LOST, f"страница {rec['url']}", idx_rel)
-            self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
-                                   rec["parent_id"], "path-too-long"))
-            print(f"  ✗ {rec['url']} — путь не помещается")
-            return False
-        saved_urls = {}
-        saved_entries = {}
+        stage = _PageStage(root, self.disk, (rec["seed"], rec["seed_query_sha256"]), self.budget)
         try:
-            if self.opt["assets"]:
-                for src, label in assets:
-                    try:
-                        name, ent, aerr = self._asset(src, label, rec, manifest)
-                    except Stop as e:
-                        self.asset_stop = self.asset_stop or e.reason
-                        break
-                    if name:
-                        saved_urls[src] = name
-                        saved_entries[name] = ent
-                    elif aerr:
-                        print(f"     ! вложение {redact_url(src)} — {aerr[:70]}")
-            body2 = redact_markdown(local_links(body, rec["url"], saved_urls))
-            rec2 = dict(rec, status="complete",
-                        content_sha256=content_hash(body2, saved_entries))
-            final_text = page_text(rec2, body2, sorted(saved_entries))
-            if is_new or old_text != final_text:
-                if not _atomic_write(root, idx_rel, final_text):
-                    raise OSError("index")
-            if not save_manifest(root, page_dir, manifest):
-                raise OSError("manifest")
-        except OSError:
-            if backup:
-                try:
-                    shutil.copy2(os.path.join(backup, "index.md"), full_idx)
-                    if os.path.isfile(os.path.join(backup, "manifest.json")):
-                        shutil.copy2(os.path.join(backup, "manifest.json"),
-                                     os.path.join(root, page_dir, ASSET_DIR, "manifest.json"))
-                except OSError:
-                    pass
+            rec2, saved_entries = self._prepare_page(stage, rec, body, assets, idx_rel)
+        except OSError as exc:
+            if _disk_full(exc):
+                raise
+            if stage.keep:
+                self.publication_failed = True
+            if path_overflow(exc, full_idx):
+                lose_path(PATH_LOST, f"страница {rec['url']}", idx_rel)
+                self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
+                                       rec["parent_id"], "path-too-long"))
+                print(f"  ✗ {rec['url']} — путь не помещается")
+                return False
             self.failed += 1
             self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
                                    rec["parent_id"], "error"))
-            print(f"  ✗ {rec['url']} — транзакция не завершена, прежняя копия восстановлена")
+            why = (f"откат не завершён, резерв оставлен в {stage.temp}" if stage.keep
+                   else "комплект не опубликован")
+            print(f"  ✗ {rec['url']} — {why}")
             return False
         finally:
-            if backup:
-                shutil.rmtree(backup, ignore_errors=True)
+            stage.close()
         rec.update(rec2)
         rec["_assets"] = sorted(saved_entries)
         self.tree[rec["id"]] = {"id": rec["id"], "dir": page_dir, "rel": idx_rel,
@@ -1690,6 +1858,59 @@ class TreeRun:
                 "at": utc_today(), "id_scheme": "1", "status": "complete"}
         return True
 
+    def _prepare_page(self, stage, rec, body, assets, idx_rel):
+        folder = rec["dir"]
+        idx = _publication_path(stage.root, idx_rel)
+        man_rel = f"{folder}/{ASSET_DIR}/manifest.json"
+        man_path = _publication_path(stage.root, man_rel)
+        old_text = self._read_publication(idx)
+        if old_text is not None:
+            head, _ = file_head(idx)
+            if head_scalar(head or "", "id") != rec["id"]:
+                raise OSError("untracked index.md")
+        old_manifest = self._read_publication(man_path)
+        if old_text is None and old_manifest is not None:
+            raise OSError("untracked attachment manifest")
+        manifest = load_manifest(stage.root, folder)
+        previous = manifest["assets"]
+        manifest.update(assets={}, version=2, shared=False)
+        saved_urls, saved_entries = {}, {}
+        asset_rec = dict(rec, _stage=stage, _previous=previous)
+        for src, label in assets if self.opt["assets"] else ():
+            try:
+                name, ent, error = self._asset(src, label, asset_rec, manifest)
+            except _DiskLimit:
+                raise
+            except Stop as exc:
+                self.asset_stop = self.asset_stop or exc.reason
+                break
+            if name:
+                saved_urls[src], saved_entries[name] = name, ent
+            elif error:
+                print(f"     ! вложение {redact_url(src)} — {error[:70]}")
+        body2 = redact_markdown(local_links(body, rec["url"], saved_urls))
+        rec2 = dict(rec, status="complete", content_sha256=content_hash(body2, saved_entries))
+        final = page_text(rec2, body2, sorted(saved_entries))
+        man_text = json.dumps(manifest, ensure_ascii=False, indent=1) + "\n"
+        if stage.pending or old_text != final or old_manifest != man_text:
+            incomplete = page_text(dict(rec, status="incomplete", content_sha256="pending"), body, [])
+            start = stage.write("incomplete.md", incomplete.encode("utf-8"))
+            man = stage.write("manifest", man_text.encode("utf-8"))
+            finish = stage.write("complete.md", final.encode("utf-8"))
+            stage.publish([(idx_rel, start), *stage.pending.items(), (man_rel, man), (idx_rel, finish)])
+        for name, ent in saved_entries.items():
+            self.asset_seen[ent["url"]] = {"name": name, "dir": folder,
+                                           "page": rec["id"], "entry": dict(ent)}
+        return rec2, saved_entries
+
+    @staticmethod
+    def _read_publication(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
     def _row(self, url, pid, entry, depth, parent, status):
         return {"id": pid, "url": redact_url(url), "query": (
             query_sha256(url, self.key)[:16] if self.key and url_query(url) else "-"),
@@ -1708,27 +1929,14 @@ class TreeRun:
         host = urllib.parse.urlsplit(url).hostname or ""
         if not self.policy(host, urllib.parse.urlsplit(url).port or 0):
             return "", {}, "чужой домен"
-        if red in self.asset_seen:
-            owner = self.asset_seen[red]
-            name = owner["name"]
-            src = os.path.join(self.mirror.out, owner["dir"], ASSET_DIR, name)
-            dst_dir = os.path.join(self.mirror.out, rec["dir"], ASSET_DIR)
-            if os.path.isfile(src):
-                try:
-                    os.makedirs(dst_dir, exist_ok=True)
-                    dst = os.path.join(dst_dir, name)
-                    if not os.path.exists(dst):
-                        try:
-                            os.link(src, dst)
-                        except OSError:
-                            shutil.copy2(src, dst)
-                    ent = dict(owner["entry"])
-                    ent["stored"] = _stored_kind(src, dst)
-                    ent["owner_page"] = owner["page"]
-                    manifest["assets"][name] = ent
-                    return name, ent, ""
-                except OSError:
-                    pass
+        stage = rec["_stage"]
+        owner = self.asset_seen.get(red)
+        if owner:
+            reused = self._reuse_asset(rec, owner["dir"], owner["name"], owner["entry"])
+            if reused:
+                name, ent = reused
+                manifest["assets"][name] = ent
+                return name, ent, ""
             return "", {}, "прежняя копия недоступна"
         try:
             allow, _delay = self.robots.check(url, self._robots_fetch)
@@ -1738,26 +1946,11 @@ class TreeRun:
             return "", {}, "robots"
         old = self.asset_index.get(red)
         if old:
-            old_dir, old_name, old_ent = old
-            src = os.path.join(self.mirror.out, old_dir, ASSET_DIR, old_name)
-            if os.path.isfile(src):
-                dst_dir = os.path.join(self.mirror.out, rec["dir"], ASSET_DIR)
-                try:
-                    os.makedirs(dst_dir, exist_ok=True)
-                    dst = os.path.join(dst_dir, old_name)
-                    if os.path.normcase(src) != os.path.normcase(dst) and not os.path.exists(dst):
-                        try:
-                            os.link(src, dst)
-                        except OSError:
-                            shutil.copy2(src, dst)
-                except OSError:
-                    pass
-                ent = dict(old_ent)
-                ent.update(stored=_stored_kind(src, dst), owner_page=rec["id"])
-                manifest["assets"][old_name] = ent
-                self.asset_seen[red] = {"name": old_name, "dir": old_dir,
-                                        "page": rec["id"], "entry": dict(ent)}
-                return old_name, ent, ""
+            reused = self._reuse_asset(rec, *old)
+            if reused:
+                name, ent = reused
+                manifest["assets"][name] = ent
+                return name, ent, ""
         self.budget.asset()
         self.budget.request()
         self.budget.time_check()
@@ -1782,17 +1975,38 @@ class TreeRun:
         base, e = os.path.splitext(name)
         if e.lower() != ext:
             name = f"{base}{ext}"
-        if not _atomic_write(self.mirror.out, f"{rec['dir']}/{ASSET_DIR}/{name}",
-                             data, binary=True):
-            return "", {}, "путь не помещается"
+        rel, _ = self._asset_target(rec, name)
+        stage.pending[rel] = stage.write(f"asset-{len(stage.pending)}", data)
         ent = {"url": red, "query_sha256": query_sha256(url, self.key) or None,
                "sha256": sha, "bytes": len(data), "content_type": ctype,
                "etag": meta.get("etag") or "", "modified": meta.get("modified") or "",
                "stored": "copy", "owner_page": rec["id"]}
         manifest["assets"][name] = ent
-        self.asset_seen[red] = {"name": name, "dir": rec["dir"], "page": rec["id"],
-                                "entry": dict(ent)}
         return name, ent, ""
+
+    @staticmethod
+    def _asset_target(rec, name):
+        stage = rec["_stage"]
+        if os.path.basename(name) != name or name in (".", "..", "manifest.json"):
+            raise OSError("invalid attachment name")
+        rel = f"{rec['dir']}/{ASSET_DIR}/{name}"
+        dst = _publication_path(stage.root, rel)
+        if os.path.lexists(dst) and name not in rec["_previous"]:
+            raise OSError("untracked attachment path")
+        return rel, dst
+
+    def _reuse_asset(self, rec, old_dir, name, old_ent):
+        stage = rec["_stage"]
+        src = _publication_path(stage.root, f"{old_dir}/{ASSET_DIR}/{name}".lstrip("/"))
+        if not os.path.isfile(src):
+            return None
+        rel, dst = self._asset_target(rec, name)
+        if src != dst and not os.path.exists(dst) and rel not in stage.pending:
+            stage.pending[rel] = stage.reuse(src, f"asset-{len(stage.pending)}")
+        ent = dict(old_ent)
+        ent.update(stored=_stored_kind(src, stage.pending.get(rel, dst)), owner_page=rec["id"])
+        return name, ent
+
 
 class _PathLost(Exception):
     """Страница не записана: путь не помещается в эту систему."""
@@ -2704,27 +2918,13 @@ def _validate_opt(opt):
 
 
 def _write_journal(mirror, stop="", next_seed="", attachments=0):
-    mirror.write_state()
-    path = mirror.state_path
-    try:
-        text = open(path, encoding="utf-8").read()
-    except OSError:
-        return
     extra = []
     if attachments:
         extra.append(f"**Attachments:** {attachments}")
     extra.append(f"**Stop:** {stop or '-'}")
     if next_seed:
         extra.append(f"**Next:** {next_seed}")
-    lines = text.splitlines()
-    for i, line in enumerate(lines):
-        if line.startswith("**Pages:**"):
-            lines[i + 1:i + 1] = extra
-            break
-    else:
-        lines[1:1] = extra
-    _atomic_write(os.path.dirname(path) or ".", os.path.basename(path),
-                  "\n".join(lines) + "\n")
+    mirror.write_state(extra)
 
 
 def share_assets(root: str) -> int:
@@ -2907,6 +3107,7 @@ def _run_impl(a) -> int:
             opt["run"]["max_pages"] = 25
             opt["run"]["max_assets"] = min(opt["run"]["max_assets"] or 5000, 5000)
         rc = run.run()
+        postprocess = a.apply and not _VERIFY and run.stop != "disk-budget" and not run.publication_failed
         if run.learn and run.tried:
             stored = remember_hosts("WEB", run.answered) if run.answered else None
             print(bind_report(run.tried, run.answered, stored,
@@ -2917,7 +3118,7 @@ def _run_impl(a) -> int:
             t = (run.tree or {}).get(rec.get("id") or "")
             rec["rel"] = t.get("rel", "—") if t else "—"
             mirror.rows.append(rec)
-        if a.apply and not _VERIFY:
+        if postprocess:
             shared = share_assets(mirror.out)
             if shared:
                 print(f"\nОбщих вложений в корневом _files: {shared}")
@@ -2935,7 +3136,7 @@ def _run_impl(a) -> int:
             save_seeds(seeds)
             save_cursor(0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
                                                            % max(1, len(opt["pages"]))))
-        if a.apply and not _VERIFY:
+        if postprocess:
             converted = convert_documents(mirror.out, True,
                                           opt["run"].get("max_convert_files", 500),
                                           opt["run"].get("max_convert_minutes", 30))
@@ -2947,7 +3148,7 @@ def _run_impl(a) -> int:
         if a.prune and not _VERIFY:
             if PATH_LOST:
                 print(f"\nНе убираю: страниц не записано из-за длины пути ({len(PATH_LOST)})")
-            elif not run.seed_cycle_complete and run.stop:
+            elif not run.seed_cycle_complete and (run.stop or run.publication_failed):
                 print("\n--prune не выполняется: цикл seed не завершён (Stop)")
             else:
                 prc = _prune_site(mirror, run, a.apply)
@@ -2963,6 +3164,11 @@ def _run_impl(a) -> int:
         _RUN_STATS["pages"] = run.rows and len(run.rows)
         _RUN_STATS["attachments"] = run.files_total
         return 0 if rc == 0 or run.stop else rc
+    except OSError as exc:
+        if not _disk_full(exc):
+            raise
+        print("web_export: ENOSPC — недостаточно места на диске")
+        return 2
     finally:
         if not opt["allow_proxy"]:
             _common.EGRESS_PROXIES = old_proxies

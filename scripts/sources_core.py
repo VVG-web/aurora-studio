@@ -1092,7 +1092,7 @@ class SiteMirror(Mirror):
                          "rel": cells[7], "status": cells[8]}
         return prev
 
-    def write_state(self) -> dict:
+    def state_text(self, extra=()) -> str:
         merged = self.previous()
         for rec in self.rows:
             key = rec.get("id") or f"path:{rec.get('rel', '')}"
@@ -1101,7 +1101,30 @@ class SiteMirror(Mirror):
         self.merged = {k: v for k, v in merged.items()
                        if os.path.isfile(os.path.join(self.out, v.get("rel", "")))}
         self.rows = list(self.merged.values())
-        super().write_state()
+        rows = self.state_rows()
+        head = [f"<!-- {self.banner} -->", f"**Sync Date:** {TODAY}",
+                f"**{self.count_label}:** {len(rows)}", *extra, "",
+                "| " + " | ".join(self.columns) + " |",
+                "|" + "---|" * len(self.columns)]
+        return "\n".join(head + rows) + "\n"
+
+    def write_state(self, extra=()) -> dict:
+        import tempfile
+        from aurora_common import real_inside
+
+        text = self.state_text(extra)
+        os.makedirs(self.out, exist_ok=True)
+        target = real_inside(self.out, self.state_name)
+        if not target or os.path.islink(self.state_path):
+            raise OSError("unsafe web report path")
+        fd, temp = tempfile.mkstemp(prefix=".web-report-", suffix=".part", dir=self.out)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as file:
+                file.write(text)
+            os.replace(temp, target)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
         return self.merged
 
     # ---------------------------------------------------------------- лишнее

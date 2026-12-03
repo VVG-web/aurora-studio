@@ -1627,6 +1627,12 @@
    "calls": 1,
    "git": "local"
   },
+  "scripts/sources_core.py:SiteMirror.write_state": {
+   "kind": "other",
+   "reason": "временный файл и атомарная публикация отчёта веб-зеркала после подготовки страниц или Stop; пользовательский --out может версионироваться",
+   "calls": 1,
+   "git": "shared"
+  },
   "scripts/sources_core.py:WikiMirror.align_case": {
    "kind": "other",
    "reason": "переименование страницы зеркала источников (Sources/)",
@@ -1675,17 +1681,17 @@
    "calls": 1,
    "git": "local"
   },
-  "scripts/web_export.py:TreeRun._asset": {
+  "scripts/web_export.py:_PageStage._write": {
    "kind": "other",
-   "reason": "веб-зеркало в Sources/: вложение источника, не карточка",
-   "calls": 2,
-   "git": "none"
+   "reason": "приватная временная подготовка страницы и вложений с учётом дискового бюджета; резерв может остаться в версионируемом --out после сбоя отката",
+   "calls": 1,
+   "git": "shared"
   },
-  "scripts/web_export.py:TreeRun._write_page": {
+  "scripts/web_export.py:_PageStage.publish": {
    "kind": "other",
-   "reason": "веб-зеркало в Sources/: страница источника, не карточка",
-   "calls": 4,
-   "git": "none"
+   "reason": "перенос подготовленного комплекта и восстановление прежней страницы из временного резерва; пользовательский --out может версионироваться",
+   "calls": 2,
+   "git": "shared"
   },
   "scripts/web_export.py:_atomic_write": {
    "kind": "other",
