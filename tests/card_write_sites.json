@@ -1681,29 +1681,35 @@
    "calls": 1,
    "git": "local"
   },
-  "scripts/web_export.py:_PageStage._restore": {
+  "scripts/web_export.py:_PageStage._restore_file": {
    "kind": "other",
-   "reason": "восстановление прежних файлов страницы из приватного резерва, в том числе в версионируемом --out",
-   "calls": 2,
-   "git": "shared"
+   "git": "none",
+   "reason": "hardlink для проверяемого отката во временной транзакции .aurora/state/web-stage, не карточка",
+   "calls": 1
   },
   "scripts/web_export.py:_PageStage._write": {
    "kind": "other",
-   "reason": "приватная временная подготовка страницы и вложений под дисковым бюджетом; Git-изоляция staging проверяется до записи",
+   "reason": "временная подготовка комплекта под дисковым бюджетом в приватном .aurora/state/web-stage, не карточка",
    "calls": 1,
    "git": "none"
   },
   "scripts/web_export.py:_PageStage.publish": {
    "kind": "other",
-   "reason": "hardlink-резерв в Git-изолированном staging и публикация страницы в потенциально версионируемое зеркало",
+   "reason": "hardlink-резерв в приватном staging и пустой маркер чтения в зеркале, не карточка",
    "calls": 3,
    "git": "shared"
   },
   "scripts/web_export.py:_PageStage.reuse": {
    "kind": "other",
-   "reason": "hardlink прежнего вложения в приватный Git-изолированный staging страницы, не карточка",
+   "reason": "hardlink существующего вложения в приватный .aurora/state/web-stage, не карточка",
    "calls": 1,
    "git": "none"
+  },
+  "scripts/web_export.py:_PublicationArea.replace": {
+   "kind": "other",
+   "git": "shared",
+   "reason": "физически проверенная атомарная публикация в зеркале, включая версионируемый --out, не карточка",
+   "calls": 1
   },
   "scripts/web_export.py:_atomic_write": {
    "kind": "other",
@@ -1717,6 +1723,12 @@
    "calls": 1,
    "git": "local"
   },
+  "scripts/web_export.py:_local_state_write": {
+   "kind": "other",
+   "git": "local",
+   "reason": "атомарная запись ключа, кэша и курсора веб-зеркала в .aurora, не карточка",
+   "calls": 1
+  },
   "scripts/web_export.py:_rollback_layout": {
    "kind": "other",
    "reason": "откат переноса веб-зеркала в Sources/: источник, не карточка",
@@ -1729,53 +1741,17 @@
    "calls": 2,
    "git": "local"
   },
-  "scripts/web_export.py:convert_documents": {
-   "kind": "other",
-   "reason": "веб-зеркало в Sources/: источник, не карточка",
-   "calls": 1,
-   "git": "none"
-  },
   "scripts/web_export.py:fetch_asset": {
    "kind": "other",
    "reason": "веб-зеркало в Sources/: источник, не карточка",
    "calls": 1,
    "git": "none"
   },
-  "scripts/web_export.py:load_query_key": {
-   "kind": "other",
-   "reason": "ключ запросов веб-зеркала в .aurora/state: секрет, не карточка",
-   "calls": 2,
-   "git": "local"
-  },
-  "scripts/web_export.py:save_cache": {
-   "kind": "other",
-   "reason": "кэш страниц веб-зеркала в .aurora/state: служебное состояние, не карточка",
-   "calls": 2,
-   "git": "local"
-  },
-  "scripts/web_export.py:save_cursor": {
-   "kind": "other",
-   "reason": "курсор обхода и признак SIGINT в .aurora/state: служебное состояние, не карточка",
-   "calls": 2,
-   "git": "local"
-  },
   "scripts/web_export.py:save_page_cache": {
    "kind": "other",
    "reason": "веб-зеркало в Sources/: источник, не карточка",
    "calls": 1,
    "git": "none"
-  },
-  "scripts/web_export.py:save_seeds": {
-   "kind": "other",
-   "reason": "кэш полных seed веб-зеркала в .aurora/state: секрет, не карточка",
-   "calls": 2,
-   "git": "local"
-  },
-  "scripts/web_export.py:share_assets": {
-   "kind": "other",
-   "reason": "атомарный перенос без копирования общих вложений веб-зеркала, включая потенциально версионируемый --out; не карточка",
-   "calls": 1,
-   "git": "shared"
   },
   "scripts/wiki_build.py:_write": {
    "kind": "other",
