@@ -470,7 +470,7 @@ def _local_state_write(path, *, area, binary=False):
         area.check(tmp)
     else:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+    fd = (area.open if area else os.open)(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
     failed = False
     try:
         mode = "wb" if binary else "w"
@@ -482,7 +482,7 @@ def _local_state_write(path, *, area, binary=False):
         raise
     finally:
         try:
-            os.unlink(tmp)
+            (area.unlink if area else os.unlink)(tmp)
         except FileNotFoundError:
             pass
         except (OSError, KeyboardInterrupt):
@@ -1201,7 +1201,12 @@ def _physical_lstat(path):
 class _PublicationArea:
     """Read-only допуск и повторная проверка закреплённых родителей перед rename."""
 
+    _dir_fd_supported = {os.open, os.stat, os.mkdir, os.rmdir, os.rename, os.link, os.unlink} <= os.supports_dir_fd
+
     def __init__(self, out):
+        if (not self._dir_fd_supported or not hasattr(os, "O_NOFOLLOW")
+                or not shutil.rmtree.avoids_symlink_attacks):
+            raise _UnsafePublicationPath("платформа не подтверждает мутации через закреплённые каталоги")
         self.out = os.path.realpath(out) if _VERIFY else os.path.abspath(out)
         state = os.path.join(os.path.dirname(self.out), STATE_DIR) if _VERIFY else STATE_DIR
         self.base = os.path.abspath(os.path.join(state, "web-stage"))
@@ -1302,17 +1307,21 @@ class _PublicationArea:
                     else:
                         raise _UnsafePublicationPath(f"необычный файл в зеркале: {path}")
 
-    def _mkdir(self, path, parent, private):
-        self.check(parent)
-        if os.name == "nt":
-            (_private_mkdir if private else os.mkdir)(path)
-            return
+    @contextmanager
+    def directory(self, parent):
+        near, _ = self._checked_nearest(parent)
+        if near != parent:
+            raise FileNotFoundError(parent)
         fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             self._pin(parent, os.fstat(fd))
-            os.mkdir(os.path.basename(path), 0o700 if private else 0o777, dir_fd=fd)
+            yield fd
         finally:
             os.close(fd)
+
+    def _mkdir(self, path, parent, private):
+        with self.directory(parent) as fd:
+            os.mkdir(os.path.basename(path), 0o700 if private else 0o777, dir_fd=fd)
 
     def ensure_dir(self, path, private=False):
         near, info = self._checked_nearest(path)
@@ -1331,32 +1340,110 @@ class _PublicationArea:
     def workdir(self):
         if self.work is None:
             self.ensure_dir(self.base, private=True)
-            path = os.path.join(self.base, "run-" + secrets.token_hex(12))
-            self.work = self.ensure_dir(path, private=True)
+            self.private_child(self.base, "run-", lambda path: setattr(self, "work", path))
         return self.work
 
-    def close(self):
-        if self.work and not os.listdir(self.check(self.work)):
-            os.rmdir(self.work)
+    def private_child(self, parent, prefix, register):
+        _require_private_stage(self.check(parent))
+        name = prefix + secrets.token_hex(12)
+        path = os.path.join(parent, name)
+        with self.directory(parent) as fd:
+            try:
+                os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise FileExistsError(path)
+            try:
+                os.mkdir(name, 0o700, dir_fd=fd)
+                _require_private_stage(self.check(path))
+                register(path)
+            except KeyboardInterrupt:
+                # Эксклюзивное случайное имя внутри уже приватного родителя.
+                # rmdir не удалит ни чужую ссылку, ни каталог с резервом.
+                try:
+                    os.rmdir(name, dir_fd=fd)
+                    register(None)
+                except (OSError, KeyboardInterrupt):
+                    pass
+                raise
 
-    def replace(self, src, dst):
+    def close(self):
+        if self.work:
+            self.remove_stage(self.work, empty=True)
+
+    def remove_stage(self, path, *, empty=False):
+        with self.directory(os.path.dirname(path)) as fd:
+            name = os.path.basename(path)
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            self._pin(path, info)
+            if empty:
+                try:
+                    os.rmdir(name, dir_fd=fd)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                        raise
+            else:
+                shutil.rmtree(name, dir_fd=fd)
+
+    def open(self, path, flags, mode=0o600):
+        with self.directory(os.path.dirname(path)) as fd:
+            return os.open(os.path.basename(path), flags | os.O_NOFOLLOW, mode, dir_fd=fd)
+
+    def read(self, path, *, binary=False):
+        fd = self.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        file = os.fdopen(fd, "rb" if binary else "r", encoding=None if binary else "utf-8")
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            file.close()
+            raise _UnsafePublicationPath(f"чтение не обычного файла: {path}")
+        return file
+
+    @contextmanager
+    def _pair(self, src, dst):
         self.check(src)
         self.check(dst)
-        os.replace(src, dst)
+        with self.directory(os.path.dirname(src)) as src_fd, self.directory(os.path.dirname(dst)) as dst_fd:
+            yield os.path.basename(src), os.path.basename(dst), {"src_dir_fd": src_fd, "dst_dir_fd": dst_fd}
+
+    def replace(self, src, dst):
+        with self._pair(src, dst) as (old, new, fds):
+            os.replace(old, new, **fds)
+            self.check(dst)
+
+    def link(self, src, dst):
+        with self._pair(src, dst) as (old, new, fds):
+            os.link(old, new, follow_symlinks=False, **fds)
+
+    def unlink(self, path, *, expected=None, verified_ctime=None):
+        self.check(path)
+        with self.directory(os.path.dirname(path)) as fd:
+            name = os.path.basename(path)
+            if verified_ctime is not None:
+                opened = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                try:
+                    info = os.fstat(opened)
+                    current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if (not stat.S_ISREG(info.st_mode) or _file_identity(info) != expected
+                            or info.st_ctime_ns != verified_ctime.get(expected)
+                            or _file_identity(current) != expected or current.st_ctime_ns != info.st_ctime_ns):
+                        return False
+                    os.unlink(name, dir_fd=fd)
+                    after = os.fstat(opened)
+                    if _file_identity(after) == expected and after.st_nlink == info.st_nlink - 1:
+                        verified_ctime[expected] = after.st_ctime_ns
+                finally:
+                    os.close(opened)
+                return True
+            if expected is not None:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or _file_identity(info) != expected:
+                    return False
+            os.unlink(name, dir_fd=fd)
+        return True
 
     def link_marker(self, token, marker):
-        parent = os.path.dirname(marker)
-        self.ensure_dir(parent)
-        if os.name == "nt":
-            os.link(self.check(token), self.check(marker))
-        else:
-            fd = os.open(self.check(parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                self._pin(parent, os.fstat(fd))
-                self.check(marker)
-                os.link(self.check(token), os.path.basename(marker), dst_dir_fd=fd)
-            finally:
-                os.close(fd)
+        self.ensure_dir(os.path.dirname(marker))
+        self.link(token, marker)
         self.check(marker)
 
 
@@ -1443,13 +1530,12 @@ class _PageStage:
     def _path(self, name):
         if self.temp is None:
             parent = self.area.workdir()
-            path = os.path.join(parent, "transaction-" + secrets.token_hex(12))
-            self.temp = self.area.ensure_dir(path, private=True)
+            self.area.private_child(parent, "transaction-", lambda path: setattr(self, "temp", path))
         return self.area.check(os.path.join(self.temp, name))
 
     def _write(self, name, blocks, scopes):
         target = self._path(name)
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        fd = self.area.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb", buffering=0) as f:
             for block in blocks:
                 self._charge(len(block), scopes)
@@ -1472,13 +1558,13 @@ class _PageStage:
         size = os.path.getsize(src)
         self._charge(size, missing)
         try:
-            os.link(src, target)
+            self.area.link(src, target)
         except OSError as exc:
             if _disk_full(exc) or os.path.lexists(target):
                 raise
             for scope in missing:
                 self.added[scope] -= size  # Не появилось ни одного нового имени inode.
-            with open(src, "rb") as f:
+            with os.fdopen(self.area.open(src, os.O_RDONLY), "rb") as f:
                 self._write(name, iter(lambda: f.read(_CHUNK), b""), scopes)
         else:
             self.links.update((inode, scope) for scope in missing)
@@ -1486,7 +1572,7 @@ class _PageStage:
 
     def close(self):
         if self.temp and not self.keep:
-            shutil.rmtree(self.area.check(self.temp))
+            self.area.remove_stage(self.temp)
             self.temp = None
 
     def __enter__(self):
@@ -1512,7 +1598,7 @@ class _PageStage:
         undo = {}
         for i, (rel, incomplete) in enumerate(headers.items()):
             undo[rel] = self._path(f"undo-header-{i}")
-            os.link(incomplete, undo[rel])
+            self.area.link(incomplete, undo[rel])
         backups = {}
         for rel, _ in files:
             if rel in backups:
@@ -1521,7 +1607,7 @@ class _PageStage:
             backup = None
             if os.path.lexists(dst):
                 backup = self._path(f"backup-{len(backups)}")
-                os.link(dst, backup)
+                self.area.link(dst, backup)
             backups[rel] = backup
         changed, markers = [], []
         self.keep = True
@@ -1566,12 +1652,14 @@ class _PageStage:
     def _clear_markers(self, markers):
         for marker, token in markers:
             try:
-                ours = os.path.samestat(_physical_lstat(self.area.check(marker)), _physical_lstat(token))
+                info = _physical_lstat(self.area.check(marker))
+                ours = os.path.samestat(info, _physical_lstat(token))
             except FileNotFoundError:
                 continue
             if not ours:
                 raise _UnsafePublicationPath(f"не подтверждена идентичность маркера: {marker}")
-            os.unlink(self.area.check(marker))
+            if not self.area.unlink(marker, expected=_file_identity(info)):
+                raise _UnsafePublicationPath(f"маркер изменился: {marker}")
 
     def _restore(self, changed, backups, undo):
         from collections import Counter
@@ -1591,7 +1679,7 @@ class _PageStage:
     def _restore_file(self, src, dst, name):
         if src:
             probe = self._path(name)
-            os.link(self.area.check(src), probe)
+            self.area.link(src, probe)
             try:
                 self.area.replace(probe, dst)
             except (OSError, KeyboardInterrupt):
@@ -1601,7 +1689,7 @@ class _PageStage:
                 raise OSError("откат публикации не подтверждён")
         else:
             try:
-                os.unlink(dst)
+                self.area.unlink(dst)
             except FileNotFoundError:
                 pass
             if os.path.lexists(dst):
@@ -1710,7 +1798,8 @@ def load_manifest(root: str, page_dir: str) -> dict:
     try:
         with open(full, encoding="utf-8") as f:
             data = json.load(f)
-        if not isinstance(data, dict) or not isinstance(data.get("assets"), dict):
+        if (not isinstance(data, dict) or not isinstance(data.get("assets"), dict)
+                or any(not isinstance(entry, dict) for entry in data["assets"].values())):
             return {"version": 2, "shared": False, "assets": {}}
         data.setdefault("version", 2)
         data.setdefault("shared", False)
@@ -3443,14 +3532,48 @@ def _manifest_bytes(manifest):
     return (json.dumps(manifest, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
 
 
-def _shared_name(stage, root_man, first_name, url, sha):
+def _read_shared_manifest(area):
+    path = area.check(os.path.join(area.out, ASSET_DIR, "manifest.json"))
+    try:
+        stream = area.read(path)
+    except FileNotFoundError:
+        return {"version": 2, "shared": True, "assets": {}}
+    except OSError as exc:
+        if _disk_full(exc):
+            raise
+        raise _UnsafePublicationPath(f"FOREIGN: не подтверждён корневой manifest: {path}") from exc
+    try:
+        with stream:
+            data = json.load(stream)
+        if (not isinstance(data, dict) or data.get("version") != 2 or data.get("shared") is not True
+                or not isinstance(data.get("assets"), dict)
+                or any(not _valid_shared_entry(name, entry) for name, entry in data["assets"].items())):
+            raise ValueError("неизвестный формат shared")
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, OSError) and _disk_full(exc):
+            raise
+        raise _UnsafePublicationPath(f"FOREIGN: не подтверждён корневой manifest: {path}") from exc
+    return data
+
+
+def _valid_shared_entry(name, entry):
+    return (name not in ("", ".", "..", "manifest.json") and not any(c in name for c in "/\\")
+            and isinstance(entry, dict) and entry.get("stored") == "shared"
+            and entry.get("shared") is True and "owner_page" in entry and entry["owner_page"] is None
+            and isinstance(entry.get("url"), str) and bool(entry["url"])
+            and isinstance(entry.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is not None
+            and type(entry.get("bytes")) is int and entry["bytes"] >= 0)
+
+
+def _shared_name(stage, root_man, first_name, url, sha, hashes):
     base, ext = os.path.splitext(first_name)
     for name in (first_name, f"{base}-{sha[:8]}{ext}"):
-        dst = stage.target(f"{ASSET_DIR}/{name}")
+        rel = f"{ASSET_DIR}/{name}"
+        dst = stage.target(rel)
         if not os.path.lexists(dst):
             return name, False
         ent = root_man["assets"].get(name, {})
-        if ent.get("url") == url and _sha256_file(dst) == sha:
+        if ent.get("url") == url and ent.get("sha256") == sha and _asset_identity(stage, rel, sha, hashes):
             return name, True
     return "", False
 
@@ -3476,25 +3599,36 @@ def _file_identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def _asset_identity(stage, rel, sha):
-    """Подтверждаем именно открытый inode и его байты, а не строку манифеста."""
+def _hash_open_asset(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(_CHUNK), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _asset_identity(stage, rel, sha, hashes, *, staged=False, verified_ctime=None):
+    """Дедуп чтения по неизменившемуся inode. Каждое имя проверяется отдельно."""
     try:
-        path = stage.target(rel)
+        path = stage.area.check(rel) if staged else stage.target(rel)
         before = _physical_lstat(path)
         if not stat.S_ISREG(before.st_mode) or not before.st_ino:
             return None
-        digest = hashlib.sha256()
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
-        with os.fdopen(fd, "rb") as stream:
+        with stage.area.read(path, binary=True) as stream:
             opened = os.fstat(stream.fileno())
-            if _file_identity(opened) != _file_identity(before):
+            key = (*_file_identity(opened), opened.st_ctime_ns)
+            if key != (*_file_identity(before), before.st_ctime_ns):
                 return None
-            for chunk in iter(lambda: stream.read(_CHUNK), b""):
-                digest.update(chunk)
+            digest = hashes.get(key)
+            if digest is None:
+                digest = _hash_open_asset(stream)
             after = os.fstat(stream.fileno())
-        if (digest.hexdigest() == sha and opened.st_ctime_ns == after.st_ctime_ns
-                and _file_identity(after) == _file_identity(_physical_lstat(stage.target(rel))) == _file_identity(before)):
-            return _file_identity(before)
+        current = _physical_lstat(stage.area.check(path))
+        if key == (*_file_identity(after), after.st_ctime_ns) == (*_file_identity(current), current.st_ctime_ns):
+            hashes[key] = digest
+            if digest == sha:
+                if verified_ctime is not None:
+                    verified_ctime[key[:-1]] = key[-1]
+                return _file_identity(before)
     except OSError as exc:
         if _disk_full(exc) or exc.errno == errno.EXDEV:
             raise
@@ -3521,67 +3655,37 @@ def _shared_candidates(root, all_seeds, page_seeds):
     return owners, manifests, page_scopes
 
 
-def _shared_locals(stage, rows, sha):
+def _shared_locals(stage, rows, sha, hashes):
     for folder, name, ent in rows:
         if ent.get("shared") or ent.get("stored") == "shared":
             continue
         rel = f"{folder}/{ASSET_DIR}/{name}".lstrip("/")
-        identity = _asset_identity(stage, rel, sha)
+        identity = _asset_identity(stage, rel, sha, hashes)
         if identity is not None:
             yield folder, name, ent, rel, identity
 
 
-def _shared_root(stage, run, owners, page_scopes, manifests, all_seeds):
-    root_man = load_manifest(stage.root, "")
-    root_man["shared"] = True
-    moves, changes, scopes = [], {}, {}
-    moved = 0
-    for (url, sha), rows in sorted(owners.items()):
-        if len({folder for folder, _, _ in rows}) < 2:
-            continue
-        local = list(_shared_locals(stage, rows, sha))
-        if not local:
-            continue
-        _, first_name, first_ent, src, identity = local[0]
-        name, already = _shared_name(stage, root_man, first_name, url, sha)
-        asset_rel = f"{ASSET_DIR}/{name}"
-        if not name or asset_rel in scopes:
-            continue
-        valid = [row for row in local if row[1] == name or name not in manifests[row[0]]["assets"]]
-        if not valid:
-            continue
-        asset_scopes = set().union(*(page_scopes[d] for d, _, _ in rows))
-        if already:
-            existing = stage.target(asset_rel)
-            asset_scopes |= run.disk.scopes(existing)
-            missing = {k for k in asset_scopes if not run.disk.present(existing, k)}
-            stage._charge(os.path.getsize(existing), missing)
-        else:
-            staged = stage.reuse(stage.target(src), f"shared-asset-{moved}", asset_scopes)
-            if _sha256_file(staged) != sha or _asset_identity(stage, src, sha) != identity:
-                raise _UnsafePublicationPath("вложение изменилось во время подготовки shared")
-            moves.append((asset_rel, staged))
-        scopes[asset_rel] = asset_scopes
-        shared = dict(first_ent, stored="shared", owner_page=None, shared=True, name=name)
-        root_man["assets"][name] = shared
-        for folder, old, _, rel, identity in valid:
-            man = manifests[folder]["assets"]
-            man.pop(old)
-            man[name] = dict(shared)
-            changes.setdefault(folder, {})[old] = (name, rel, sha, identity)
-        moved += 1
-    if changes:
-        root_rel = f"{ASSET_DIR}/manifest.json"
-        scopes[root_rel] = all_seeds
-        manifest = stage.write("shared-manifest", _manifest_bytes(root_man), all_seeds)
-        stage.publish([*moves, (root_rel, manifest)], {}, scopes)
-        for rel, scope in scopes.items():
-            run.disk.record(stage.target(rel), scope)
-    return moved, changes
+def _stage_shared_root(stage, run, root_man, shared, already, src, identity, asset_scopes, all_seeds, hashes):
+    name, sha = shared["name"], shared["sha256"]
+    asset_rel = f"{ASSET_DIR}/{name}"
+    if already:
+        existing = stage.target(asset_rel)
+        asset_scopes |= run.disk.scopes(existing)
+        missing = {k for k in asset_scopes if not run.disk.present(existing, k)}
+        stage._charge(os.path.getsize(existing), missing)
+        return [], {asset_rel: asset_scopes}
+    staged = stage.reuse(stage.target(src), "shared-asset-0", asset_scopes)
+    if (not _asset_identity(stage, staged, sha, hashes, staged=True)
+            or _asset_identity(stage, src, sha, hashes) != identity):
+        raise _UnsafePublicationPath("вложение изменилось во время подготовки shared")
+    root_man["assets"][name] = dict(shared, name=name)
+    root_rel = f"{ASSET_DIR}/manifest.json"
+    manifest = stage.write("shared-manifest", _manifest_bytes(root_man), all_seeds)
+    return [(asset_rel, staged), (root_rel, manifest)], {asset_rel: asset_scopes, root_rel: all_seeds}
 
 
-def _publish_shared_page(stage, folder, manifest, replacements, scope):
-    rel, complete = _shared_page(stage, folder, manifest, {old: row[0] for old, row in replacements.items()})
+def _publish_shared_page(stage, folder, manifest, old, name, scope, root_writes=(), root_scopes=None):
+    rel, complete = _shared_page(stage, folder, manifest, {old: name})
     incomplete = re.sub(r"(?m)^status: complete$", "status: incomplete", complete, count=1)
     if incomplete == complete:
         raise OSError("не подтверждена шапка complete для shared")
@@ -3589,34 +3693,73 @@ def _publish_shared_page(stage, folder, manifest, replacements, scope):
     partial = stage.write("shared-incomplete", incomplete.encode(), scope)
     man = stage.write("shared-page-manifest", _manifest_bytes(manifest), scope)
     final = stage.write("shared-complete", complete.encode(), scope)
-    stage.publish([(rel, partial), (man_rel, man), (rel, final)], {rel: partial}, {rel: scope, man_rel: scope})
-    # Старые ссылки живы до коммита страницы, неподтверждённые дубли не удаляем.
-    for _, asset_rel, sha, identity in replacements.values():
-        confirmed = _asset_identity(stage, asset_rel, sha)
+    stage.publish([(rel, partial), *root_writes, (man_rel, man), (rel, final)], {rel: partial},
+                  {**(root_scopes or {}), rel: scope, man_rel: scope})
+
+
+def _remove_shared_locals(stage, committed, sha, hashes):
+    # Сначала проверяем каждое имя. Не хэшируем повторно inode после удаления другой
+    # проверенной ссылки: unlink меняет ctime у всех hardlink, а не содержимое.
+    ready, verified_ctime = set(), {}
+    for rel, identity, scope in committed:
+        if _asset_identity(stage, rel, sha, hashes, verified_ctime=verified_ctime) == identity:
+            ready.add(rel)
+    for rel, identity, scope in committed:
         try:
-            path = stage.target(asset_rel)
-            info = _physical_lstat(path)
-            if confirmed == identity == _file_identity(info):
-                os.unlink(path)
-                info = None
+            path = stage.target(rel)
+            if rel in ready:
+                try:
+                    stage.area.unlink(path, expected=identity, verified_ctime=verified_ctime)
+                except FileNotFoundError:
+                    pass
+            stage.usage.record(path, scope)
         except _UnsafePublicationPath:
-            continue  # Подменённый путь не трогаем и не вычитаем из бюджета.
-        except FileNotFoundError:
-            info = None
-        stage.usage.record(path, scope, info)
+            continue  # Подменённый родитель не трогаем и не вычитаем из бюджета.
+
+
+def _share_group(run, root_man, rows, url, sha, page_scopes, manifests, all_seeds):
+    asset_scopes = set().union(*(page_scopes[d] for d, _, _ in rows))
+    hashes, committed = {}, []
+    with run.stage(all_seeds | asset_scopes) as stage:
+        local = list(_shared_locals(stage, rows, sha, hashes))
+        if not local:
+            return False
+        _, first_name, first_ent, src, identity = local[0]
+        name, already = _shared_name(stage, root_man, first_name, url, sha, hashes)
+        valid = [row for row in local if row[1] == name or name not in manifests[row[0]]["assets"]]
+        if not name or not valid:
+            return False
+        shared = dict(first_ent, stored="shared", owner_page=None, shared=True, name=name)
+        moves, scopes = _stage_shared_root(stage, run, root_man, shared, already, src, identity,
+                                          asset_scopes, all_seeds, hashes)
+        _commit_shared_ref(stage, valid[0], shared, page_scopes, manifests, moves, scopes, committed)
+        for rel, scope in scopes.items():
+            run.disk.record(stage.target(rel), scope)
+    for row in valid[1:]:
+        with run.stage(page_scopes[row[0]]) as stage:
+            _commit_shared_ref(stage, row, shared, page_scopes, manifests, (), {}, committed)
+    _remove_shared_locals(stage, committed, sha, hashes)
+    return True
+
+
+def _commit_shared_ref(stage, row, shared, page_scopes, manifests, moves, scopes, committed):
+    folder, old, _, rel, identity = row
+    name = shared["name"]
+    manifest = manifests[folder]
+    manifest["assets"].pop(old)
+    manifest["assets"][name] = dict(shared)
+    scope = page_scopes[folder]
+    _publish_shared_page(stage, folder, manifest, old, name, scope, moves, scopes)
+    committed.append((rel, identity, scope))
 
 
 def share_assets(root, run):
-    """Сначала общие цели, затем независимые коммиты по одному телу страницы."""
+    """Одна группа и одно тело страницы в подготовке. Первая ссылка коммитится с целью."""
     all_seeds = run.disk_limits.keys() - {None}
     owners, manifests, page_scopes = _shared_candidates(root, all_seeds, run.page_seeds)
-    with run.stage(all_seeds | set(run.page_seeds.values())) as stage:
-        moved, changes = _shared_root(stage, run, owners, page_scopes, manifests, all_seeds)
-    for folder, replacements in changes.items():
-        scope = page_scopes[folder]
-        with run.stage(scope) as stage:
-            _publish_shared_page(stage, folder, manifests[folder], replacements, scope)
-    return moved
+    root_man = _read_shared_manifest(run.area)
+    return sum(_share_group(run, root_man, rows, url, sha, page_scopes, manifests, all_seeds)
+               for (url, sha), rows in sorted(owners.items()) if len({d for d, _, _ in rows}) >= 2)
 
 
 def _prune_site(mirror, run, apply: bool) -> int:
@@ -3703,6 +3846,7 @@ def _run_impl(a) -> int:
             return primary_rc
         if area:
             area.admit()
+            _read_shared_manifest(area)
         else:
             blocked = web_recovery_path(a.out)
             if blocked:
