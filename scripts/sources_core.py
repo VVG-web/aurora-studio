@@ -1230,11 +1230,13 @@ class SiteMirror(Mirror):
                 raise OSError(f"не подтверждён путь удаления: {literal}")
         return full
 
-    def prune(self, rels, keep=(), dry: bool = False, *, unlink=None, rmdir=None) -> int:
+    def prune(self, rels, keep=(), dry: bool = False, *, unlink=None) -> int:
         """Удалить перечисленное, кроме `keep`; сначала файлы, потом пустые папки снизу вверх.
 
         Каждый путь проходит `real_inside`: ссылка наружу не удаляется никогда. Папка
         `_files` удаляется только целиком пустой и только вместе с папкой страницы.
+        С проверяющим `unlink` вход содержит только классифицированные файлы:
+        подменённую запись нельзя заново классифицировать как папку для очистки.
         """
         gone = 0
         files = []
@@ -1245,20 +1247,20 @@ class SiteMirror(Mirror):
             full = self._prune_target(rel, secure=unlink is not None)
             if not full:
                 continue
+            if unlink is not None:
+                gone += 1 if dry else bool(unlink(full))
+                continue
             if os.path.isdir(full) and not os.path.islink(full):
                 dirs.add(rel)
                 continue
             if os.path.islink(full) or os.path.isfile(full):
                 files.append(rel)
         for rel in files:
-            full = self._prune_target(rel, secure=unlink is not None)
+            full = self._prune_target(rel, secure=False)
             if not full or os.path.isdir(full):
                 continue
             if dry:
                 gone += 1
-                continue
-            if unlink is not None:
-                gone += bool(unlink(full))
                 continue
             try:
                 os.remove(full)
@@ -1266,7 +1268,7 @@ class SiteMirror(Mirror):
             except OSError as e:
                 print(f"  ! не удалить {rel}: {e}", file=sys.stderr)
         for rel in sorted(dirs, key=lambda r: r.count("/"), reverse=True):
-            full = self._prune_target(rel, secure=rmdir is not None)
+            full = self._prune_target(rel, secure=False)
             if not full or not os.path.isdir(full):
                 continue
             try:
@@ -1276,18 +1278,12 @@ class SiteMirror(Mirror):
             if [n for n in here if not n.startswith(".")]:
                 continue
             for junk in here:
-                if unlink is not None:
-                    unlink(os.path.join(full, junk))
-                    continue
                 try:
                     os.remove(os.path.join(full, junk))
                 except OSError:
                     pass
             if dry:
                 gone += 1
-                continue
-            if rmdir is not None:
-                gone += bool(rmdir(full))
                 continue
             try:
                 os.rmdir(full)
@@ -1414,7 +1410,7 @@ def drop_empty_dirs(root: str) -> int:
     return gone
 
 
-def is_promoted_document(path: str) -> bool:
+def is_promoted_document(path: str, *, stream=None) -> bool:
     """Файл зеркала — расшифровка скачанного документа, поднятая из вложений, а не страница.
 
     У такой расшифровки нет строки в состоянии синка: её не выгружали, а подняли. Считать
@@ -1424,7 +1420,11 @@ def is_promoted_document(path: str) -> bool:
     if not path.endswith(".md"):
         return False
     try:
-        head = open(path, encoding="utf-8", errors="ignore").read(1500)
+        if stream is None:
+            with open(path, encoding="utf-8", errors="ignore") as file:
+                head = file.read(1500)
+        else:
+            head = stream.read(1500)
     except OSError:
         return False
     # Признак — поле шапки, а не подстрока: заголовок страницы с этими словами не должен
