@@ -240,6 +240,8 @@ def test_web_disk_sigint_immediately_after_marker_link_allows_retry(tmp):
 @test
 def test_web_disk_sigint_after_private_mkdir_leaves_no_empty_reserve(tmp):
     W = _w()
+    import web_winfs as win
+
     routes = {"https://site.example/": _page_links()}
     for prefix in ("run-", "transaction-"):
         case, mkdir, hits = tmp / prefix, os.mkdir, []
@@ -250,7 +252,18 @@ def test_web_disk_sigint_after_private_mkdir_leaves_no_empty_reserve(tmp):
                 hits.append(path)
                 raise KeyboardInterrupt()
 
-        with patch.object(os, "mkdir", interrupt):
+        open_at = win.WinFS.open_at
+
+        def win_interrupt(api, fd, name, *args, **kwargs):
+            handle = open_at(api, fd, name, *args, **kwargs)
+            if kwargs.get('create') and kwargs.get('directory') and name.startswith(prefix):
+                api.close(handle)
+                hits.append(name)
+                raise KeyboardInterrupt()
+            return handle
+
+        fault = patch.object(win.WinFS, 'open_at', win_interrupt) if os.name == 'nt' else patch.object(os, 'mkdir', interrupt)
+        with fault:
             rc, _, text = _run(case, _cfg(0, 0), routes)
         stage = case / "p/.aurora/state/web-stage"
         assert rc == 130 and len(hits) == 1 and not list(stage.iterdir()), (hits, text)
@@ -261,7 +274,8 @@ def test_web_disk_sigint_after_private_mkdir_leaves_no_empty_reserve(tmp):
 @test
 def test_web_disk_unproven_descriptor_platform_refuses_before_lock(tmp):
     W = _w()
-    with patch.object(W.shutil.rmtree, "avoids_symlink_attacks", False), \
+    with patch.object(W, '_windows_publication_api', return_value=None), \
+            patch.object(W.shutil.rmtree, "avoids_symlink_attacks", False), \
             patch.object(W.Lock, "acquire", side_effect=AssertionError("lock before admission")):
         rc, out, text = _run(tmp, _cfg(0, 0), {"https://site.example/": _page_links()})
     assert rc == 2 and "закреплённые каталоги" in text and not out.exists(), text
@@ -948,6 +962,14 @@ def test_web_symlink_rechecks_created_files_parent_before_replace(tmp):
         else:
             real_mkdir(path, *args, **kwargs)
 
+    mkdir = W._PublicationArea._win_mkdir
+
+    def win_substitute(area, path, parent, fd, private):
+        if Path(path).name != '_files':
+            return mkdir(area, path, parent, fd, private)
+        calls.append(path)
+        Path(path).symlink_to(outside, target_is_directory=True)
+
     if os.name == "nt":
         probe = tmp / "symlink-probe"
         try:
@@ -957,7 +979,10 @@ def test_web_symlink_rechecks_created_files_parent_before_replace(tmp):
                 raise SkipTest("Windows без права SeCreateSymbolicLinkPrivilege") from exc
             raise
         probe.unlink()
-    with patch.object(W.os, "mkdir", substitute):
+        fault = patch.object(W._PublicationArea, '_win_mkdir', win_substitute)
+    else:
+        fault = patch.object(W.os, "mkdir", substitute)
+    with fault:
         routes = {seed: _page_links("/a.jpg"), seed + "a.jpg": b"never escapes"}
         rc, out, text = _run(tmp, _cfg(0, 0), routes)
     assert rc == 2 and len(calls) == 1 and "symlink/junction/reparse" in text, text
@@ -1044,6 +1069,8 @@ def test_web_symlink_refuses_parent_swap_before_marker(tmp):
 
 @test
 def test_web_symlink_parent_swap_at_syscall_does_not_mutate_foreign(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX syscall fixture; Windows handle fixtures exercise the equivalent separately')
     W = _w()
     for operation in ("replace", "unlink", "link"):
         case = tmp / operation
@@ -1440,3 +1467,408 @@ def test_web_foreign_and_read_paths(tmp: Path):
     foreign.write_text("не трогать", encoding="utf-8")
     rc2, _out, text2 = _run(tmp, _cfg(1, 1), routes, argv=("--apply", "--prune"))
     assert rc2 == 1 and "FOREIGN" in text2 and foreign.exists(), text2
+
+
+@test
+def test_web_disk_windows_api_missing_refuses_before_mutation(tmp):
+    W = _w()
+    with patch.object(W, '_windows_publication_api', side_effect=OSError('WinAPI missing')), \
+            patch.object(W.Lock, 'acquire', side_effect=AssertionError('lock before WinAPI admission')):
+        rc, out, text = _run(tmp, _cfg(0, 0), {'https://site.example/': _page_links()})
+    assert rc == 2 and 'WinAPI missing' in text and not out.exists(), text
+    assert not (tmp / 'p/.aurora/state').exists(), text
+
+
+class _WinDLL:
+    """Injectable ABI test double; its OS backing is only for running the real Apply."""
+
+    def __init__(self):
+        import ctypes as C
+        import web_winfs as F
+
+        self.c, self.f = C, F
+        self.handles, self.descriptors, self.calls, self.pending = {}, {}, [], {}
+        self.sid = 'S-1-5-21-1-2-3-1001'
+        self.acl = f'O:{self.sid}D:P(A;OICI;FA;;;{self.sid})'
+        self.fail, self.on_call, self.error = None, None, 5
+
+    def __getattr__(self, name):
+        def call(*args):
+            return getattr(self, '_' + name)(*args)
+        if name.startswith('_'):
+            raise AttributeError(name)
+        return call
+
+    def api(self):
+        return self.f.WinFS(self, self, self, last_error=lambda: self.error,
+                             adopt=self.adopt, from_fd=lambda fd: fd, sid=lambda: self.sid)
+
+    def log(self, name, *args):
+        self.calls.append((name, *args))
+        if self.on_call:
+            self.on_call(name, *args)
+
+    def adopt(self, fd, _flags):
+        self.handles.pop(fd)
+        return fd
+
+    def _CreateFileW(self, path, access, share, security, mode, flags, template):
+        self.log('directory', path, access, flags)
+        assert security is None and template is None and share == 7 and mode == 3
+        assert flags == 0x02200000
+        if self.fail == 'directory':
+            return self.f.HANDLE(-1).value
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.handles[fd] = None
+        return fd
+
+    def _GetFileInformationByHandleEx(self, fd, kind, dest, size):
+        import stat
+        import struct
+        info = os.fstat(fd)
+        if kind == 18:
+            self.log('identity', fd)
+            if self.fail == 'identity':
+                return 0
+            data = struct.pack('<QQQ', info.st_dev, info.st_ino, self.fail == 'different-id')
+        elif kind == 9:
+            data = struct.pack('<II', 0x10 if stat.S_ISDIR(info.st_mode) else 0x80, 0)
+        else:
+            assert kind == 0
+            data = struct.pack('<qqqqQ', 0, 0, 0, info.st_ctime_ns, 0)
+        assert len(data) == size
+        self.c.memmove(dest, data, size)
+        return 1
+
+    def _GetVolumeInformationByHandleW(self, fd, _name, _n, _serial, _maximum, flags, _fs, _s):
+        self.log('volume', fd)
+        flags._obj.value = 0 if self.fail == 'volume' else 0x00400408
+        return 1
+
+    def _NtQueryVolumeInformationFile(self, fd, _io, dest, size, info_class):
+        self.log('device', fd)
+        assert size == 8 and info_class == 4
+        dest._obj[1] = 0x10 if self.fail == 'remote' else 0
+        return 0
+
+    def _ConvertStringSecurityDescriptorToSecurityDescriptorW(self, text, version, dest, _size):
+        self.log('make-dacl', text)
+        assert version == 1 and text == self.acl
+        dest._obj.value = 10001
+        return 1
+
+    def _GetSecurityInfo(self, fd, kind, flags, _owner, _group, _dacl, _sacl, dest):
+        self.log('read-dacl', fd)
+        assert kind == 1 and flags == 5
+        dest._obj.value = 10002
+        return 0
+
+    def _ConvertSecurityDescriptorToStringSecurityDescriptorW(self, _descriptor, version, flags, dest, _size):
+        assert version == 1 and flags == 5
+        buf = self.c.create_unicode_buffer(self.acl if self.fail != 'dacl' else 'D:(A;;FA;;;WD)')
+        self.descriptors[self.c.addressof(buf)] = buf
+        self.c.cast(dest, self.c.POINTER(self.f.HANDLE))[0] = self.c.addressof(buf)
+        return 1
+
+    def _LocalFree(self, ptr):
+        self.descriptors.pop(ptr.value, None)
+        return None
+
+    def _CloseHandle(self, fd):
+        if fd in self.pending:
+            parent, name, is_dir = self.pending.pop(fd)
+            (os.rmdir if is_dir else os.unlink)(name, dir_fd=parent)
+        self.handles.pop(fd)
+        os.close(fd)
+        return 1
+
+    def _NtCreateFile(self, out, access, obj, _io, _size, attrs, _share, disp, options, _ea, _ea_size):
+        oa = obj._obj
+        name = self.c.string_at(oa.name.contents.buffer, oa.name.contents.length).decode('utf-16-le')
+        is_dir, create = bool(options & 1), disp == 2
+        self.log('open-at', oa.root, name, create, is_dir, bool(oa.security))
+        assert oa.root in self.handles and oa.attributes == 0x40 and options & 0x200020 == 0x200020
+        assert disp in (1, 2) and attrs == (0 if is_dir else 0x80)
+        assert not any(x in name for x in '/\\:')
+        if self.fail == 'create' and create:
+            return -5
+        try:
+            if is_dir and create:
+                os.mkdir(name, 0o700, dir_fd=oa.root)
+            flags = os.O_RDONLY | os.O_NOFOLLOW
+            if is_dir:
+                flags |= os.O_DIRECTORY
+            elif create:
+                flags |= os.O_CREAT | os.O_EXCL | os.O_WRONLY
+            fd = os.open(name, flags, 0o600, dir_fd=oa.root)
+        except FileNotFoundError:
+            return -2
+        except FileExistsError:
+            return -183
+        self.handles[fd] = oa.root, name, is_dir
+        out._obj.value = fd
+        return 0
+
+    def _RtlNtStatusToDosError(self, status):
+        return -status
+
+    def _destination(self, data, size):
+        obj = self.f._NameInfo.from_buffer(data)
+        assert size == len(data) and obj.root in self.handles
+        name = self.c.string_at(self.c.addressof(data) + self.f._NameInfo.name.offset,
+                                 obj.length).decode('utf-16-le')
+        assert not any(x in name for x in '/\\:')
+        return obj.flags, obj.root, name
+
+    def _SetFileInformationByHandle(self, fd, kind, data, size):
+        parent, old, is_dir = self.handles[fd]
+        if kind == 4:
+            self.log('dispose', fd, parent, old)
+            assert size == 1 and data._obj.value == 1
+            if self.fail == 'dispose':
+                return 0
+            if is_dir and os.listdir(fd):
+                self.error = 145
+                return 0
+            self.pending[fd] = parent, old, is_dir
+        else:
+            assert kind == 22
+            flags, root, name = self._destination(data, size)
+            self.log('rename', fd, root, name, flags)
+            if self.fail == 'rename':
+                return 0
+            os.rename(old, name, src_dir_fd=parent, dst_dir_fd=root)
+        return 1
+
+    def _NtSetInformationFile(self, fd, _io, data, size, kind):
+        assert kind == 11
+        parent, old, _ = self.handles[fd]
+        flags, root, name = self._destination(data, size)
+        self.log('hardlink', fd, root, name, flags)
+        os.link(old, name, src_dir_fd=parent, dst_dir_fd=root, follow_symlinks=False)
+        return 0
+
+    def _NtQueryDirectoryFile(self, fd, _event, _apc, _context, io, data, size, kind, single, name, restart):
+        import struct
+        assert kind == 12 and not single and not name and size == len(data)
+        if not restart:
+            return -2147483642
+        names = ['.', '..', *os.listdir(fd)]
+        records = []
+        for n in names:
+            raw = n.encode('utf-16-le')
+            stride = (len(raw) + 15) & ~3
+            records.append(struct.pack('<III', stride if n != names[-1] else 0, 0, len(raw))
+                           + raw + bytes(stride - 12 - len(raw)))
+        records = b''.join(records)
+        self.c.memmove(data, records, len(records))
+        io._obj.information = len(records)
+        return 0
+
+
+def _windows_fake():
+    _w()
+    if os.name == 'nt':
+        raise SkipTest('ABI double uses POSIX dir_fd; real Windows Apply is tested separately')
+    return _WinDLL()
+
+
+@test
+def test_web_disk_windows_apply_uses_relative_winapi_and_preserves_previous_on_failure(tmp):
+    W, dll = _w(), _windows_fake()
+    url = 'https://site.example/'
+    routes = {url: _page_links('/old.jpg'), url + 'old.jpg': b'old bytes'}
+    with patch.object(W, '_windows_publication_api', dll.api), patch.object(W, '_windows_user_sid', lambda: dll.sid):
+        rc, out, text = _run(tmp, _cfg(0, 0), routes)
+        assert rc == 0 and len(_indexes(out)) == 1, text
+        assert not dll.handles, dll.handles
+        assert not (tmp / 'p/.aurora/state/web-sync.lock').exists()
+        for i, event in enumerate(dll.calls):
+            op = event[0]
+            if op == 'directory':
+                assert event[2] & dll.f.DELETE and event[3] == 0x02200000
+            elif op == 'rename':
+                assert event[4] == 3 and dll.calls[i - 1] == ('identity', event[2])
+                assert ('identity', event[2]) in dll.calls[i + 1:i + 5]
+            elif op == 'open-at' and event[3]:
+                assert any(e == ('identity', event[1]) for e in dll.calls[max(0, i - 3):i])
+                assert event[4] or event[5]  # Protected descriptor before creating a writable file.
+        assert {'rename', 'dispose', 'hardlink', 'read-dacl', 'volume'} <= {e[0] for e in dll.calls}
+        old = _bundle(out)
+        updates = {url: _page_links('/new.jpg'), url + 'new.jpg': b'new bytes'}
+        hits = []
+
+        def fail_once(op, *args):
+            if op == 'rename' and args[2] == 'manifest.json' and not hits:
+                hits.append(args)
+                dll.fail = 'rename'
+            else:
+                dll.fail = None
+
+        dll.on_call = fail_once
+        rc, _, text = _run(tmp, _cfg(0, 0), updates)
+        assert rc == 2 and len(hits) == 1 and 'FileRenameInfoEx' in text, text
+        assert _bundle(out) == old and not dll.handles
+        assert not list((tmp / 'p/.aurora/state/web-stage').iterdir())
+        dll.on_call = None
+        rc, _, text = _run(tmp, _cfg(0, 0), updates)
+        assert rc == 0 and b'new bytes' in _bundle(out).values(), text
+
+
+@test
+def test_web_disk_windows_api_preflight_failures_never_mutate(tmp):
+    W = _w()
+    for failure in ('directory', 'identity', 'volume', 'dacl', 'remote'):
+        dll = _windows_fake()
+        case = tmp / failure
+        project = case / 'p'
+        if failure == 'dacl':
+            (project / '.aurora/state/web-stage').mkdir(parents=True)
+        dll.fail = failure
+        with patch.object(W, '_windows_publication_api', dll.api), patch.object(W, '_windows_user_sid', lambda: dll.sid), \
+                patch.object(W.Lock, 'acquire', side_effect=AssertionError('lock before failed preflight')):
+            rc, out, text = _run(case, _cfg(0, 0), {'https://site.example/': _page_links()})
+        assert rc == 2 and not out.exists() and not dll.handles, text
+        assert not any(e[0] in ('open-at', 'rename', 'dispose', 'hardlink') for e in dll.calls), dll.calls
+
+
+@test
+def test_web_disk_windows_apply_native_or_dll_double(tmp):
+    W = _w()
+    cfg = _cfg(1, 2)
+    seed = 'https://site.example/'
+    routes = {seed: (_page_links('/a', '/b'), 'root'), seed + 'a': (_page_links('/same.jpg'), 'a'),
+              seed + 'b': (_page_links('/same.jpg'), 'b'), seed + 'same.jpg': b'binary\x00\r\n\x1a'}
+    with contextlib.ExitStack() as stack:
+        if os.name != 'nt':
+            dll = _windows_fake()
+            stack.enter_context(patch.object(W, '_windows_publication_api', dll.api))
+            stack.enter_context(patch.object(W, '_windows_user_sid', lambda: dll.sid))
+        rc, out, text = _run(tmp, cfg, routes)
+        assert rc == 0 and len(_indexes(out)) == 3, text
+        root_manifest = json.loads((out / '_files/manifest.json').read_text(encoding='utf-8'))
+        shared, = root_manifest['assets']
+        assert (out / '_files' / shared).read_bytes() == routes[seed + 'same.jpg']
+        assert list(out.rglob('*.jpg')) == [out / '_files' / shared], text
+        before = {path: data for path, data in _bundle(out).items() if path.name != 'update_log.md'}
+        rc, _, text = _run(tmp, cfg, routes)
+        assert rc == 0 and 'ошибок: 0' in text, text
+        assert {path: data for path, data in _bundle(out).items() if path.name != 'update_log.md'} == before
+        assert not list((tmp / 'p/.aurora/state/web-stage').iterdir())
+        assert not list(out.rglob(W.WEB_PUBLICATION_PENDING)) and not list(out.rglob('*.part'))
+        assert not (tmp / 'p/.aurora/state/web-sync.lock').exists()
+
+
+@test
+def test_web_disk_windows_create_and_dispose_failure_never_fall_back(tmp):
+    W, dll = _w(), _windows_fake()
+    seed = 'https://site.example/'
+    with _in_project(tmp), patch.object(W, '_windows_publication_api', dll.api), \
+            patch.object(W, '_windows_user_sid', lambda: dll.sid):
+        folder = tmp / 'mirror'
+        folder.mkdir()
+        area = W._PublicationArea(str(folder))
+        target = str(folder / 'target')
+        dll.fail = 'create'
+        try:
+            area.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        except dll.f.WinFSError as exc:
+            assert 'NtCreateFile' in str(exc)
+        else:
+            raise AssertionError('create failure ignored')
+        assert not Path(target).exists() and not dll.handles
+        dll.fail = 'dispose'
+        Path(target).write_bytes(b'original')
+        try:
+            area.unlink(target)
+        except dll.f.WinFSError as exc:
+            assert 'FileDispositionInfo' in str(exc)
+        else:
+            raise AssertionError('dispose failure ignored')
+        assert Path(target).read_bytes() == b'original' and not dll.handles
+    dll.fail = 'create'
+    with patch.object(W, '_windows_publication_api', dll.api), patch.object(W, '_windows_user_sid', lambda: dll.sid):
+        rc, out, text = _run(tmp, _cfg(0, 0), {seed: _page_links()})
+    assert rc == 2 and 'NtCreateFile' in text and not out.exists() and not dll.handles, text
+
+
+@test
+def test_web_disk_windows_dir_swap_at_rename_cannot_redirect_winapi(tmp):
+    W, dll = _w(), _windows_fake()
+    mirror, foreign = tmp / 'mirror', tmp / 'foreign'
+    parent, moved = mirror / 'parent', mirror / 'moved'
+    parent.mkdir(parents=True)
+    foreign.mkdir()
+    (foreign / 'dst').write_bytes(b'foreign')
+    (parent / 'dst').write_bytes(b'old')
+    source = mirror / 'src'
+    source.write_bytes(b'new')
+
+    def swap(op, *_args):
+        if op == 'rename':
+            parent.rename(moved)
+            parent.symlink_to(foreign, target_is_directory=True)
+
+    with _in_project(tmp), patch.object(W, '_windows_publication_api', dll.api), \
+            patch.object(W, '_windows_user_sid', lambda: dll.sid):
+        area = W._PublicationArea(str(mirror))
+        dll.on_call = swap
+        try:
+            area.replace(str(source), str(parent / 'dst'))
+        except W._UnsafePublicationPath:
+            pass
+        else:
+            raise AssertionError('substitution not detected')
+    assert (moved / 'dst').read_bytes() == b'new'
+    assert (foreign / 'dst').read_bytes() == b'foreign' and not dll.handles
+
+
+@test
+def test_web_disk_windows_mismatched_file_id_blocks_relative_create(tmp):
+    W, dll = _w(), _windows_fake()
+    mirror = tmp / 'mirror'
+    mirror.mkdir()
+    path = mirror / 'new'
+    with _in_project(tmp), patch.object(W, '_windows_publication_api', dll.api), \
+            patch.object(W, '_windows_user_sid', lambda: dll.sid):
+        area = W._PublicationArea(str(mirror))
+        queries = []
+
+        def change_id(op, *_args):
+            if op == 'identity':
+                queries.append(op)
+                if len(queries) == 2:
+                    dll.fail = 'different-id'
+
+        dll.on_call = change_id
+        try:
+            area.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_EXCL)
+        except W._UnsafePublicationPath as exc:
+            assert 'file ID' in str(exc)
+        else:
+            raise AssertionError('mismatched identity accepted')
+    assert len(queries) == 2 and not path.exists() and not dll.handles
+    assert not any(event[0] == 'open-at' for event in dll.calls)
+
+
+@test
+def test_web_disk_windows_posix_rename_keeps_open_reader_and_replaces_name(tmp):
+    W = _w()
+    mirror = tmp / 'mirror'
+    mirror.mkdir()
+    dst = mirror / 'замена-𐐷.md'
+    dst.write_bytes(b'old')
+    with _in_project(tmp), contextlib.ExitStack() as stack:
+        if os.name != 'nt':
+            dll = _windows_fake()
+            stack.enter_context(patch.object(W, '_windows_publication_api', dll.api))
+            stack.enter_context(patch.object(W, '_windows_user_sid', lambda: dll.sid))
+        area = W._PublicationArea(str(mirror))
+        source = Path(area.workdir()) / 'new'
+        with os.fdopen(area.open(str(source), os.O_CREAT | os.O_WRONLY | os.O_EXCL), 'wb') as fout:
+            fout.write(b'new')
+        with area.read(str(dst), binary=True) as reader:
+            area.replace(str(source), str(dst))
+            assert reader.read() == b'old' and dst.read_bytes() == b'new'
+        area.close()
+    assert not source.exists()
