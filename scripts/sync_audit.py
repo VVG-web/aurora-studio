@@ -50,7 +50,8 @@ from card_types import run_script, try_write_card
 from sources_core import (ASSET_DIR_RE, SERVICE_RE, cited_by_cards,  # noqa: E402
                           is_promoted_document, nfc)
 
-from aurora_common import file_hash, utc_today, web_page_blocked  # noqa: E402
+from aurora_common import (WEB_RECOVERY_REQUIRED, file_hash, project_web_recovery, utc_today,
+                           web_page_blocked, web_recovery_path)  # noqa: E402
 TODAY = date.fromisoformat(utc_today())   # дата в UTC, как у всех записей
 
 ROW_RE = re.compile(r"^\|\s*[^|]*\|\s*(\d{4,})\s*\|([^|]*)\|\s*([^|]+?)\s*\|\s*([A-Z_]+)?\s*\|")
@@ -324,7 +325,7 @@ def duplicate_head_files(root: str) -> list:
     """
     bad = []
     for rel, full in sorted(disk_files(root).items()):
-        if os.path.islink(full):
+        if os.path.islink(full) or web_page_blocked(full):
             continue                    # чтение через ссылку — вне границы зеркала (AC-18)
         dup = head_dupes(file_head(full)[0] or "")
         if dup:
@@ -343,7 +344,7 @@ def odd_head_files(root: str) -> list:
     """
     bad = []
     for rel, full in sorted(disk_files(root).items()):
-        if os.path.islink(full):
+        if os.path.islink(full) or web_page_blocked(full):
             continue                    # чтение через ссылку — вне границы зеркала (AC-18)
         head, state = file_head(full)
         if state == "none":
@@ -698,15 +699,27 @@ def _site_parent_problems(pages: dict, rows: list) -> list:
     return problems
 
 
+def _audit_recovery(src, out, stats):
+    root = src["path"]
+    out.append(f"## {src['id']} ({root})\n- {WEB_RECOVERY_REQUIRED}\n")
+    stats[src["id"]] = {"kind": "site", "path": root, "status": "recovery-required",
+                        "reason": WEB_RECOVERY_REQUIRED}
+    return 1
+
+
 def audit_site(src: dict, stale_days: int, out: list, stats: dict) -> int:
     """Дерево сайта: журнал `update_log.md` против `index.md` и манифестов вложений."""
     root, state_name = src["path"], src["state"] or "update_log.md"
+    if web_recovery_path(root):
+        return _audit_recovery(src, out, stats)
     if not os.path.isdir(root):
         out.append(f"- зеркала {src['id']} нет ({root}/) — пропущено\n")
         return 0
     rows_all, state_date, bad, legacy_rows = parse_site_state(root, state_name)
     rows = [r for r in rows_all if r["status"] != "incomplete"]
     pages, incomplete, files = _site_inventory(root, state_name)
+    if incomplete and web_recovery_path(root):
+        return _audit_recovery(src, out, stats)
     # Журнал сказал `incomplete` — страница и её папка не читаются, даже если шапка на
     # диске успела стать `complete`: синк ещё не закрыл транзакцию (RFC §3.4).
     for path in {r["path"] for r in rows_all if r["status"] == "incomplete"}:
@@ -992,6 +1005,10 @@ def main() -> int:
     a = ap.parse_args()
 
     if a.drift or a.stamp:
+        blocked = project_web_recovery()
+        if blocked:
+            print(f"sync_audit: {WEB_RECOVERY_REQUIRED}: {blocked}", file=sys.stderr)
+            return 2
         if not os.path.isdir(KB_ROOT):
             print(f"sync_audit: нет {KB_ROOT}/ — запускайте из корня проекта", file=sys.stderr)
             return 1
@@ -1033,7 +1050,8 @@ def main() -> int:
             problems += 1
             continue
         problems += auditor(src, a.stale_days, out, stats)
-        problems += audit_heads(src, out, stats)
+        if stats.get(src["id"], {}).get("status") != "recovery-required":
+            problems += audit_heads(src, out, stats)
 
     if a.json:
         print(json.dumps({"problems": problems, "mirrors": stats}, ensure_ascii=False))

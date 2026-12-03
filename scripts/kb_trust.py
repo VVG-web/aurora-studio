@@ -49,7 +49,8 @@ from aurora_common import (OWN_LIFECYCLE, card_type, is_meeting, branch_kind, LE
                            is_placeholder, split_frontmatter,
                            walk_md, with_fields)
 
-from aurora_common import TODAY, file_head, head_pairs, head_scalar, head_text, head_trust, web_page_blocked  # noqa: E402
+from aurora_common import (TODAY, WEB_RECOVERY_REQUIRED, file_head, head_pairs, head_scalar, head_text,
+                           head_trust, project_web_recovery, web_page_blocked)  # noqa: E402
 from card_types import run_script, registry_for, try_write_card  # noqa: E402 — единый вход записи карточки
 TABLE = os.path.join("AuroraKnowledgeDB", "meta", "trace", "trace.json")
 KB = "AuroraKnowledgeDB"
@@ -469,6 +470,10 @@ def _main() -> int:
     a = ap.parse_args()
 
     root = a.root
+    blocked = project_web_recovery(root)
+    if blocked:
+        print(f"kb_trust: {WEB_RECOVERY_REQUIRED}: {blocked}", file=sys.stderr)
+        return 2
     PROJECT_ROOT[0] = root
     _WIKI_RUN[0] = [d + "/" for d in service_dirs("projectwiki", root)]
     if not os.path.isdir(os.path.join(root, KB)):
