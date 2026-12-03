@@ -50,7 +50,7 @@ from card_types import run_script, try_write_card
 from sources_core import (ASSET_DIR_RE, SERVICE_RE, cited_by_cards,  # noqa: E402
                           is_promoted_document, nfc)
 
-from aurora_common import file_hash, utc_today  # noqa: E402
+from aurora_common import file_hash, utc_today, web_page_blocked  # noqa: E402
 TODAY = date.fromisoformat(utc_today())   # дата в UTC, как у всех записей
 
 ROW_RE = re.compile(r"^\|\s*[^|]*\|\s*(\d{4,})\s*\|([^|]*)\|\s*([^|]+?)\s*\|\s*([A-Z_]+)?\s*\|")
@@ -560,9 +560,12 @@ def _site_inventory(root: str, state_name: str):
     for rel, link in files:
         if link or "_files/" in rel or not rel.endswith("/" + SITE_PAGE):
             continue
-        fm = _site_fields(root, rel)
         folder = rel[:-len("/" + SITE_PAGE)]
-        if (fm.get("status") or "").strip().lower() == "incomplete":
+        if web_page_blocked(os.path.join(root, rel)):
+            incomplete.add(folder)
+            continue
+        fm = _site_fields(root, rel)
+        if (fm.get("status") or "").strip().lower() == "incomplete" or web_page_blocked(os.path.join(root, rel)):
             incomplete.add(folder)
             continue
         pages[rel] = {"rel": rel, "id": (fm.get("id") or "").strip(),
