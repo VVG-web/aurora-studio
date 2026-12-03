@@ -1675,12 +1675,6 @@
    "calls": 1,
    "git": "shard"
   },
-  "scripts/web_export.py:Lock._acquire_windows": {
-   "kind": "other",
-   "reason": "замок одного писателя web-sync через закреплённый Windows handle, не карточка",
-   "calls": 1,
-   "git": "local"
-  },
   "scripts/web_export.py:Lock.acquire": {
    "kind": "other",
    "reason": "замок одного писателя web-sync в .aurora/state: служебный файл, не карточка",
