@@ -1681,23 +1681,11 @@
    "calls": 1,
    "git": "local"
   },
-  "scripts/web_export.py:_PageStage._restore_file": {
-   "kind": "other",
-   "git": "none",
-   "reason": "hardlink для проверяемого отката во временной транзакции .aurora/state/web-stage, не карточка",
-   "calls": 1
-  },
   "scripts/web_export.py:_PageStage._write": {
    "kind": "other",
    "reason": "временная подготовка комплекта под дисковым бюджетом в приватном .aurora/state/web-stage, не карточка",
    "calls": 1,
    "git": "none"
-  },
-  "scripts/web_export.py:_PageStage.publish": {
-   "kind": "other",
-   "reason": "hardlink-резерв в приватном staging и пустой маркер чтения в зеркале, не карточка",
-   "calls": 3,
-   "git": "shared"
   },
   "scripts/web_export.py:_PageStage.reuse": {
    "kind": "other",
@@ -1705,10 +1693,16 @@
    "calls": 1,
    "git": "none"
   },
-  "scripts/web_export.py:_PublicationArea.link_marker": {
+  "scripts/web_export.py:_PublicationArea.link": {
    "kind": "other",
-   "reason": "временный барьер чтения веб-страницы, связан с приватным резервом транзакции",
-   "calls": 2,
+   "reason": "hardlink для резерва, дедупликации и временного барьера веб-страницы через закреплённые каталоги",
+   "calls": 1,
+   "git": "shared"
+  },
+  "scripts/web_export.py:_PublicationArea.read": {
+   "kind": "other",
+   "reason": "дескриптор открывается только с O_RDONLY для проверки вложения или manifest",
+   "calls": 1,
    "git": "none"
   },
   "scripts/web_export.py:_PublicationArea.replace": {
@@ -1728,12 +1722,6 @@
    "reason": "журнал переноса старого веб-зеркала в .aurora/state: служебная запись, не карточка",
    "calls": 1,
    "git": "local"
-  },
-  "scripts/web_export.py:_local_state_write": {
-   "kind": "other",
-   "git": "local",
-   "reason": "атомарная запись ключа, кэша и курсора веб-зеркала в .aurora, не карточка",
-   "calls": 1
   },
   "scripts/web_export.py:_rollback_layout": {
    "kind": "other",
