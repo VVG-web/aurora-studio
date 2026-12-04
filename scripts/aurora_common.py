@@ -5549,6 +5549,8 @@ def _guarded_handlers():
                         self.fp = stream
                 if not tracked.ended:
                     raise _hc.IncompleteRead(b"")
+                if self.headers.defects:
+                    raise _hc.HTTPException("invalid headers")
 
             def _safe_read(self, size):
                 # In the web read1 path this method only reads the chunk separator.
@@ -5666,6 +5668,18 @@ class _UnreadBody:
         return getattr(self._fp, name)
 
 
+def _web_request_parts(url):
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise EgressRefused("invalid request URL") from None
+    if parts.username is not None or parts.password is not None:
+        raise EgressRefused("userinfo in request URL")
+    return parts
+
+
 def _web_redirect(req, response):
     """Prepare the effective request with urllib's method and secret-header policy."""
     import string
@@ -5682,7 +5696,7 @@ def _web_redirect(req, response):
         url = urljoin(req.full_url, quote(urlunsplit(parts), encoding="iso-8859-1", safe=string.punctuation))
     except ValueError:
         raise EgressRefused("invalid redirect") from None
-    if urlsplit(url).scheme not in ("http", "https"):
+    if _web_request_parts(url).scheme not in ("http", "https"):
         raise EgressRefused("invalid redirect scheme")
     try:
         return safe_redirect_handler().redirect_request(req, response, response.status,
@@ -5710,6 +5724,7 @@ def _web_guarded_open(req, timeout, allow, resolve, proxies, operation):
     req = _rq.Request(req) if isinstance(req, str) else req
     seen = set()
     while True:
+        _web_request_parts(req.full_url)
         operation.check_url(req.full_url)
         try:
             _guard(req.full_url, allow, resolve, proxies)

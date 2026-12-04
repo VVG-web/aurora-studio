@@ -3023,6 +3023,83 @@ def _deadline_reply(handler, code, data=b"", *, location=None, etag=None):
 
 
 @test
+def test_web_fuses_deadline_userinfo_redirect_rejected_before_admission(_tmp):
+    W = _w()
+    seen = []
+    authority, userinfo = "", ""
+
+    def route(handler):
+        path = W.urllib.parse.urlsplit(handler.path).path
+        seen.append((path, handler.headers.get("Authorization")))
+        if path == "/next":
+            _deadline_reply(handler, 200, b"ok")
+        else:
+            _deadline_reply(handler, 302, location=f"http://{userinfo}{authority}/next?hidden=query-secret")
+
+    with _deadline_server(route) as (proxy, requests), \
+            patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W.urllib.request, "proxy_bypass", return_value=False):
+        for proxied in (False, True):
+            origin = "http://fixture.example" if proxied else proxy
+            authority = origin.removeprefix("http://")
+            with patch.object(W._common, "EGRESS_PROXIES", {"http": proxy} if proxied else {}):
+                for path, is_robots in (("/page", False), ("/robots.txt", True), ("/asset.jpg", False)):
+                    for userinfo in ("user-secret:password-secret@", "user-secret@", ""):
+                        seen.clear()
+                        requests.clear()
+                        budget, redirects = W.Budget({}, {}), []
+                        op = W._NetworkOperation(budget, 30, robots=is_robots,
+                                                 redirect=lambda url, _: redirects.append(url))
+                        token = "bearer-secret" if not is_robots else ""
+                        with patch.object(W._common, "_guard", wraps=W._common._guard) as guard:
+                            data, _, err = W._get_r(origin + path, token, 30, context=op)
+                        if userinfo:
+                            assert not data and "userinfo" in err and "secret" not in err, err
+                            assert not redirects and budget.requests == guard.call_count == len(requests) == 1
+                        else:
+                            assert not err and data == b"ok" and len(redirects) == 1, (err, data)
+                            assert budget.requests == guard.call_count == len(requests) == 2
+                            assert seen == [(p, f"Bearer {token}" if token else None) for p in (path, "/next")]
+
+
+@test
+def test_web_fuses_deadline_robots_accepts_only_timely_well_formed_absence(_tmp):
+    W = _w()
+    now = [0.0]
+    status, malformed, late = 404, False, False
+    begin = W.http.client.HTTPResponse.begin
+
+    def route(handler):
+        handler.wfile.write(f"HTTP/1.1 {status} Missing\r\nContent-Length: 3\r\n".encode()
+                            + (b"not a field\r\n" if malformed else b"") + b"\r\nraw")
+
+    def read_headers(response):
+        begin(response)
+        if late:
+            now[0] = 30.0
+
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: now[0]), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W.http.client.HTTPResponse, "begin", read_headers), \
+            patch.object(W.http.client.HTTPResponse, "read1", side_effect=AssertionError("robots body")):
+        def fetch(url):
+            op = W._NetworkOperation(budget, 30, robots=True)
+            meta = {}
+            body, _, err = W._get_r(url, "", 30, meta=meta, context=op)
+            return body, err, op, meta
+
+        for status in (404, 410):
+            for malformed, late in ((False, False), (True, False), (False, True)):
+                now[0] = 0.0
+                requests.clear()
+                budget, robots = W.Budget({}, {}), W.Robots()
+                allowed = not (malformed or late)
+                assert robots.check(origin + "/target", fetch, lambda *_: True, "direct") == (allowed, 0)
+                assert bool(robots.cache) == allowed and budget.bytes == budget.robots_bytes == 0
+                assert requests == ["/robots.txt"] and budget.requests == 1
+
+
+@test
 def test_web_fuses_deadline_late_payload_and_confirmed_partial(_tmp):
     W = _w()
     clock = [100.0]
@@ -3108,15 +3185,32 @@ def test_web_fuses_deadline_connect_return_and_redirect_share_window(_tmp):
         assert seen == ["/robots.txt", "/target"] and redirect_returns == [29.875]
 
 
-def _deadline_main(project, origin, *flags):
+def _deadline_main(project, origin, *flags, config=None):
     W = _w()
     with _in_project(project), patch.object(W.urllib.request, "getproxies", return_value={}), \
             patch.object(sys, "argv", ["web_export.py", "--out", str(project / "Sources/Web"), *flags]), \
             contextlib.redirect_stdout(io.StringIO()) as stdout:
         (project / ".aurora").mkdir(exist_ok=True)
-        (project / "aurora.config.yaml").write_text(_cfg(0, 0, url=origin + "/seed",
+        (project / "aurora.config.yaml").write_text(config or _cfg(0, 0, url=origin + "/seed",
             extra="  allow_private: [127.0.0.1]\n  max_minutes: 1\n"), encoding="utf-8")
         return W.main(), stdout.getvalue()
+
+
+@test
+def test_web_fuses_deadline_cli_minutes_bounds(tmp):
+    W = _w()
+    with _deadline_server(lambda h: _deadline_reply(h, 404 if h.path == "/robots.txt" else 200,
+                                                   b"<html>ok</html>")) as (origin, requests):
+        for scope in ("source", "run"):
+            for value, rc in ((0, 0), (W._MAX_NETWORK_MINUTES, 0),
+                              (W._MAX_NETWORK_MINUTES + 1, 2), ("9" * 4400, 2)):
+                requests.clear()
+                indent = "      " if scope == "source" else "  "
+                cfg = _cfg(0, 0, url=origin + "/seed",
+                           extra=f"{indent}max_minutes: {value}\n  allow_private: [127.0.0.1]\n")
+                actual, out = _deadline_main(tmp, origin, "--apply", "--force", config=cfg)
+                assert actual == rc, (scope, rc, out)
+                assert bool(requests) == (rc == 0), (scope, rc, requests)
 
 
 @test
