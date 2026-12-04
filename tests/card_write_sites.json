@@ -1681,7 +1681,7 @@
    "calls": 1,
    "git": "local"
   },
-  "scripts/web_export.py:_PageStage._write": {
+  "scripts/web_export.py:_PageStage._create": {
    "kind": "other",
    "reason": "временная подготовка комплекта под дисковым бюджетом в приватном .aurora/state/web-stage, не карточка",
    "calls": 1,
