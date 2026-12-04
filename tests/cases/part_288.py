@@ -586,7 +586,7 @@ def test_web_disk_git_project_uses_private_staging_without_git(tmp):
 
     seed = "https://site.example/"
     routes = {seed: _page_links("/child"), seed + "child": _page_links()}
-    with _on_replace(observe), patch.object(W.subprocess, "Popen", no_git):
+    with _on_replace(observe), patch.object(subprocess, "Popen", no_git):
         rc, out, text = _run(tmp, _cfg(1, 1), routes)
     assert rc == 0 and len(files) == len(_indexes(out)) == 2, text
     assert not list(stage.glob("*")) and not list(out.glob(".web-stage-*"))
