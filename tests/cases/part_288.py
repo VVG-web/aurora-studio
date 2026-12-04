@@ -16,6 +16,7 @@ import os
 import shutil
 import signal
 import subprocess
+import stat
 import sys
 from pathlib import Path
 from unittest import SkipTest
@@ -2149,8 +2150,17 @@ def test_web_foreign_posix_prune_restores_swap_at_isolation(tmp):
 @test
 def test_web_foreign_posix_prune_never_overwrites_during_restore(tmp):
     W = _w()
+    from local_paths import ensure_gitignore
+
     prepare = W.TreeRun._prepare_page
     with _posix_prune_fixture(tmp) as (path, apply):
+        project = tmp / 'p'
+        subprocess.run(['git', 'init', '-q', str(project)], check=True)
+        ensure_gitignore(project / '.gitignore')
+        later = path
+        path = path.parent / 'deep' / path.name
+        path.parent.mkdir()
+        path.write_bytes(later.read_bytes())
         rename, classified = W._posix_rename_exclusive(), path.read_bytes()
         backup = tmp / 'original.md'
         isolated = []
@@ -2167,15 +2177,23 @@ def test_web_foreign_posix_prune_never_overwrites_during_restore(tmp):
 
         with patch.object(W, '_posix_rename_exclusive', return_value=collide):
             rc, _, text = apply()
-        assert rc == 0 and 'сохранённый карантин' in text and W.WEB_RECOVERY_REQUIRED not in text, text
+        assert rc == 2 and 'сохранённый карантин' in text and W.WEB_RECOVERY_REQUIRED in text, text
         assert len(isolated) == 1 and str(isolated[0].parent) in text
         assert isolated[0].read_bytes() == b'foreign' and path.read_bytes() == b'new occupant'
-        assert backup.read_bytes() == classified
+        assert backup.read_bytes() == classified and later.read_bytes() == classified
         info = isolated[0].stat()
-        receipt = isolated[0].parent / W._PRUNE_RECEIPT
+        receipt, = (project / '.aurora/state/web-preserved').glob('*.json')
+        assert receipt.name == W._prune_receipt_key(str(isolated[0].parent.resolve()))
         proof = {'path': str(isolated[0]), 'dev': info.st_dev, 'inode': info.st_ino,
                  'size': info.st_size, 'sha256': W.hashlib.sha256(b'foreign').hexdigest()}
         assert json.loads(receipt.read_text()) == proof
+        assert stat.S_IMODE(receipt.stat().st_mode) == 0o600
+        assert stat.S_IMODE(receipt.parent.stat().st_mode) == 0o700
+        assert list(isolated[0].parent.iterdir()) == isolated
+        subprocess.run(['git', '-C', str(project), 'add', '-A'], check=True)
+        staged = subprocess.check_output(['git', '-C', str(project), 'ls-files', '-z']).split(b'\0')
+        assert any(item.endswith(b'index.md') for item in staged)
+        assert not any(b'.aurora/' in item or b'.preserved.json' in item for item in staged)
         run, attempts, runs = W.TreeRun.run, [], []
 
         def track_run(tree):
@@ -2222,7 +2240,33 @@ def test_web_foreign_posix_prune_confirms_old_conflict_before_apply(tmp):
             rc, _, text = apply()
         assert rc == 0 and 'сохранённый карантин' in text and str(stored) in text, text
         assert (path.read_bytes(), stored.read_bytes()) == before
-        assert json.loads((private / W._PRUNE_RECEIPT).read_text())['path'] == str(stored)
+        receipt, = (tmp / 'p/.aurora/state/web-preserved').glob('*.json')
+        assert json.loads(receipt.read_text())['path'] == str(stored)
+
+
+@test
+def test_web_foreign_posix_prune_migrates_verified_legacy_receipt(tmp):
+    W = _w()
+    with _posix_prune_fixture(tmp) as (path, apply):
+        private = path.parent / (W.WEB_PRUNE_QUARANTINE + 'd' * 24)
+        private.mkdir(mode=0o700)
+        stored = private / path.name
+        stored.write_bytes(b'FOREIGN with an R11 receipt')
+        fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            proof, _ = W._prune_receipt_snapshot(str(stored), fd, stored.name)
+        finally:
+            os.close(fd)
+        legacy = private / '.preserved.json'
+        legacy.write_text(json.dumps(proof))
+        legacy.chmod(0o600)
+        path.unlink()
+        with patch.object(W, '_prune_site', side_effect=AssertionError('prune during migration')):
+            rc, _, text = apply()
+        assert rc == 0 and 'сохранённый карантин' in text and not path.exists(), text
+        assert list(private.iterdir()) == [stored] and stored.read_bytes() == b'FOREIGN with an R11 receipt'
+        receipt, = (tmp / 'p/.aurora/state/web-preserved').glob('*.json')
+        assert json.loads(receipt.read_text()) == proof
 
 
 @test
@@ -2243,13 +2287,20 @@ def test_web_disk_posix_prune_unproven_preservation_stops_before_publication(tmp
                     raise PermissionError(errno.EACCES, 'injected quarantine read failure')
                 return original_open(name, flags, *args, **kwargs)
 
+            fsync = os.fsync
+
+            def fail_receipt_write(fd):
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(errno.ENOSPC, 'receipt full')
+                fsync(fd)
+
             with contextlib.ExitStack() as stack:
                 if failure == 'open':
                     stack.enter_context(patch.object(os, 'open', fail_open))
                 elif failure == 'hash':
                     stack.enter_context(patch.object(W, '_hash_open_asset', side_effect=OSError('hash failure')))
                 elif failure == 'write':
-                    stack.enter_context(patch.object(os, 'fsync', side_effect=OSError(errno.ENOSPC, 'receipt full')))
+                    stack.enter_context(patch.object(os, 'fsync', side_effect=fail_receipt_write))
                 else:
                     fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY)
                     try:
@@ -2257,14 +2308,15 @@ def test_web_disk_posix_prune_unproven_preservation_stops_before_publication(tmp
                     finally:
                         os.close(fd)
                     receipt['sha256'] = '0' * 64
-                    proof = private / W._PRUNE_RECEIPT
+                    proof = tmp / failure / 'p/.aurora/state/web-preserved' / W._prune_receipt_key(str(private))
+                    proof.parent.mkdir(mode=0o700)
                     proof.write_text(json.dumps(receipt))
                     proof.chmod(0o600)
                     old = _bundle(root)
                 stack.enter_context(patch.object(W.TreeRun, 'run', side_effect=AssertionError('published before proof')))
                 rc, _, text = apply()
             assert rc == 2 and W.WEB_RECOVERY_REQUIRED in text and str(private) in text, (failure, text)
-            assert _bundle(root) == old and not list(private.glob('.receipt-*')), (failure, text)
+            assert _bundle(root) == old and not list((tmp / failure / 'p/.aurora/state/web-preserved').glob('.receipt-*')), (failure, text)
 
 
 @test
@@ -2314,6 +2366,52 @@ def test_web_symlink_posix_prune_leaves_substituted_quarantine(tmp):
             assert private.is_dir() and moved.is_dir() and not path.exists()
             if payload:
                 assert (private / 'foreign.md').read_bytes() == b'keep FOREIGN'
+
+
+@test
+def test_web_symlink_posix_prune_requires_controlled_rmdir_parent(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX prune isolation fixture')
+    W = _w()
+    darwin_cases = ('acl', 'mount') if sys.platform == 'darwin' else ()
+    for reason in ('group', 'other', 'owner') + darwin_cases:
+        with _posix_prune_fixture(tmp / reason) as (path, apply):
+            parent = path.parent
+            isolated = parent / (W.WEB_PRUNE_QUARANTINE + '0' * 24)
+            isolated.mkdir(mode=0o700)
+            rmdir, removals = os.rmdir, []
+            real_fstat = os.fstat
+
+            def fstat(fd):
+                info = real_fstat(fd)
+                if reason == 'owner' and W._posix_fd_path(fd) == str(parent):
+                    values = list(info)
+                    values[4] += 1  # st_uid
+                    return os.stat_result(values)
+                return info
+
+            def record(name, *args, **kwargs):
+                if name == isolated.name:
+                    removals.append(name)
+                return rmdir(name, *args, **kwargs)
+
+            if reason in ('group', 'other'):
+                parent.chmod(0o770 if reason == 'group' else 0o707)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(os, 'rmdir', record))
+                stack.enter_context(patch.object(os, 'fstat', fstat))
+                if reason == 'acl':
+                    has_acl = W._darwin_has_acl
+                    stack.enter_context(patch.object(W, '_darwin_has_acl', side_effect=lambda p, **kw:
+                                                    p == str(parent) or has_acl(p, **kw)))
+                elif reason == 'mount':
+                    stack.enter_context(patch.object(W, '_darwin_ignores_ownership', return_value=True))
+                rc, _, text = apply()
+            assert rc == 2 and W.WEB_RECOVERY_REQUIRED in text and str(parent) in text, (reason, text)
+            assert isolated.is_dir() and not removals, reason
+            parent.chmod(0o755)
+            rc, _, text = apply()
+            assert rc == 0 and not isolated.exists(), (reason, text)
 
 
 @test
