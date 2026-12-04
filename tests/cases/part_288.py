@@ -3305,6 +3305,99 @@ def _deadline_main(project, origin, *flags, config=None):
 
 
 @test
+def test_web_fuses_deadline_robots_validates_declared_length_before_payload(_tmp):
+    W = _w()
+    body = b"User-agent: *\nAllow: /\n"
+    length, wire_body = None, b""
+    read = W.http.client.HTTPResponse.read1
+
+    def serve(handler):
+        header = b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n"
+        if length is not None:
+            header += b"Content-Length: " + length + b"\r\n"
+        handler.wfile.write(header + b"\r\n" + wire_body)
+
+    def fetch(url):
+        op = W._NetworkOperation(budget, 30, robots=True)
+        meta = {}
+        data, _, err = W._get_r(url, "", 30, meta=meta, context=op)
+        return data, err, op, meta
+
+    with _deadline_server(serve) as (origin, requests), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W.http.client.HTTPResponse, "read1", autospec=True, side_effect=read) as reads:
+        for length, wire_body, allow, payload_reads in (
+                (b"9" * 5000, body, False, 0), (b"3x", b"", False, 0),
+                (str(len(body)).encode(), body, True, 1), (b"0", b"", True, 0), (None, body, True, 2)):
+            robots, budget = W.Robots(), W.Budget({}, {})
+            reads.reset_mock()
+            requests.clear()
+            assert robots.check(origin + "/target", fetch, lambda *_: True, "direct") == (allow, 0), (len(length or b""), allow)
+            assert bool(robots.cache) == allow and budget.bytes == (len(wire_body) if allow else 0)
+            assert reads.call_count == payload_reads and requests == ["/robots.txt"] and budget.requests == 1
+
+
+@test
+def test_web_fuses_deadline_truncated_body_memory_tracks_received_bytes(_tmp):
+    import gc
+    import tracemalloc
+    import weakref
+    from types import SimpleNamespace
+
+    W = _w()
+    mib = 2**20
+    payload = b"x" * (4 * mib)
+    refs = []
+    original = W.io.BytesIO
+
+    def storage():
+        buf = original()
+        refs.append(weakref.ref(buf))
+        return buf
+
+    def serve(handler):
+        if handler.path == "/broken-chunk":
+            handler.wfile.write(b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400000\r\n")
+            handler.wfile.write(payload)  # No separator or final chunk.
+        else:
+            handler.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Length: 52428800\r\n\r\n")
+            if handler.path == "/one":
+                handler.wfile.write(b"x")
+
+    with _deadline_server(serve) as (origin, requests), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "RETRIES", 1), \
+            patch.object(W, "io", SimpleNamespace(BytesIO=storage)):
+        def fetch(path, confirmed):
+            budget = W.Budget({}, {})
+            op = W._NetworkOperation(budget, 30)
+            data, _, err = W._call_get(origin + path, "", 30, max_bytes=50 * mib, context=op)
+            assert not data and "incomplete" in err, (path, err)
+            assert budget.bytes == confirmed and budget.requests == 1 and not budget.unknown_response
+
+        started = not tracemalloc.is_tracing()
+        if started:
+            tracemalloc.start()
+        enabled = gc.isenabled()
+        try:
+            for path, confirmed in (("/zero", 0), ("/one", 1)):
+                before = tracemalloc.get_traced_memory()[0]
+                tracemalloc.reset_peak()
+                fetch(path, confirmed)
+                assert tracemalloc.get_traced_memory()[1] - before < 8 * mib, path
+            for switch in (gc.enable, gc.disable):
+                switch()
+                refs.clear()
+                for _ in range(4):
+                    fetch("/broken-chunk", len(payload))
+                    assert all(ref() is None for ref in refs), (switch.__name__, len(refs))
+                assert len(refs) == 4
+            assert requests == ["/zero", "/one"] + ["/broken-chunk"] * 8
+        finally:
+            (gc.enable if enabled else gc.disable)()
+            if started:
+                tracemalloc.stop()
+
+
+@test
 def test_web_fuses_deadline_body_reuses_socket_timeout_without_weakening_cutoff(_tmp):
     from types import SimpleNamespace
 

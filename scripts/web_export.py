@@ -3800,17 +3800,26 @@ def _read_network_body(response, cap, operation):
     framing = headers.get_all("Transfer-Encoding", [])
     if framing and ([v.strip().lower() for v in framing] != ["chunked"] or lengths):
         raise http.client.HTTPException("invalid framing")
-    if lengths and (len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0].strip())):
-        raise http.client.HTTPException("invalid length")
-    # http.client knows bodyless statuses and the applicable length after header parsing.
+    # http.client deliberately overrides Content-Length for bodyless responses.
     declared = response.length
+    if lengths:
+        field = lengths[0].strip()
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", field):
+            raise http.client.HTTPException("invalid length")
+        try:
+            value = int(field)
+        except ValueError:
+            raise http.client.HTTPException("invalid length") from None
+        status = getattr(response, "status", 0)
+        bodyless = status in (204, 304) or 100 <= status < 200 or getattr(response, "_method", "") == "HEAD"
+        if declared != (0 if bodyless else value):
+            raise http.client.HTTPException("inconsistent length")
     read = getattr(response, "read1", None) or response.read
     sock = getattr(response, "_aurora_socket", None)
     applied = sock.gettimeout() if sock is not None else None
     budget, check = operation.budget, operation.check
     room, reason = budget.byte_room()
     count, relative = operation.count, operation.relative
-    reserve = declared if declared is not None and 0 < declared <= min(cap, room) else 0
     # One synchronous owner: nothing else can spend this byte room during the body.
     buf, got = io.BytesIO(), 0
     write = buf.write
@@ -3832,7 +3841,6 @@ def _read_network_body(response, cap, operation):
                 sock.settimeout(effective)
                 applied = effective
                 check()
-        incomplete = None
         try:
             block = read(size)
         except _common._WebFramingError as exc:
@@ -3840,7 +3848,9 @@ def _read_network_body(response, cap, operation):
             raise exc.args[0] from None
         except http.client.IncompleteRead as exc:
             # Guarded framing never contributes to partial payload.
-            block, incomplete = exc.partial, exc
+            count(len(exc.partial), room, reason)
+            check()
+            raise
         except (Exception, KeyboardInterrupt) as exc:
             budget.unknown_response = True
             if isinstance(exc, KeyboardInterrupt) or budget.cancelled:
@@ -3849,18 +3859,10 @@ def _read_network_body(response, cap, operation):
         received = len(block)
         room = count(received, room, reason)
         check()
-        if incomplete:
-            raise incomplete
         if not received:
             if declared is not None:
                 raise http.client.IncompleteRead(b"", declared - got)
             break
-        if not got and received < reserve:
-            # Reserve the validated, bounded fixed length once instead of growing and
-            # shrinking a large buffer repeatedly across sequential downloads.
-            buf.seek(reserve - 1)
-            write(b"\0")
-            buf.seek(0)
         write(block)
         got += received
     return buf.getvalue()
