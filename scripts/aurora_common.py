@@ -5624,11 +5624,12 @@ def _guarded_handlers():
 
                 def getresponse(self):
                     sock = self.sock
-                    sock.settimeout(self.operation.timeout(self.timeout))
+                    relative = self.operation.timeout(self.timeout)
+                    sock.settimeout(relative)
                     self.operation.check()
                     response = super().getresponse()
                     # urllib takes over the socket file; its timeout still belongs to this socket.
-                    response._aurora_settimeout = sock.settimeout
+                    response._aurora_socket = sock
                     return response
             return DeadlineConn
 
