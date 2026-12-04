@@ -1261,8 +1261,8 @@ def _local_volume(path):
         return struct.unpack_from("=Q", buf, 144)[0]
     if sys.platform == "darwin":
         buf = C.create_string_buffer(4096)  # Darwin struct statfs (64-bit inode ABI)
-        call = _posix_mount_call()
-        if call(os.fsencode(path), C.byref(buf)) or not struct.unpack_from("=I", buf, 64)[0] & 0x1000:
+        statx = _posix_mount_call()
+        if statx(os.fsencode(path), C.byref(buf)) or not struct.unpack_from("=I", buf, 64)[0] & 0x1000:
             raise _UnsafePublicationPath("не подтверждён локальный том macOS")
         return buf.raw[88:1112].split(b"\0", 1)[0]
     if os.name == "nt":
@@ -1365,14 +1365,14 @@ def _posix_rename_exclusive():
 
     libc = C.CDLL(None, use_errno=True)
     name, flag = ('renameatx_np', 4) if sys.platform == 'darwin' else ('renameat2', 1)
-    call = getattr(libc, name, None)
-    if call is None:
+    rename_call = getattr(libc, name, None)
+    if rename_call is None:
         raise _UnsafePublicationPath(f"prune: {name} недоступен")
-    call.argtypes = (C.c_int, C.c_char_p, C.c_int, C.c_char_p, C.c_uint)
-    call.restype = C.c_int
+    rename_call.argtypes = (C.c_int, C.c_char_p, C.c_int, C.c_char_p, C.c_uint)
+    rename_call.restype = C.c_int
 
     def rename(src_fd, src, dst_fd, dst):
-        if call(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), flag):
+        if rename_call(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), flag):
             error = C.get_errno()
             raise OSError(error, os.strerror(error), src, None, dst)
 
@@ -5486,6 +5486,8 @@ def _run_impl(a) -> int:
                     area.preflight(os.path.abspath(path))
             a.out = area.out
     except (OSError, ValueError) as exc:
+        if isinstance(exc, OSError) and path_overflow(exc):
+            raise
         print(f"web_export: staging и цель не поддерживают атомарную замену: {exc}")
         return 2
     global ALLOW_PRIVATE
