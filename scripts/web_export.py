@@ -4798,14 +4798,20 @@ def _finish_unknown_response(run, rc):
         try:
             _report_rows(run)
             _write_journal(run.mirror, run, run.stop, attachments=run.files_total, continuation=True)
-        except (OSError, Stop, KeyboardInterrupt) as exc:
-            print("web_export: промежуточный отчёт не подтверждён"
-                  + (" (ENOSPC)" if _disk_full(exc) else ""))
-            if isinstance(exc, KeyboardInterrupt) and rc != 130:
+        except KeyboardInterrupt:
+            print("web_export: промежуточный отчёт не подтверждён")
+            if rc != 130:
                 if not run.stop:
                     print("⏹ Stop: interrupted")
                 print("web_export: прервано (SIGINT)")
-            return 130 if rc == 130 or isinstance(exc, KeyboardInterrupt) else 2
+            return 130
+        except Stop:
+            print("web_export: промежуточный отчёт не подтверждён")
+            return 130 if rc == 130 else 2
+        except OSError as exc:
+            print("web_export: промежуточный отчёт не подтверждён"
+                  + (" (ENOSPC)" if _disk_full(exc) else ""))
+            return 130 if rc == 130 else 2
     return 130 if rc == 130 else 1
 
 
