@@ -2149,6 +2149,7 @@ def test_web_foreign_posix_prune_restores_swap_at_isolation(tmp):
 @test
 def test_web_foreign_posix_prune_never_overwrites_during_restore(tmp):
     W = _w()
+    prepare = W.TreeRun._prepare_page
     with _posix_prune_fixture(tmp) as (path, apply):
         rename, classified = W._posix_rename_exclusive(), path.read_bytes()
         backup = tmp / 'original.md'
@@ -2170,9 +2171,101 @@ def test_web_foreign_posix_prune_never_overwrites_during_restore(tmp):
         assert len(isolated) == 1 and str(isolated[0].parent) in text
         assert isolated[0].read_bytes() == b'foreign' and path.read_bytes() == b'new occupant'
         assert backup.read_bytes() == classified
-        rc, _, text = apply()
-        assert rc == 2 and 'требуется восстановление резерва' in text, text
-        assert isolated[0].read_bytes() == b'foreign' and path.read_bytes() == b'new occupant'
+        run, attempts, runs = W.TreeRun.run, [], []
+
+        def track_run(tree):
+            rc = run(tree)
+            accounted = isolated[0] if tree.area.prune_recovery_required else path
+            info = accounted.stat()
+            assert tree.disk.inode(str(accounted)) == (info.st_dev, info.st_ino), accounted
+            runs.append(tree.area.prune_recovery_required)
+            return rc
+
+        def track_restore(src_fd, src, dst_fd, dst):
+            attempts.append((W._posix_fd_path(src_fd), W._posix_fd_path(dst_fd)))
+            return rename(src_fd, src, dst_fd, dst)
+
+        with patch.object(W, '_posix_rename_exclusive', return_value=track_restore), \
+                patch.object(W.TreeRun, '_prepare_page', prepare), \
+                patch.object(W.TreeRun, 'run', track_run):
+            for version in range(2):
+                body = f'Новая опубликованная версия {version}'
+                rc, root, text = _run(tmp, _cfg(0, 0), {'https://site.example/': _page_links(text=body)},
+                                      argv=('--apply', '--prune'))
+                assert rc == 2 and W.WEB_RECOVERY_REQUIRED in text and str(isolated[0]) in text, text
+                assert body in _indexes(root)[0].read_text(encoding='utf-8'), text
+                assert isolated[0].read_bytes() == b'foreign' and path.read_bytes() == b'new occupant'
+            occupant = tmp / 'occupant.md'
+            path.rename(occupant)  # Only the destination is freed, not the quarantine.
+            rc, _, text = apply()
+        assert rc == 0 and not isolated[0].parent.exists(), text
+        assert runs == [True, True, False], runs
+        assert attempts == [(str(isolated[0].parent), str(path.parent))] * 3, attempts
+        assert path.read_bytes() == b'foreign' and occupant.read_bytes() == b'new occupant'
+        assert backup.read_bytes() == classified
+
+
+@test
+def test_web_symlink_posix_prune_leaves_substituted_quarantine(tmp):
+    W = _w()
+    for payload in (False, True):
+        case = tmp / str(payload)
+        with _posix_prune_fixture(case) as (path, apply):
+            verify = W._PublicationArea._posix_verify
+            hits = []
+
+            def substitute(area, parent, fd):
+                verify(area, parent, fd)
+                if parent != str(path.parent) or path.exists() or hits:
+                    return
+                private, = path.parent.glob(W.WEB_PRUNE_QUARANTINE + '*')
+                if any(private.iterdir()):
+                    return
+                moved = case / 'original-quarantine'
+                private.rename(moved)
+                private.mkdir(mode=0o700)
+                if payload:
+                    (private / 'foreign.md').write_bytes(b'keep FOREIGN')
+                hits.append((private, moved))
+
+            with patch.object(W._PublicationArea, '_posix_verify', substitute):
+                rc, _, text = apply()
+            assert rc == 2 and len(hits) == 1 and 'изменился каталог карантина prune' in text, text
+            private, moved = hits[0]
+            assert private.is_dir() and moved.is_dir() and not path.exists()
+            if payload:
+                assert (private / 'foreign.md').read_bytes() == b'keep FOREIGN'
+
+
+@test
+def test_web_disk_posix_prune_sigint_during_recovery(tmp):
+    W = _w()
+    for when in ('before', 'after'):
+        with _posix_prune_fixture(tmp / when) as (path, apply):
+            private = path.parent / (W.WEB_PRUNE_QUARANTINE + 'a' * 24)
+            private.mkdir(mode=0o700)
+            quarantined = private / path.name
+            foreign = b'FOREIGN, never prune'
+            quarantined.write_bytes(foreign)
+            path.unlink()
+            rename, calls = W._posix_rename_exclusive(), []
+
+            def interrupt(src_fd, src, dst_fd, dst):
+                calls.append((W._posix_fd_path(src_fd), W._posix_fd_path(dst_fd)))
+                if when == 'after':
+                    rename(src_fd, src, dst_fd, dst)
+                signal.raise_signal(signal.SIGINT)
+
+            with patch.object(W, '_posix_rename_exclusive', return_value=interrupt):
+                rc, _, text = apply()
+            assert rc == 130 and calls == [(str(private), str(path.parent))], text
+            if when == 'before':
+                assert quarantined.read_bytes() == foreign and not path.exists()
+            else:
+                assert not private.exists() and path.read_bytes() == foreign
+            rc, _, text = apply() if when == 'before' else _run(
+                tmp / when, _cfg(0, 0), {'https://site.example/': _page_links()})
+            assert rc == 0 and not private.exists() and path.read_bytes() == foreign, text
 
 
 @test
