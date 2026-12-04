@@ -78,7 +78,7 @@ def _run(tmp: Path, cfg: str, routes, argv=("--apply",)):
         if url.endswith("/robots.txt"):
             data = b"User-agent: *\nAllow: /\n"
             if operation is not None:
-                operation.count(len(data))
+                operation.count(len(data), *operation.budget.byte_room())
             if meta is not None:
                 meta["content_type"] = "text/plain"
             return data, "", ""
@@ -96,7 +96,7 @@ def _run(tmp: Path, cfg: str, routes, argv=("--apply",)):
             return b"", "", W.NOT_MODIFIED
         data = route if isinstance(route, bytes) else route.encode("utf-8")
         if operation is not None:
-            operation.count(len(data))
+            operation.count(len(data), *operation.budget.byte_room())
         if meta is not None:
             meta["_bytes"] = len(data)
             if etag:
@@ -381,7 +381,7 @@ def _disk_unknown_length(tmp, cfg, target, page, size, *, stop):
         operation = kwargs["context"]
         operation.admit_send()
         raw = W._read_body(Stream(b"a" * size), kwargs["max_bytes"], W._now() + 10)
-        operation.count(len(raw))
+        operation.count(len(raw), *operation.budget.byte_room())
         kwargs["meta"].update(_bytes=len(raw), content_type="text/html; charset=utf-8")
         return raw, "", ""
 
