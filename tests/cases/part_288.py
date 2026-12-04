@@ -3023,6 +3023,34 @@ def _deadline_reply(handler, code, data=b"", *, location=None, etag=None):
 
 
 @test
+def test_web_fuses_deadline_does_not_start_header_read_after_send_returns(_tmp):
+    from threading import Event
+
+    W = _w()
+    now = [0.0]
+    sent = Event()
+    request = W.http.client.HTTPConnection.request
+
+    def route(handler):
+        sent.set()
+        _deadline_reply(handler, 304)
+
+    def send(*args, **kwargs):
+        request(*args, **kwargs)
+        assert sent.wait(2), "the admitted request never reached the loopback server"
+        now[0] = 30.0
+
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: now[0]), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W.http.client.HTTPConnection, "request", send), \
+            patch.object(W.http.client.HTTPResponse, "begin", side_effect=AssertionError("late header read")) as begin:
+        budget = W.Budget({}, {})
+        op = W._NetworkOperation(budget, 30, robots=True)
+        assert W._get_r(origin + "/robots.txt", "", 30, context=op) == (b"", "", "robots-timeout")
+        assert requests == ["/robots.txt"] and budget.requests == 1 and not begin.called
+
+
+@test
 def test_web_fuses_deadline_userinfo_redirect_rejected_before_admission(_tmp):
     W = _w()
     seen = []
@@ -3194,6 +3222,41 @@ def _deadline_main(project, origin, *flags, config=None):
         (project / "aurora.config.yaml").write_text(config or _cfg(0, 0, url=origin + "/seed",
             extra="  allow_private: [127.0.0.1]\n  max_minutes: 1\n"), encoding="utf-8")
         return W.main(), stdout.getvalue()
+
+
+@test
+def test_web_fuses_deadline_body_reuses_socket_timeout_without_weakening_cutoff(_tmp):
+    from types import SimpleNamespace
+
+    W = _w()
+    clock = [0.0]
+    applied = [30.0]
+    timeouts, reads = [], []
+
+    def settimeout(seconds):
+        timeouts.append(seconds)
+        applied[0] = seconds
+
+    def read(size):
+        assert size == 1 and 0 < applied[0] <= min(30, 60 - clock[0]), (size, applied, clock)
+        reads.append(clock[0])
+        clock[0] = {0: 1, 1: 30.125, 30.125: 30.2, 30.2: 59.875, 59.875: 60}[clock[0]]
+        return b"x"
+
+    response = SimpleNamespace(headers=Message(), length=6, read1=read,
+        _aurora_socket=SimpleNamespace(gettimeout=lambda: applied[0], settimeout=settimeout))
+    with patch.object(W, "_now", lambda: clock[0]), patch.object(W, "_CHUNK", 1):
+        budget = W.Budget({"max_total_mb": 1}, {"max_total_mb": 1})
+        op = W._NetworkOperation(budget, 30)
+        with patch.object(budget, "byte_room", wraps=budget.byte_room) as room:
+            try:
+                W._read_network_body(response, 6, op)
+            except W._NetworkDeadline:
+                pass
+            else:
+                raise AssertionError("late data accepted")
+        assert room.call_count == 1 and budget.bytes == budget.src_bytes == 5
+        assert reads == [0, 1, 30.125, 30.2, 59.875] and timeouts == [29.5, 0.125]
 
 
 @test
