@@ -5451,13 +5451,18 @@ def _guard(url: str, allow_private, resolve=None, proxies=None) -> None:
         raise (_er.URLError(why) if transient else EgressRefused(why))
 
 
-def _guarded_create_connection(allow, resolve):
+def _guarded_create_connection(allow, resolve, context=None):
     """Замена `socket.create_connection` для соединения веб-коннектора: имя разрешается ОДИН раз,
     адреса проверяются, и соединение идёт на проверенный адрес, а не на имя. Проверка «до
     запроса» этого не заменяет: хост с TTL=0 отдаёт публичный адрес первому лукапу и
     `127.0.0.1` второму (DNS-rebinding). Имя в `Host` и SNI остаётся прежним."""
     import ipaddress
     import socket
+
+    def dial(address, *args, **kw):
+        if context is not None:
+            args = (context.timeout(args[0]), *args[1:])
+        return socket.create_connection(address, *args, **kw)
 
     def create(address, *args, **kw):
         host, port = address[0], address[1]
@@ -5467,26 +5472,41 @@ def _guarded_create_connection(allow, resolve):
             raise EgressRefused(str(e)) from None
         for eh, pt in _allow_private_entries(allow):
             if eh == h and pt in (0, port):
-                return socket.create_connection(address, *args, **kw)
+                return dial(address, *args, **kw)
         try:
             addrs = [h] if ipaddress.ip_address(h) else []
         except ValueError:
             fn = resolve or EGRESS_RESOLVE
-            if fn is not None:
-                addrs = list(fn(h, port))
-            else:
-                addrs = [i[4][0] for i in socket.getaddrinfo(h, port, type=socket.SOCK_STREAM)]
+            if context is not None:
+                context.check()
+            try:
+                if fn is not None:
+                    addrs = list(fn(h, port))
+                else:
+                    addrs = [i[4][0] for i in socket.getaddrinfo(h, port, type=socket.SOCK_STREAM)]
+            except Exception:
+                if context is not None:
+                    context.check()
+                raise
+            if context is not None:
+                context.check()
         why = _addr_refusal(h, addrs)
         if why:
             raise EgressRefused(why)
         last = None
         for a in addrs:
             try:
-                return socket.create_connection((a, port), *args, **kw)
+                return dial((a, port), *args, **kw)
             except OSError as e:
+                if context is not None:
+                    context.check()
                 last = e
         raise last or OSError(f"имя {host} не разрешилось")
     return create
+
+
+class _WebFramingError(Exception):
+    """Transport failure in a read that cannot consume payload."""
 
 
 def _guarded_handlers():
@@ -5505,31 +5525,145 @@ def _guarded_handlers():
                         self._create_connection = _guarded_create_connection(*guard)
             return Conn
 
-        http_conn, https_conn = conn(_hc.HTTPConnection), conn(_hc.HTTPSConnection)
+        chunk_size = re.compile(br"[0-9A-Fa-f]+(?:;[^\r\n]*)?\r\n")
+
+        class DeadlineResponse(_hc.HTTPResponse):
+            def begin(self):
+                # http.client accepts bare EOF as a header terminator. A robots allow
+                # (notably 404/410) needs positive evidence of a complete header block.
+                if self.headers is not None:
+                    return
+
+                class HeaderFile:
+                    ended = False
+
+                    def readline(inner, size):
+                        line = stream.readline(size)
+                        inner.ended = line in (b"\r\n", b"\n")
+                        return line
+
+                    def close(inner):
+                        stream.close()
+
+                stream = self.fp
+                tracked = HeaderFile()
+                self.fp = tracked
+                try:
+                    super().begin()
+                finally:
+                    if self.fp is tracked:
+                        self.fp = stream
+                if not tracked.ended:
+                    raise _hc.IncompleteRead(b"")
+                if self.headers.defects:
+                    raise _hc.HTTPException("invalid headers")
+
+            def _safe_read(self, size):
+                # In the web read1 path this method only reads the chunk separator.
+                try:
+                    separator = super()._safe_read(size)
+                except _hc.IncompleteRead:
+                    raise _hc.IncompleteRead(b"") from None
+                except OSError as exc:
+                    raise _WebFramingError(exc) from exc
+                if separator != b"\r\n":
+                    raise _hc.IncompleteRead(b"")
+                return separator
+
+            def _framing_line(self):
+                try:
+                    return self.fp.readline(65_537)
+                except OSError as exc:
+                    raise _WebFramingError(exc) from exc
+
+            def _read_next_chunk_size(self):
+                line = self._framing_line()
+                if len(line) > 65_536:
+                    raise _WebFramingError(_hc.LineTooLong("chunk size"))
+                if not chunk_size.fullmatch(line):
+                    raise _hc.IncompleteRead(b"")
+                return int(line if b";" not in line else line.split(b";", 1)[0], 16)
+
+            def _read_and_discard_trailer(self):
+                while True:
+                    line = self._framing_line()
+                    if len(line) > 65_536:
+                        raise _WebFramingError(_hc.LineTooLong("trailer"))
+                    if line == b"\r\n":
+                        return
+                    if not line.endswith(b"\r\n"):
+                        raise _hc.IncompleteRead(b"")
+
+        def deadline_conn(base):
+            class DeadlineConn(base):
+                response_class = DeadlineResponse
+
+                def __init__(self, *args, guard=None, operation, **kw):
+                    super().__init__(*args, **kw)
+                    self.operation = operation
+                    if guard is not None:
+                        self._create_connection = _guarded_create_connection(*guard, operation)
+
+                def request(self, *args, **kw):
+                    self.timeout = self.operation.timeout(self.timeout)
+                    # DNS/TCP/CONNECT/TLS inside connect are not atomic with the clock.
+                    # Returning from connect is not an admission to send the origin request.
+                    try:
+                        self.connect()
+                    except Exception:
+                        self.operation.check()
+                        raise
+                    self.sock.settimeout(self.operation.timeout(self.timeout))
+                    self.operation.admit_send()
+                    try:
+                        super().request(*args, **kw)
+                    except Exception:
+                        self.operation.check()
+                        raise
+                    self.operation.check()
+
+                def getresponse(self):
+                    sock = self.sock
+                    relative = self.operation.timeout(self.timeout)
+                    sock.settimeout(relative)
+                    self.operation.check()
+                    response = super().getresponse()
+                    # urllib takes over the socket file; its timeout still belongs to this socket.
+                    response._aurora_socket = sock
+                    return response
+            return DeadlineConn
+
+        def transports(base):
+            return conn(base), deadline_conn(base)
+
+        http_conn, web_http = transports(_hc.HTTPConnection)
+        https_conn, web_https = transports(_hc.HTTPSConnection)
 
         def direct(req):
             return not (req.has_proxy() or getattr(req, "_tunnel_host", None))
 
-        class _H(_rq.HTTPHandler):
-            def __init__(self, allow=(), resolve=None):
+        class _GuardedHandler:
+            def __init__(self, allow=(), resolve=None, operation=None):
                 super().__init__()
                 self._guard_args = (allow, resolve)
+                self._operation = operation
 
+            def _open_connection(self, req, standard, guarded, timed, **kw):
+                guard = self._guard_args if direct(req) else None
+                if self._operation is not None:
+                    return self.do_open(timed, req, guard=guard, operation=self._operation, **kw)
+                if guard is not None:
+                    return self.do_open(guarded, req, guard=guard, **kw)
+                return self.do_open(standard, req, **kw)
+
+        class _H(_GuardedHandler, _rq.HTTPHandler):
             def http_open(self, req):
-                if direct(req):
-                    return self.do_open(http_conn, req, guard=self._guard_args)
-                return self.do_open(_hc.HTTPConnection, req)
+                return self._open_connection(req, _hc.HTTPConnection, http_conn, web_http)
 
-        class _S(_rq.HTTPSHandler):
-            def __init__(self, allow=(), resolve=None):
-                super().__init__()
-                self._guard_args = (allow, resolve)
-
+        class _S(_GuardedHandler, _rq.HTTPSHandler):
             def https_open(self, req):
                 ctx = getattr(self, "_context", None)
-                if direct(req):
-                    return self.do_open(https_conn, req, context=ctx, guard=self._guard_args)
-                return self.do_open(_hc.HTTPSConnection, req, context=ctx)
+                return self._open_connection(req, _hc.HTTPSConnection, https_conn, web_https, context=ctx)
 
         _GUARDED_HANDLERS = (_H, _S)
     return _GUARDED_HANDLERS
@@ -5549,7 +5683,108 @@ class _UnreadBody:
         return getattr(self._fp, name)
 
 
-def guarded_urlopen(req, timeout: float | None = None, allow_private=(), resolve=None):
+def _web_request_parts(url):
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise EgressRefused("invalid request URL") from None
+    if parts.username is not None or parts.password is not None:
+        raise EgressRefused("userinfo in request URL")
+    return parts
+
+
+def _web_redirect(req, response):
+    """Prepare the effective request with urllib's method and secret-header policy."""
+    import string
+    from urllib.error import HTTPError
+    from urllib.parse import quote, urljoin, urlsplit, urlunsplit
+
+    location = response.headers.get("Location", response.headers.get("URI"))
+    if location is None:
+        return None
+    try:
+        parts = urlsplit(location)
+        if parts.netloc and not parts.path:
+            parts = parts._replace(path="/")
+        url = urljoin(req.full_url, quote(urlunsplit(parts), encoding="iso-8859-1", safe=string.punctuation))
+    except ValueError:
+        raise EgressRefused("invalid redirect") from None
+    if _web_request_parts(url).scheme not in ("http", "https"):
+        raise EgressRefused("invalid redirect scheme")
+    try:
+        return safe_redirect_handler().redirect_request(req, response, response.status,
+                                                        response.reason, response.headers, url)
+    except HTTPError:
+        raise EgressRefused("invalid redirect method") from None
+
+
+def _guarded_opener(allow, resolve, proxies, operation, *extra_handlers):
+    import urllib.request as _rq
+
+    http_h, https_h = _guarded_handlers()
+    op = _rq.OpenerDirector()
+    for h in (_rq.ProxyHandler(proxies), http_h(allow, resolve, operation),
+              https_h(allow, resolve, operation), *extra_handlers):
+        op.add_handler(h)
+    return op
+
+
+def _web_guarded_open(req, timeout, allow, resolve, proxies, operation):
+    import urllib.error as _er
+    import urllib.request as _rq
+
+    op = _guarded_opener(allow, resolve, proxies, operation, _rq.UnknownHandler())
+    req = _rq.Request(req) if isinstance(req, str) else req
+    seen = set()
+    while True:
+        _web_request_parts(req.full_url)
+        operation.check_url(req.full_url)
+        try:
+            _guard(req.full_url, allow, resolve, proxies)
+        except Exception:
+            operation.check()
+            raise
+        operation.check()
+        if seen:
+            operation.before_redirect(req.full_url)
+        operation.preflight()
+        seen.add((req.get_method(), req.full_url))
+        try:
+            response = op.open(req, timeout=operation.timeout(timeout))
+        except Exception:
+            operation.check()
+            raise
+        # Ownership transfers only for an accepted final response (including HTTPError).
+        transferred = False
+        try:
+            operation.check()
+            code = response.status
+            if code in (301, 302, 303, 307, 308):
+                new = _web_redirect(req, response)
+                if new is not None:
+                    if (new.get_method(), new.full_url) in seen or len(seen) > EGRESS_MAX_REDIRECTS:
+                        raise EgressRefused("redirect-loop")
+                    req = new
+                    continue
+            if not 200 <= code < 300:
+                error = _er.HTTPError(req.full_url, code, response.reason, response.headers, response)
+                transferred = True
+                raise error
+            transferred = True
+            return response
+        finally:
+            if not transferred:
+                failing = sys.exc_info()[0] is not None
+                try:
+                    response.close()
+                except OSError:
+                    if not failing:
+                        raise
+
+
+def guarded_urlopen(req, timeout: float | None = None, allow_private=(), resolve=None, *, context=None):
     """`safe_urlopen` для веб-коннектора: проверка границ до запроса, на каждом редиректе и в
     момент соединения (адрес, на который реально идёт сокет, а не тот, что видела предпроверка).
 
@@ -5559,6 +5794,22 @@ def guarded_urlopen(req, timeout: float | None = None, allow_private=(), resolve
     схема и адреса-литералы. Отказ политики — `EgressRefused`."""
     import urllib.error as _er
     import urllib.request as _rq
+    if context is not None:
+        context.check()
+    proxies = _rq.getproxies() if EGRESS_PROXIES is None else dict(EGRESS_PROXIES)
+    try:
+        if context is not None:
+            return _web_guarded_open(req, timeout, allow_private, resolve, proxies, context)
+        return _legacy_guarded_open(req, timeout, allow_private, resolve, proxies)
+    except _er.URLError as e:
+        if isinstance(getattr(e, "reason", None), EgressRefused):
+            raise e.reason from None        # отказ при соединении — политика, а не сбой сети
+        raise
+
+
+def _legacy_guarded_open(req, timeout, allow_private, resolve, proxies):
+    import urllib.request as _rq
+
     global _GUARDED_REDIRECT
     if _GUARDED_REDIRECT is None:
         base = type(safe_redirect_handler())
@@ -5583,22 +5834,12 @@ def guarded_urlopen(req, timeout: float | None = None, allow_private=(), resolve
             http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
         _GUARDED_REDIRECT = _GuardedRedirect
-    proxies = _rq.getproxies() if EGRESS_PROXIES is None else dict(EGRESS_PROXIES)
     url = req if isinstance(req, str) else req.full_url
     _guard(url, allow_private, resolve, proxies)
-    http_h, https_h = _guarded_handlers()
-    op = _rq.OpenerDirector()
-    for h in (_rq.ProxyHandler(proxies), http_h(allow_private, resolve),
-              https_h(allow_private, resolve), _rq.HTTPDefaultErrorHandler(),
-              _rq.HTTPErrorProcessor(), _rq.UnknownHandler(),
-              _GUARDED_REDIRECT(allow_private, resolve, proxies)):
-        op.add_handler(h)
-    try:
-        return op.open(req) if timeout is None else op.open(req, timeout=timeout)
-    except _er.URLError as e:
-        if isinstance(getattr(e, "reason", None), EgressRefused):
-            raise e.reason from None        # отказ при соединении — политика, а не сбой сети
-        raise
+    op = _guarded_opener(allow_private, resolve, proxies, None, _rq.HTTPDefaultErrorHandler(),
+                         _rq.HTTPErrorProcessor(), _rq.UnknownHandler(),
+                         _GUARDED_REDIRECT(allow_private, resolve, proxies))
+    return op.open(req) if timeout is None else op.open(req, timeout=timeout)
 
 
 # ---------------------------------------------------------------------------------
