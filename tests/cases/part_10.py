@@ -924,12 +924,12 @@ def test_a_mirrored_page_is_not_rewritten_back_and_forth(tmp: Path):
     asset = "https://site.example/files/prikaz.pdf"
     state = {"body": f"Текст.\n\n[Приказ]({asset})"}
     writes: list = []
-    real_open = open
+    real_replace = W._PublicationArea.replace
 
-    def counting_open(path, mode="r", *args, **kw):
-        if "w" in mode and str(path).endswith((".md", ".md.part")) and "Sources" in str(path):
-            writes.append(str(path))
-        return real_open(path, mode, *args, **kw)
+    def counting_replace(area, src, dst):
+        if str(dst).endswith(".md") and "Sources" in str(dst):
+            writes.append(str(dst))
+        return real_replace(area, src, dst)
 
     saved_attrs = {k: getattr(W, k) for k in ("config_text", "_fetch_page", "_get", "to_markdown",
                                               "PAUSE", "ALLOW_PRIVATE")}
@@ -939,7 +939,7 @@ def test_a_mirrored_page_is_not_rewritten_back_and_forth(tmp: Path):
     W._get = lambda u, token="", timeout=0, headers=None, meta=None, **kw: (b"", "", "HTTP 404")
     W.to_markdown = lambda html, u: ("Документы", state["body"], [], [(asset, "Приказ")])
     W.PAUSE = 0
-    W.open = counting_open
+    W._PublicationArea.replace = counting_replace
     fail_assets = {"on": False}
 
     def fake_asset(self, src, label, rec, manifest):
@@ -982,8 +982,7 @@ def test_a_mirrored_page_is_not_rewritten_back_and_forth(tmp: Path):
         for k, v in saved_attrs.items():
             setattr(W, k, v)
         W.TreeRun._asset = real_asset
-        if hasattr(W, "open"):
-            del W.open
+        W._PublicationArea.replace = real_replace
 
 
 @test
