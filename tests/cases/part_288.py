@@ -3592,7 +3592,7 @@ def test_web_fuses_deadline_batches_chunked_attachment_and_rolls_back_flush(tmp)
     with (_deadline_server(route) as (origin, requests), patch.object(W._PageStage, "_create", track_create),
           patch.object(W.TreeRun, "_download_asset", track_download),
           patch.object(W._PageStage, "_disk_room", track_room), patch.object(W._PageStage, "_add", track_add)):
-        index = None
+        index, before = None, {}
         for size, broken in ((sizes[0], False), (sizes[1], True), (sizes[1], False)):
             active.clear()
             writes.clear()
@@ -3605,7 +3605,7 @@ def test_web_fuses_deadline_batches_chunked_attachment_and_rolls_back_flush(tmp)
             asset_charges = [n for stage, n in charges if stage in active]
             if broken:
                 assert rc == 2 and len(writes) == 2 and not asset_charges, (rc, writes[:4], asset_charges, text)
-                assert _bundle(index.parent) == before
+                assert index is not None and _bundle(index.parent) == before
             else:
                 assert rc == 0 and writes == [2**16] * (size // 2**16) and asset_charges == [size], (
                     rc, len(writes), len(asset_charges), text)
