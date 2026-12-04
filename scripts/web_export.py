@@ -286,17 +286,21 @@ def _attempt(req, timeout: int, limit: int, meta: dict | None,
             if not code and hasattr(r, "getcode"):
                 code = r.getcode()
             info["http_status"] = int(code or 0)
+            ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if context is not None:
-                data = _read_network_body(r, limit, context)
+                staged = context.staged_body
+                rejected = staged is not None and bool(_asset_format(staged.ext, ctype)[1])
+                data, received = _read_network_body(r, limit, context, rejected=rejected)
                 context.check()
             if meta is not None:
                 meta["etag"] = r.headers.get("ETag") or ""
                 meta["modified"] = r.headers.get("Last-Modified") or ""
                 meta["final_url"] = r.geturl() or req.full_url
-                meta["content_type"] = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                meta["content_type"] = ctype
             if context is None:
                 data = _read_body(r, limit, started + TOTAL_TIMEOUT_FACTOR * timeout)
-            info.update(bytes=len(data), bytes_basis="response",
+                received = len(data)
+            info.update(bytes=received, bytes_basis="response",
                         status=_http_mapping(info["http_status"])[0],
                         reason=_http_mapping(info["http_status"])[1])
             return data, (r.headers.get_content_charset() or ""), "", _timed_info(info, started)
@@ -3740,7 +3744,7 @@ class TreeRun:
         if not operation.pause(delay):
             raise _AssetDownloadError(f"вложение {red} — robots-crawl-delay")
         operation.preflight()
-        with _StagedBody(stage, f"asset-{len(stage.pending)}") as operation.staged_body:
+        with _StagedBody(stage, f"asset-{len(stage.pending)}", ext) as operation.staged_body:
             return self._download_asset(url, red, label, ext, rec, manifest, operation)
 
     def _download_asset(self, url, red, label, ext, rec, manifest, operation):
@@ -3759,12 +3763,9 @@ class TreeRun:
                 return "", {}, err
             raise _AssetDownloadError(f"вложение {red} — {err}")
         ctype = (meta.get("content_type") or "").lower()
-        if ctype in DENIED_TYPES:
-            return "", {}, "запрещённый Content-Type"
-        if not ext:
-            ext = _ext_for_type(ctype)
-            if not ext or ctype in ("", "application/octet-stream"):
-                return "", {}, "тип не определён"
+        ext, error = _asset_format(ext, ctype)
+        if error:
+            return "", {}, error
         name = asset_name(red, label)
         base, e = os.path.splitext(name)
         if e.lower() != ext:
@@ -3868,11 +3869,18 @@ def _deadline_error(exc):
     return "robots-timeout" if str(exc) == "robots-timeout" else BODY_REFUSED_PREFIXES[1]
 
 
+def _asset_format(ext, ctype):
+    if ctype in DENIED_TYPES:
+        return "", "запрещённый Content-Type"
+    ext = ext or _ext_for_type(ctype)
+    return ext, "" if ext else "тип не определён"
+
+
 class _StagedBody:
     """A disposable attempt; transfer the inode to page staging only on acceptance."""
 
-    def __init__(self, stage, name):
-        self.stage, self.name = stage, name
+    def __init__(self, stage, name, ext):
+        self.stage, self.name, self.ext = stage, name, ext
         self.file = self.path = None
         self.used = 0
         self.hash = hashlib.sha256()
@@ -3941,7 +3949,7 @@ class _StagedBody:
             self.hash = hashlib.sha256()
 
 
-def _read_network_body(response, cap, operation):
+def _read_network_body(response, cap, operation, *, rejected=False):
     headers = response.headers
     lengths = headers.get_all("Content-Length", [])
     framing = headers.get_all("Transfer-Encoding", [])
@@ -3969,8 +3977,9 @@ def _read_network_body(response, cap, operation):
     count, relative = operation.count, operation.relative
     # One synchronous owner: nothing else can spend this byte room during the body.
     staged = operation.staged_body
-    buf, got = (io.BytesIO() if staged is None else staged), 0
-    write = buf.write
+    buf = None if rejected else io.BytesIO() if staged is None else staged
+    write = None if buf is None else buf.write
+    got = 0
     check()
     while declared != got and not (declared is None and response.isclosed()):
         if room <= 0:
@@ -4011,9 +4020,10 @@ def _read_network_body(response, cap, operation):
             if declared is not None:
                 raise http.client.IncompleteRead(b"", declared - got)
             break
-        write(block)
+        if write is not None:
+            write(block)
         got += received
-    return buf.getvalue()
+    return (b"" if buf is None else buf.getvalue()), got
 
 
 _EGRESS_RESOLVE = None

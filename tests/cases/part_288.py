@@ -3448,6 +3448,73 @@ def test_web_fuses_deadline_assets_stage_only_received_bytes_and_retry(tmp):
 
 
 @test
+def test_web_fuses_deadline_rejected_mime_does_not_open_asset_stage(tmp):
+    W = _w()
+    body = b"x" * (2 * 2**20)
+    good = b"allowed asset"
+    opens, runs = [], []
+    mode = "denied"
+    create, run = W._PageStage._create, W.TreeRun.run
+
+    def track_create(stage, path):
+        if Path(path).name.startswith("asset-"):
+            opens.append(Path(path).name)
+        return create(stage, path)
+
+    def track_run(tree):
+        runs.append(tree)
+        return run(tree)
+
+    def route(h):
+        if h.path == "/robots.txt":
+            _deadline_reply(h, 404)
+        elif h.path == "/seed":
+            path = "/wrong" if mode == "unknown-extension" else "/wrong.jpg"
+            _deadline_reply(h, 200, page(path))
+        else:
+            data = good if h.path == "/ok.jpg" else body
+            ctype = "image/jpeg" if h.path == "/ok.jpg" or mode == "allowed" else (
+                "application/octet-stream" if mode == "unknown-extension" else "text/html; charset=UTF-8")
+            h.send_response(200)
+            h.send_header("Content-Type", ctype)
+            h.send_header("Content-Length", str(len(data)))
+            h.end_headers()
+            h.wfile.write(data)
+
+    def page(path):
+        return _html("MIME", f'<p>Проверка MIME.</p><img src="{path}"><img src="/ok.jpg">')
+
+    with (_deadline_server(route) as (origin, requests), patch.object(W._PageStage, "_create", track_create),
+          patch.object(W.TreeRun, "run", track_run)):
+        settings = _cfg(0, 0, url=origin + "/seed", extra="  allow_private: [127.0.0.1]\n  max_disk_mb: 1\n")
+        for mode, wrong, reason in (("denied", "/wrong.jpg", "запрещённый Content-Type"),
+                                    ("unknown-extension", "/wrong", "тип не определён")):
+            project = tmp / mode
+            project.mkdir()
+            out = project / "Sources/Web"
+            opens.clear()
+            requests.clear()
+            rc, text = _deadline_main(project, origin, "--apply", config=settings)
+            assert rc == 0 and reason in text and "disk-budget" not in text, (rc, text)
+            assert requests == ["/robots.txt", "/seed", wrong, "/ok.jpg"]
+            assert opens == ["asset-0"], opens
+            assert runs[-1].budget.bytes == len(body) + len(good) + len(page(wrong))
+            index, = _indexes(out)
+            assert "status: complete" in index.read_text()
+            files = index.parent / "_files"
+            asset, = files.glob("*.jpg")
+            assert asset.read_bytes() == good
+            assert f"- вложение пропущено: <{origin}{wrong}>" in (out / "update_log.md").read_text()
+        before = _bundle(index.parent)
+        mode = "allowed"
+        requests.clear()
+        rc, text = _deadline_main(project, origin, "--apply", "--force", config=settings)
+        assert rc == 0 and "Stop: disk-budget" in text, (rc, text)
+        assert requests == ["/robots.txt", "/seed", "/wrong.jpg"]
+        assert _bundle(index.parent) == before and not list(tmp.rglob("*.part"))
+
+
+@test
 def test_web_fuses_deadline_body_reuses_socket_timeout_without_weakening_cutoff(_tmp):
     from types import SimpleNamespace
 
