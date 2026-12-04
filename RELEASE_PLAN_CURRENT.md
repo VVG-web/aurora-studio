@@ -876,3 +876,22 @@ QA не зависят от настроек и загрузки машины. R
 Проверки: полный `tests/run_tests.py`, `kit_commands --check`,
 `kit_i18n --check`, `compileall`, `check_release`, CI на Ubuntu, macOS и
 Windows. Выпуск только после зелёного CI на итоговом SHA.
+
+## 88. Релиз 1.231.24
+
+`VERSION` и `CHANGELOG.md`: глубина и ширина загрузки web. У web-источника два
+лимита (глубина и ширина, `1 + width × depth`), дерево `Sources/Web/<страница>/`
+с `_files` и ключом идемпотентности, переход на другие домены отдельным флагом.
+Старое плоское зеркало не трогается без `--migrate-layout`. `robots.txt`
+соблюдается для страниц, вложений и целей редиректов, SSRF и userinfo
+отклоняются до DNS. `max_minutes` — общий срок прогона: остаток проверяется до
+запроса, после тела и после записи, тело пишется порциями. Отклонённое
+политикой вложение не валит страницу, первый `Stop` сохраняется, SIGINT — 130,
+нехватка места — 2. Запись и чтение физической цели идут под общим lock в
+`~/.aurora/state/locks/`, публикация готовится в приватном состоянии проекта,
+`preparing` и recovery входят в обычный `apply`.
+
+Проверки: полный `tests/run_tests.py`, `kit_commands --check`,
+`kit_i18n --check`, `card_write_sites --check`, `compileall`,
+`check_portability`, `check_release`, CI на Ubuntu, macOS и Windows. Выпуск
+только после зелёного CI на итоговом SHA.
