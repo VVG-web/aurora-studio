@@ -2374,6 +2374,7 @@ def _under_real(rr: str, ff: str) -> bool:
 
 
 WEB_PUBLICATION_PENDING = ".web-publication-pending"
+WEB_PRUNE_QUARANTINE = ".web-stage-prune-"
 WEB_RECOVERY_REQUIRED = "требуется восстановление резерва веб-зеркала"
 
 
