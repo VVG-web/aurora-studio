@@ -46,10 +46,12 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from collections import OrderedDict
 from contextlib import closing, contextmanager, nullcontext
 from datetime import date, timedelta
 from functools import lru_cache
+from itertools import chain
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -2634,7 +2636,10 @@ class _PageStage:
                     yield block
 
         with memoryview(data) as view, closing(sliced(view)) as blocks:
-            return self._write(name, blocks, self.added if scopes is None else {None, *scopes})
+            return self.write_blocks(name, blocks, scopes)
+
+    def write_blocks(self, name, blocks, scopes=None):
+        return self._write(name, blocks, self.added if scopes is None else {None, *scopes})
 
     def reuse(self, src, name, scopes=None):
         target = self._path(name)
@@ -3177,7 +3182,8 @@ class TreeRun:
         scope = self.disk.scopes(origin) or (self.disk_limits.keys() - {None})
         with self.stage(scope) as stage:
             dst = stage.target(rel)
-            src = stage.write("artifact", text.encode("utf-8"))
+            src = (stage.write("artifact", text.encode("utf-8")) if isinstance(text, str) else
+                   stage.write_blocks("artifact", text))
             stage.install(src, dst)
             self.disk.record(dst, scope)
 
@@ -3562,7 +3568,9 @@ class TreeRun:
             print(f"  ✗ {rec['url']} — {why}")
             return False
         self.page_seeds[page_dir] = seed
-        self.skipped_assets.extend(rec2.pop("_skipped_assets", ()))
+        skipped = rec2.pop("_skipped_assets", b"")
+        if skipped:
+            self.skipped_assets.append(skipped)
         rec.update(rec2)
         rec["_assets"] = sorted(saved_entries)
         self.tree[rec["id"]] = {"id": rec["id"], "dir": page_dir, "rel": idx_rel,
@@ -3617,7 +3625,7 @@ class TreeRun:
         manifest = load_manifest(stage.root, folder)
         previous = manifest["assets"]
         manifest.update(assets={}, version=2, shared=False)
-        saved_urls, saved_entries, skipped = {}, {}, []
+        saved_urls, saved_entries, skipped = {}, {}, None
         asset_rec = dict(rec, _stage=stage, _previous=previous)
         for src, label in assets if self.opt["assets"] else ():
             try:
@@ -3633,7 +3641,9 @@ class TreeRun:
                 red = redact_url(src)
                 print(f"     ! вложение {red} — {error[:70]}")
                 if red:
-                    skipped.append(urllib.parse.quote(red, safe=":/%@!$&'()*+,;=-._~[]"))
+                    if skipped is None:
+                        skipped = _SkippedAssetLines()
+                    skipped.add(red)
         body2 = redact_markdown(local_links(body, rec["url"], saved_urls))
         rec2 = dict(rec, status="complete", content_sha256=content_hash(body2, saved_entries))
         final = page_text(rec2, body2, sorted(saved_entries))
@@ -3648,7 +3658,8 @@ class TreeRun:
         for name, ent in saved_entries.items():
             self.asset_seen[ent["url"]] = {"name": name, "dir": folder,
                                            "page": rec["id"], "entry": dict(ent)}
-        rec2["_skipped_assets"] = skipped
+        if skipped is not None:
+            rec2["_skipped_assets"] = skipped.finish()
         return rec2, saved_entries
 
     @staticmethod
@@ -4920,21 +4931,47 @@ def _validate_opt(opt):
     return ""
 
 
+class _SkippedAssetLines:
+    """Compact per-page journal fragment; discard it if the page is not published."""
+
+    def __init__(self):
+        self.data = io.BytesIO()
+        self.compressor = zlib.compressobj(wbits=31)  # gzip member, read in bounded blocks
+
+    def add(self, redacted_url):
+        url = urllib.parse.quote(redacted_url, safe=":/%@!$&'()*+,;=-._~[]")
+        self.data.write(self.compressor.compress(f"- вложение пропущено: <{url}>\n".encode("utf-8")))
+
+    def finish(self):
+        self.data.write(self.compressor.flush())
+        return self.data.getvalue()
+
+
+def _skip_blocks(members):
+    for member in members:
+        with gzip.GzipFile(fileobj=io.BytesIO(member), mode="rb") as stream:
+            yield from iter(lambda: stream.read(_CHUNK), b"")
+
+
 def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False):
     extra = []
     if attachments:
         extra.append(f"**Attachments:** {attachments}")
     extra.append(f"**Stop:** {stop or '-'}")
-    extra.extend(f"- вложение пропущено: <{url}>" for url in run.skipped_assets)
+    tail = []
     if continuation:
-        extra.extend(("**Continuation:** не подтверждено этим отчётом",
+        tail.extend(("**Continuation:** не подтверждено этим отчётом",
                       f"**Requests:** {run.budget.requests}",
                       f"**Confirmed bytes:** {run.budget.bytes}",
                       f"**Robots bytes:** {run.budget.robots_bytes}",
                       f"**Network response:** {run.budget.response_error_status} · {_UNKNOWN_RESPONSE}"))
     elif next_seed:
-        extra.append(f"**Next:** {next_seed}")
-    run.write_artifact(mirror.state_name, mirror.state_text(extra))
+        tail.append(f"**Next:** {next_seed}")
+    head, table = mirror.state_parts()
+    prefix = (f"{line}\n".encode("utf-8") for line in chain(head, extra))
+    suffix = (f"{line}\n".encode("utf-8") for line in chain(tail, table))
+    with closing(_skip_blocks(run.skipped_assets)) as skips:
+        run.write_artifact(mirror.state_name, chain(prefix, skips, suffix))
 
 
 def _finish_unknown_response(run, rc):
