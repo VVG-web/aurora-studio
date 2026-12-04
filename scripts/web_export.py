@@ -1068,6 +1068,16 @@ class _NetworkOperation:
         self.preflight()
         self.budget.requests += 1
 
+    def count(self, size, room, reason):
+        self.budget.bytes += size
+        self.budget.src_bytes += size
+        if self.robots:
+            self.budget.robots_bytes += size
+        room -= size
+        if room < 0:
+            self.budget._hit(reason)
+        return room
+
     def check_url(self, url):
         self.check()
         origin = url_origin(url)
@@ -3793,7 +3803,7 @@ def _read_network_body(response, cap, operation):
     applied = sock.gettimeout() if sock is not None else None
     budget, check = operation.budget, operation.check
     room, reason = budget.byte_room()
-    robots, relative = operation.robots, operation.relative
+    count, relative = operation.count, operation.relative
     reserve = declared if declared is not None and 0 < declared <= min(cap, room) else 0
     # One synchronous owner: nothing else can spend this byte room during the body.
     buf, got = io.BytesIO(), 0
@@ -3831,13 +3841,7 @@ def _read_network_body(response, cap, operation):
                 raise KeyboardInterrupt from None
             raise _UnknownResponse(_UNKNOWN_RESPONSE) from None
         received = len(block)
-        budget.bytes += received
-        budget.src_bytes += received
-        if robots:
-            budget.robots_bytes += received
-        room -= received
-        if room < 0:
-            budget._hit(reason)
+        room = count(received, room, reason)
         check()
         if incomplete:
             raise incomplete
