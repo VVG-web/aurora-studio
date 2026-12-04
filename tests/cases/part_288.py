@@ -2130,6 +2130,19 @@ def _local_prune_bucket(tmp, original):
     return bucket
 
 
+def _prune_origin(original):
+    mirror = next(p for p in original.parents if p.name == 'Web')
+    return {role: [info.st_dev, info.st_ino] for role, info in
+            (('mirror', mirror.stat()), ('parent', original.parent.stat()))}
+
+
+def _write_prune_origin(stored, original):
+    record = stored.parent / _w()._PRUNE_ORIGIN
+    record.write_text(json.dumps(dict(_prune_origin(original), path=str(stored))))
+    record.chmod(0o600)
+    return record
+
+
 @test
 def test_web_disk_posix_prune_refuses_other_quarantine_volume_and_exdev(tmp):
     W = _w()
@@ -2229,11 +2242,13 @@ def test_web_foreign_posix_prune_never_overwrites_during_restore(tmp):
         receipt, = (project / '.aurora/state/web-preserved').glob('*.json')
         assert receipt.name == W._prune_receipt_key(str(isolated[0].parent.resolve()))
         proof = {'path': str(isolated[0]), 'dev': info.st_dev, 'inode': info.st_ino,
-                 'size': info.st_size, 'sha256': W.hashlib.sha256(b'foreign').hexdigest()}
+                 'size': info.st_size, 'sha256': W.hashlib.sha256(b'foreign').hexdigest(),
+                 'origin': _prune_origin(path)}
         assert json.loads(receipt.read_text()) == proof
         assert stat.S_IMODE(receipt.stat().st_mode) == 0o600
         assert stat.S_IMODE(receipt.parent.stat().st_mode) == 0o700
-        assert list(isolated[0].parent.iterdir()) == isolated
+        origin = isolated[0].parent / W._PRUNE_ORIGIN
+        assert set(isolated[0].parent.iterdir()) == {*isolated, origin}
         subprocess.run(['git', '-C', str(project), 'add', '-A'], check=True)
         staged = subprocess.check_output(['git', '-C', str(project), 'ls-files', '-z']).split(b'\0')
         assert any(item.endswith(b'index.md') for item in staged)
@@ -2245,7 +2260,7 @@ def test_web_foreign_posix_prune_never_overwrites_during_restore(tmp):
 
         def track_run(tree):
             rc = run(tree)
-            for accounted in (isolated[0], receipt):
+            for accounted in (isolated[0], receipt, origin):
                 info = accounted.stat()
                 assert tree.disk.inode(str(accounted)) == (info.st_dev, info.st_ino), accounted
             runs.append(tree.area.prune_recovered)
@@ -2283,6 +2298,7 @@ def test_web_disk_posix_prune_quarantine_budget_deduplicates_hardlink(tmp):
         local.mkdir(mode=0o700)
         quarantined = local / path.name
         quarantined.write_bytes(b'f' * 650_000)
+        _write_prune_origin(quarantined, path)
         mirror = path.parent.parent
         alias = mirror / 'alias.bin'
         os.link(quarantined, alias)
@@ -2308,7 +2324,7 @@ def test_web_disk_posix_prune_quarantine_budget_deduplicates_hardlink(tmp):
 
 
 @test
-def test_web_foreign_posix_prune_confirms_old_conflict_before_apply(tmp):
+def test_web_foreign_posix_prune_retains_old_unbound_quarantine(tmp):
     W = _w()
     with _posix_prune_fixture(tmp) as (path, apply):
         private = path.parent / (W.WEB_PRUNE_QUARANTINE + 'c' * 24)
@@ -2316,13 +2332,11 @@ def test_web_foreign_posix_prune_confirms_old_conflict_before_apply(tmp):
         stored = private / path.name
         stored.write_bytes(b'FOREIGN previously stranded')
         before = path.read_bytes(), stored.read_bytes()
-        with patch.object(W, '_prune_site', side_effect=AssertionError('prune during recovery')):
-            rc, _, text = apply()
+        path.unlink()  # A free name is not permission to adopt an unknown physical origin.
+        rc, _, text = apply()
         local, = (tmp / 'p/.aurora/state/web-quarantine').rglob(path.name)
-        assert rc == 0 and 'сохранённый карантин' in text and str(local) in text, text
-        assert not private.exists() and (path.read_bytes(), local.read_bytes()) == before
-        receipt, = (tmp / 'p/.aurora/state/web-preserved').glob('*.json')
-        assert json.loads(receipt.read_text())['path'] == str(local)
+        assert rc == 2 and 'не подтверждена физическая цель карантина' in text and str(local) in text, text
+        assert not private.exists() and not path.exists() and local.read_bytes() == before[1]
 
 
 @test
@@ -2393,10 +2407,11 @@ def test_web_disk_posix_prune_unproven_preservation_stops_before_publication(tmp
     W = _w()
     for failure in ('open', 'hash', 'write', 'receipt mismatch'):
         with _posix_prune_fixture(tmp / failure) as (path, apply):
-            private = path.parent / (W.WEB_PRUNE_QUARANTINE + 'b' * 24)
+            private = _local_prune_bucket(tmp / failure, path) / (W.WEB_PRUNE_QUARANTINE + 'b' * 24)
             private.mkdir(mode=0o700)
             quarantined = private / path.name
             quarantined.write_bytes(b'FOREIGN contents')
+            _write_prune_origin(quarantined, path)
             root = path.parent.parent
             old = {rel: value for rel, value in _bundle(root).items() if private.name not in rel.parts}
             original_open = os.open
@@ -2427,6 +2442,7 @@ def test_web_disk_posix_prune_unproven_preservation_stops_before_publication(tmp
                     finally:
                         os.close(fd)
                     receipt['sha256'] = '0' * 64
+                    receipt['origin'] = _prune_origin(path)
                     proof = tmp / failure / 'p/.aurora/state/web-preserved' / W._prune_receipt_key(str(private))
                     proof.parent.mkdir(mode=0o700)
                     proof.write_text(json.dumps(receipt))
@@ -2557,6 +2573,7 @@ def test_web_disk_posix_prune_sigint_during_recovery(tmp):
             quarantined = private / path.name
             foreign = b'FOREIGN, never prune'
             quarantined.write_bytes(foreign)
+            _write_prune_origin(quarantined, path)
             path.unlink()
             rename, calls = W._posix_rename_exclusive(), []
 
@@ -2581,11 +2598,12 @@ def test_web_disk_posix_prune_sigint_during_recovery(tmp):
 @test
 def test_web_disk_posix_prune_sigint_restores_and_retries(tmp):
     W = _w()
-    for window in ('mkdir', 'rename', 'restore'):
+    for window in ('mkdir', 'origin', 'rename', 'restore'):
         case = tmp / window
         with _posix_prune_fixture(case) as (path, apply):
             body, ino = path.read_bytes(), path.stat().st_ino
             rename, mkdir = W._posix_rename_exclusive(), os.mkdir
+            install = W._PublicationArea._install_prune_receipt
             hits = []
 
             def interrupt_mkdir(name, *args, **kwargs):
@@ -2597,7 +2615,7 @@ def test_web_disk_posix_prune_sigint_restores_and_retries(tmp):
             def interrupt_rename(src_fd, src, dst_fd, dst):
                 forward = W._posix_fd_path(src_fd) == str(path.parent)
                 rename(src_fd, src, dst_fd, dst)
-                if forward and window != 'mkdir':
+                if forward and window in ('rename', 'restore'):
                     assert not path.exists() and os.stat(dst, dir_fd=dst_fd).st_ino == ino
                     hits.append('rename')
                     signal.raise_signal(signal.SIGINT)
@@ -2606,7 +2624,16 @@ def test_web_disk_posix_prune_sigint_restores_and_retries(tmp):
                     hits.append('restore')
                     signal.raise_signal(signal.SIGINT)
 
+            def interrupt_origin(area, fd, key, snapshot, **kwargs):
+                install(area, fd, key, snapshot, **kwargs)
+                if window == 'origin' and key == W._PRUNE_ORIGIN:
+                    assert path.read_bytes() == body
+                    assert {k: snapshot[k] for k in ('mirror', 'parent')} == _prune_origin(path)
+                    hits.append(window)
+                    signal.raise_signal(signal.SIGINT)
+
             with patch.object(os, 'mkdir', interrupt_mkdir), \
+                    patch.object(W._PublicationArea, '_install_prune_receipt', interrupt_origin), \
                     patch.object(W, '_posix_rename_exclusive', return_value=interrupt_rename):
                 rc, _, text = apply()
             expected = ['rename', 'restore'] if window == 'restore' else [window]
@@ -2616,6 +2643,59 @@ def test_web_disk_posix_prune_sigint_restores_and_retries(tmp):
             assert not list((case / 'p/.aurora/state/web-quarantine').rglob(W.WEB_PRUNE_QUARANTINE + '*'))
             rc, _, text = apply()
             assert rc == 0 and not list(path.parent.iterdir()), (window, text)
+
+
+@test
+def test_web_symlink_posix_prune_rejects_new_directory_at_old_path(tmp):
+    W = _w()
+    for changed in ('mirror', 'parent'):
+        case = tmp / changed
+        with _posix_prune_fixture(case) as (path, apply):
+            root = path.parent.parent
+            body, inode = path.read_bytes(), path.stat().st_ino
+            rename = W._posix_rename_exclusive()
+            moves = []
+
+            def interrupt(src_fd, src, dst_fd, dst):
+                if src == dst == path.name:
+                    moves.append(W._posix_fd_path(src_fd))
+                    if len(moves) == 1:
+                        rename(src_fd, src, dst_fd, dst)
+                        signal.raise_signal(signal.SIGINT)
+                    raise OSError(errno.EIO, 'restore unavailable during interruption')
+                rename(src_fd, src, dst_fd, dst)
+
+            with patch.object(W, '_posix_rename_exclusive', return_value=interrupt):
+                rc, _, text = apply()
+            assert rc == 130 and len(moves) == 2 and not path.exists(), (moves, text)
+            stored, = (case / 'p/.aurora/state/web-quarantine').rglob(path.name)
+            assert stored.read_bytes() == body and stored.stat().st_ino == inode
+
+            target = root if changed == 'mirror' else path.parent
+            parked = case / 'original-directory'
+            target.rename(parked)
+            if changed == 'mirror':
+                # Keep the original parent ID to ensure the mirror check is independent.
+                root.mkdir()
+                (parked / path.parent.name).rename(path.parent)
+            else:
+                target.mkdir()
+            sentinel = path.parent / 'untouched.txt'
+            sentinel.write_bytes(b'new directory data')
+            snapshot = _bundle(target)
+            rc, _, text = apply()
+            assert rc == 2 and 'сменилась физическая цель карантина' in text and str(stored) in text, text
+            assert _bundle(target) == snapshot and not path.exists() and stored.read_bytes() == body
+
+            if changed == 'mirror':
+                sentinel.unlink()
+                path.parent.rename(parked / path.parent.name)
+                root.rmdir()
+            else:
+                target.rename(case / 'replacement')
+            parked.rename(target)
+            rc, _, text = apply()
+            assert rc == 0 and not stored.exists() and path.read_bytes() == body and path.stat().st_ino == inode, text
 
 
 @test
