@@ -3686,10 +3686,11 @@ def test_web_fuses_deadline_many_policy_skips_publish_journal_with_bounded_memor
     import tracemalloc
 
     W = _w()
-    count = 4000
+    count = 20_000
     paths = [f"/denied/{i}/{'x' * 100}.jpg" for i in range(count)]
-    html = _html("Отказы", '<p>Текст страницы.</p>' + ''.join(
+    original_html = _html("Отказы", '<p>Текст страницы.</p>' + ''.join(
         f'<img src="{path}?private=fixture" alt="Ссылка {i}"> ' for i, path in enumerate(paths)))
+    html = original_html
     real_journal = W._write_journal
     peaks = []
 
@@ -3729,12 +3730,56 @@ def test_web_fuses_deadline_many_policy_skips_publish_journal_with_bounded_memor
         expected = {f"- вложение пропущено: <{origin}{path}>" for path in paths}
         assert len(skips) == count and set(skips) == expected, (len(skips), skips[:2], list(expected - set(skips))[:2])
         assert b"private=fixture" not in before, "query leaked into journal"
+        html = original_html.replace(b"/denied/", b"/denied/new/")
         attempts = len(peaks)
         requests.clear()
         with _on_replace(reject_report):
             rc, _ = _deadline_main(tmp, origin, "--apply", "--force", config=settings)
         assert len(peaks) > attempts and rc == 2 and requests == ["/robots.txt", "/seed"], (rc, requests, peaks)
         assert report.read_bytes() == before and not list(tmp.rglob("*.part")), "partial journal replaced A"
+        requests.clear()
+        rc, _ = _deadline_main(tmp, origin, "--apply", "--force", config=settings)
+        assert rc == 0 and requests == ["/robots.txt", "/seed"] and max(peaks) < 2**20, peaks
+        after = report.read_text()
+        assert set(line for line in after.splitlines() if line.startswith("- вложение пропущено:")) == {
+            line.replace("/denied/", "/denied/new/", 1) for line in expected}
+        assert after.count("- вложение пропущено:") == count and "private=fixture" not in after
+
+
+@test
+def test_web_fuses_deadline_journal_stage_checks_scope_budget_once(tmp):
+    W = _w()
+    limits = {None: 1, **dict.fromkeys(range(256), 1)}
+    usage = W._DiskUsage()
+
+    class Counts(dict):
+        visits = 0
+
+        def get(self, *args):
+            self.visits += 1
+            return super().get(*args)
+
+    usage.bytes = Counts()
+    area = None
+    with _in_project(tmp):
+        try:
+            area = W._PublicationArea(str(tmp / "mirror"))
+            area.admit()
+            with W._PageStage(area, usage, limits) as stage:
+                path = stage.write_blocks("journal", (b"row\n" for _ in range(1000)))
+                assert usage.bytes.visits == len(limits), usage.bytes.visits
+                assert Path(path).stat().st_size == 4000 and set(stage.added.values()) == {4000}
+            usage.bytes[255] = 2**20 - 3
+            with W._PageStage(area, usage, limits) as stage:
+                try:
+                    stage.write_blocks("journal", (b"ab", b"cd"))
+                except W._DiskLimit:
+                    assert not any(stage.added.values()), stage.added
+                else:
+                    raise AssertionError("most constrained scope did not stop the journal")
+        finally:
+            if area is not None:
+                area.close()
 
 
 @test
