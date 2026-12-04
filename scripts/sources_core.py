@@ -29,8 +29,8 @@ import sys
 import tempfile
 import time
 
-from aurora_common import (allow_cleartext, cleartext_secret_problem, head_scalar, root_link_escapes,
-                           EgressRefused, is_loopback_host, safe_urlopen, same_origin,
+from aurora_common import (WEB_PRUNE_QUARANTINE, allow_cleartext, cleartext_secret_problem,
+                           head_scalar, real_inside, root_link_escapes, EgressRefused, is_loopback_host, safe_urlopen, same_origin,
                            split_frontmatter, url_origin, yaml_scalar, yaml_word)
 import unicodedata
 import urllib.parse
@@ -133,7 +133,7 @@ def trusted_origin(prefix: str, root: str = "") -> str:
     return got if isinstance(got, str) else ""
 
 
-def _store_trusted(prefix: str, value, root: str = "") -> bool:
+def _store_trusted(prefix: str, value, root: str = "", *, write=None) -> bool:
     """Записать `value` под ключом `prefix` в файл доверенных серверов машины (вне git).
     True — записалось."""
     path = _trusted_path(root)
@@ -146,6 +146,10 @@ def _store_trusted(prefix: str, value, root: str = "") -> bool:
         if not isinstance(data, dict):
             data = {}
         data[prefix] = value
+        if write is not None:
+            with write(path) as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+            return True
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + f".{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -153,6 +157,8 @@ def _store_trusted(prefix: str, value, root: str = "") -> bool:
         os.replace(tmp, path)
         return True
     except OSError:
+        if write is not None:
+            raise
         return False    # не записалось — защиты чуть меньше, синк от этого не страдает
 
 
@@ -186,7 +192,7 @@ def trusted_hosts(prefix: str, root: str = "") -> list:
     return [h for h in got if isinstance(h, str)] if isinstance(got, list) else []
 
 
-def remember_hosts(prefix: str, hosts, root: str = "") -> bool:
+def remember_hosts(prefix: str, hosts, root: str = "", *, write=None) -> bool:
     """Источники (`схема://хост[:порт]`), на которых ключ впервые сработал, — для токена обхода
     сайтов: их может быть несколько, и они запоминаются один раз, целиком. Страница, добавленная
     в общий список позже, на другом хосте или порту токен не получит, пока человек не впишет её
@@ -196,7 +202,7 @@ def remember_hosts(prefix: str, hosts, root: str = "") -> bool:
     if not prefix or not hosts or trusted_hosts(prefix, root) \
             or not os.path.isdir(os.path.join(root or ".", ".aurora")):
         return False
-    return _store_trusted(prefix, hosts, root)
+    return _store_trusted(prefix, hosts, root, write=write)
 
 
 def net_refusal() -> str:
@@ -783,6 +789,7 @@ class Mirror:
     count_label = ""     # что считаем: Pages, Issues…
     columns: tuple = ()  # колонки таблицы состояния
     flat = False         # плоское зеркало (файл на запись) или дерево
+    private_dir_prefixes: tuple = ()
 
     def __init__(self, out: str):
         self.out = out.rstrip("/")
@@ -837,7 +844,9 @@ class Mirror:
             pairs = [(f, f) for f in names]
         else:
             pairs = []
-            for dirpath, _, files in os.walk(self.out):
+            for dirpath, dirs, files in os.walk(self.out):
+                if self.private_dir_prefixes:
+                    dirs[:] = [d for d in dirs if not d.startswith(self.private_dir_prefixes)]
                 for f in files:
                     rel = os.path.relpath(os.path.join(dirpath, f), self.out).replace("\\", "/")
                     pairs.append((f, rel))
@@ -1010,6 +1019,7 @@ class SiteMirror(Mirror):
     count_label = "Pages"
     columns = ("#", "ID", "URL", "Query", "Trusted", "Depth", "Parent", "Local Path", "Status")
     flat = False
+    private_dir_prefixes = (WEB_PRUNE_QUARANTINE,)
 
     def __init__(self, out: str):
         super().__init__(out)
@@ -1038,14 +1048,17 @@ class SiteMirror(Mirror):
         `status: incomplete` остаётся в дереве: журнал и merge её видят, база — нет
         (проверку статуса делают `build_plan`/`kb_trust`/`sync_audit`).
         """
-        from aurora_common import file_head, head_scalar, head_trust, real_inside
+        from aurora_common import file_head, head_scalar, head_trust, real_inside, web_page_blocked
         tree = {}
         for rel in self.page_dirs():
             page_dir = rel
             full = real_inside(self.out, (page_dir + "/index.md") if page_dir else "index.md")
             if not full:
                 continue
-            head, state = file_head(full)
+            blocked = web_page_blocked(full)
+            head, state = (None, "blocked") if blocked else file_head(full)
+            if not blocked and web_page_blocked(full):
+                head, state, blocked = None, "blocked", True
             head = head or ""
             pid = head_scalar(head, "id") or ""
             url = (head_scalar(head, "url") or "").split(" ")[0]
@@ -1057,10 +1070,11 @@ class SiteMirror(Mirror):
                 "query": (head_scalar(head, "query_sha256") or
                           head_scalar(head, "requested_query_sha256") or
                           head_scalar(head, "seed_query_sha256") or ""),
-                "trusted": state == "ok" and head_trust(head) is True,
+                "trusted": not blocked and state == "ok" and head_trust(head) is True,
                 "depth": (head_scalar(head, "depth") or ""),
                 "parent": head_scalar(head, "parent_id") or "",
-                "status": head_scalar(head, "status") or ("complete" if state == "ok" else "incomplete"),
+                "status": ("incomplete" if blocked else head_scalar(head, "status"))
+                or ("complete" if state == "ok" else "incomplete"),
                 "title": head_scalar(head, "title") or "",
                 "seed": (head_scalar(head, "seed") or "").split(" ")[0],
                 "source_kind": head_scalar(head, "source_kind") or "",
@@ -1092,7 +1106,7 @@ class SiteMirror(Mirror):
                          "rel": cells[7], "status": cells[8]}
         return prev
 
-    def write_state(self) -> dict:
+    def state_text(self, extra=()) -> str:
         merged = self.previous()
         for rec in self.rows:
             key = rec.get("id") or f"path:{rec.get('rel', '')}"
@@ -1101,7 +1115,30 @@ class SiteMirror(Mirror):
         self.merged = {k: v for k, v in merged.items()
                        if os.path.isfile(os.path.join(self.out, v.get("rel", "")))}
         self.rows = list(self.merged.values())
-        super().write_state()
+        rows = self.state_rows()
+        head = [f"<!-- {self.banner} -->", f"**Sync Date:** {TODAY}",
+                f"**{self.count_label}:** {len(rows)}", *extra, "",
+                "| " + " | ".join(self.columns) + " |",
+                "|" + "---|" * len(self.columns)]
+        return "\n".join(head + rows) + "\n"
+
+    def write_state(self, extra=()) -> dict:
+        import tempfile
+        from aurora_common import real_inside
+
+        text = self.state_text(extra)
+        os.makedirs(self.out, exist_ok=True)
+        target = real_inside(self.out, self.state_name)
+        if not target or os.path.islink(self.state_path):
+            raise OSError("unsafe web report path")
+        fd, temp = tempfile.mkstemp(prefix=".web-report-", suffix=".part", dir=self.out)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as file:
+                file.write(text)
+            os.replace(temp, target)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
         return self.merged
 
     # ---------------------------------------------------------------- лишнее
@@ -1189,21 +1226,33 @@ class SiteMirror(Mirror):
             keep.add(os.path.dirname(page))
         return keep
 
-    def prune(self, rels, keep=(), dry: bool = False) -> int:
+    def _prune_target(self, rel, *, secure):
+        full = real_inside(self.out, rel)
+        if secure:
+            literal = os.path.abspath(os.path.join(self.out, rel))
+            if not full or os.path.normcase(full) != os.path.normcase(literal):
+                raise OSError(f"не подтверждён путь удаления: {literal}")
+        return full
+
+    def prune(self, rels, keep=(), dry: bool = False, *, unlink=None) -> int:
         """Удалить перечисленное, кроме `keep`; сначала файлы, потом пустые папки снизу вверх.
 
         Каждый путь проходит `real_inside`: ссылка наружу не удаляется никогда. Папка
         `_files` удаляется только целиком пустой и только вместе с папкой страницы.
+        С проверяющим `unlink` вход содержит только классифицированные файлы:
+        подменённую запись нельзя заново классифицировать как папку для очистки.
         """
-        from aurora_common import real_inside
         gone = 0
         files = []
         dirs = set()
         for rel in sorted(set(rels), key=lambda r: r.count("/"), reverse=True):
             if rel in keep or any(rel == k or rel.startswith(k.rstrip("/") + "/") for k in keep):
                 continue
-            full = real_inside(self.out, rel)
+            full = self._prune_target(rel, secure=unlink is not None)
             if not full:
+                continue
+            if unlink is not None:
+                gone += 1 if dry else bool(unlink(full))
                 continue
             if os.path.isdir(full) and not os.path.islink(full):
                 dirs.add(rel)
@@ -1211,7 +1260,7 @@ class SiteMirror(Mirror):
             if os.path.islink(full) or os.path.isfile(full):
                 files.append(rel)
         for rel in files:
-            full = real_inside(self.out, rel)
+            full = self._prune_target(rel, secure=False)
             if not full or os.path.isdir(full):
                 continue
             if dry:
@@ -1223,7 +1272,7 @@ class SiteMirror(Mirror):
             except OSError as e:
                 print(f"  ! не удалить {rel}: {e}", file=sys.stderr)
         for rel in sorted(dirs, key=lambda r: r.count("/"), reverse=True):
-            full = real_inside(self.out, rel)
+            full = self._prune_target(rel, secure=False)
             if not full or not os.path.isdir(full):
                 continue
             try:
@@ -1365,7 +1414,7 @@ def drop_empty_dirs(root: str) -> int:
     return gone
 
 
-def is_promoted_document(path: str) -> bool:
+def is_promoted_document(path: str, *, stream=None) -> bool:
     """Файл зеркала — расшифровка скачанного документа, поднятая из вложений, а не страница.
 
     У такой расшифровки нет строки в состоянии синка: её не выгружали, а подняли. Считать
@@ -1375,7 +1424,11 @@ def is_promoted_document(path: str) -> bool:
     if not path.endswith(".md"):
         return False
     try:
-        head = open(path, encoding="utf-8", errors="ignore").read(1500)
+        if stream is None:
+            with open(path, encoding="utf-8", errors="ignore") as file:
+                head = file.read(1500)
+        else:
+            head = stream.read(1500)
     except OSError:
         return False
     # Признак — поле шапки, а не подстрока: заголовок страницы с этими словами не должен

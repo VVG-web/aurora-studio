@@ -5,6 +5,7 @@
   "mirrors.pick_project": "Pick a project on the Bridge.",
   "mirrors.none": "No mirrors are connected. Pick the modules below — their folders will appear in Sources/.",
   "mirrors.no_state": "sync state is not kept",
+  "mirrors.recovery_required": "Web mirror recovery is required. The mirror was not audited.",
   "mirrors.files": "{n} files on disk",
   "mirrors.age": "synced {n} days ago",
   "mirrors.empty": "the mirror is empty",

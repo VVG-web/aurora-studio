@@ -49,7 +49,8 @@ from aurora_common import (OWN_LIFECYCLE, card_type, is_meeting, branch_kind, LE
                            is_placeholder, split_frontmatter,
                            walk_md, with_fields)
 
-from aurora_common import TODAY, file_head, head_pairs, head_text, head_trust  # noqa: E402 — дата в UTC, одна на движок
+from aurora_common import (TODAY, WEB_RECOVERY_REQUIRED, file_head, head_pairs, head_scalar, head_text,
+                           head_trust, project_web_recovery, web_page_blocked)  # noqa: E402
 from card_types import run_script, registry_for, try_write_card  # noqa: E402 — единый вход записи карточки
 TABLE = os.path.join("AuroraKnowledgeDB", "meta", "trace", "trace.json")
 KB = "AuroraKnowledgeDB"
@@ -245,6 +246,8 @@ def declared_trust(src: str):
     оборванная подложной чертой (заполнитель строк прятал настоящее поле за окном чтения),
     заголовок без закрывающей кавычки (что бы ни стояло за подложной чертой).
     """
+    if web_page_blocked(src):
+        return False
     if not os.path.isfile(src):
         return None
     head, state = file_head(src)
@@ -256,7 +259,10 @@ def declared_trust(src: str):
         # Шапка не закрылась: не знаем, что в ней. Файл, где уже есть отметка веб-зеркала
         # или `trusted`, — подделка (False); обычный документ с `---` в начале — не наше дело.
         return False if any(k in ("source_kind", "trusted") for k, _v in head_pairs(head)) else None
-    return head_trust(head)
+    trust = head_trust(head)
+    if web_page_blocked(src) or (trust is not None and head_scalar(head, "status") == "incomplete"):
+        return False
+    return trust
 
 
 def source_class(src: str, table: dict, statuses: dict, trust: set, draft: set,
@@ -271,6 +277,8 @@ def source_class(src: str, table: dict, statuses: dict, trust: set, draft: set,
     не читал никто: его писала настройка проекта и правила панель, и на этом всё.
     """
     src = (src or "").replace("\\", "/")
+    if web_page_blocked(src):
+        return "draft", "публикация веб-страницы не подтверждена"
     if is_meeting(src):
         # Стенограмма лежит в `Raw/`, но это не подписанный документ: сказанное на встрече,
         # а не записанное. До 1.132.0 она шла общим правилом `Raw/` — и первый же разбор
@@ -462,6 +470,10 @@ def _main() -> int:
     a = ap.parse_args()
 
     root = a.root
+    blocked = project_web_recovery(root)
+    if blocked:
+        print(f"kb_trust: {WEB_RECOVERY_REQUIRED}: {blocked}", file=sys.stderr)
+        return 2
     PROJECT_ROOT[0] = root
     _WIKI_RUN[0] = [d + "/" for d in service_dirs("projectwiki", root)]
     if not os.path.isdir(os.path.join(root, KB)):

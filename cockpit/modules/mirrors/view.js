@@ -54,14 +54,16 @@ function mirrorCard(ctx, inst, m, src, p){
   const key = Object.keys(m).find(k => k.toLowerCase() === inst.id.toLowerCase());
   const data = m[key], man = src.installed.find(x => x.id === inst.module) || {};
   const tokenOk = !inst.env_prefix || (p.tokens || []).includes(inst.env_prefix);
-  const site = siteCounts(data && data.site);
+  const recovery = data && data.status === "recovery-required";
+  const site = !recovery && siteCounts(data && data.site);
   const incomplete = Array.isArray(data && data.incomplete) ? data.incomplete.length
     : (Number(data && data.incomplete) || 0);
   const siteBad = !!site && ["orphan", "missing", "collision", "parent", "bad_parent"]
     .some(k => site[k] > 0);
   const bad = data && (data.no_state || data.missing || data.orphan || data.dup_head || siteBad);
   // зеркало без файла состояния сверить не с чем: показываем это прямо, а не нулями
-  const numbers = data && data.no_state
+  const numbers = recovery ? el("div", {class:"warnbox", role:"status"}, t("mirrors.recovery_required"))
+    : data && data.no_state
     ? el("div", {class:"row"},
         el("span", {class:"chip bad"}, t("mirrors.no_state")),
         el("span", {class:"chip"}, t("mirrors.files", {n: data.files})))
