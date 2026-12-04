@@ -2960,7 +2960,7 @@ def test_web_disk_posix_ancestor_cache_is_scoped_to_one_transaction(tmp):
 
 
 @contextlib.contextmanager
-def _deadline_server(route):
+def _deadline_server(route, *, tls=None, tunnel=None):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
@@ -2971,14 +2971,21 @@ def _deadline_server(route):
             requests.append(self.path)
             route(self)
 
+        def do_CONNECT(self):
+            requests.append(self.path)
+            tunnel(self)
+
         def log_message(self, *_):
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        if tls is not None:
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}", requests
+            scheme = "https" if tls is not None else "http"
+            yield f"{scheme}://127.0.0.1:{server.server_port}", requests
         finally:
             server.shutdown()
             thread.join()
@@ -3048,6 +3055,79 @@ def test_web_fuses_deadline_does_not_start_header_read_after_send_returns(_tmp):
         op = W._NetworkOperation(budget, 30, robots=True)
         assert W._get_r(origin + "/robots.txt", "", 30, context=op) == (b"", "", "robots-timeout")
         assert requests == ["/robots.txt"] and budget.requests == 1 and not begin.called
+
+
+@test
+def test_web_fuses_deadline_keeps_tls_verification_direct_and_through_connect(tmp):
+    import select
+    import socket
+    import ssl
+
+    W = _w()
+    tool = shutil.which("openssl")
+    if tool is None and os.name == "nt":
+        raise SkipTest("OpenSSL executable unavailable")
+    assert tool, "OpenSSL executable required for loopback TLS fixture"
+    config = tmp / "req.cnf"
+    config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n"
+                      "[dn]\nCN=127.0.0.1\n[v3]\nsubjectAltName=IP:127.0.0.1\n"
+                      "basicConstraints=critical,CA:TRUE\n", encoding="ascii")
+    cert, key = tmp / "local.crt", tmp / "local.key"
+    subprocess.run([tool, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                    "-config", str(config), "-keyout", str(key), "-out", str(cert)],
+                   check=True, capture_output=True, timeout=15)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    trusted = ssl.create_default_context(cafile=str(cert))
+    untrusted = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    origin_headers = []
+
+    def route(handler):
+        origin_headers.append((handler.headers.get("Authorization"), handler.headers.get("Proxy-Authorization")))
+        _deadline_reply(handler, 200, b"ok")
+
+    def tunnel(handler):
+        assert handler.path == authority and not handler.headers.get("Authorization")
+        with socket.create_connection(("127.0.0.1", int(authority.split(":")[-1])), timeout=2) as upstream:
+            handler.send_response(200)
+            handler.end_headers()
+            try:
+                while True:
+                    readable, _, _ = select.select([handler.connection, upstream], [], [], 2)
+                    if not readable:
+                        return
+                    for incoming in readable:
+                        chunk = incoming.recv(65536)
+                        if not chunk:
+                            return
+                        (upstream if incoming is handler.connection else handler.connection).sendall(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # Closing an invalid TLS handshake is expected.
+
+    with _deadline_server(route, tls=tls) as (origin, requests), \
+            _deadline_server(lambda _: None, tunnel=tunnel) as (proxy, connects), \
+            patch.object(W.urllib.request, "proxy_bypass", return_value=False), \
+            patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]):
+        authority = W.urllib.parse.urlsplit(origin).netloc
+        for proxied in (False, True):
+            for client in (untrusted, trusted):
+                requests.clear()
+                connects.clear()
+                origin_headers.clear()
+                budget = W.Budget({}, {})
+                op = W._NetworkOperation(budget, 30)
+                with patch.object(W._common, "EGRESS_PROXIES", {"https": proxy} if proxied else {}), \
+                        patch.object(ssl, "_create_default_https_context", return_value=client), \
+                        patch.object(ssl, "_create_https_context", return_value=client, create=True):
+                    data, _, err = W._get_r(origin + "/page", "origin-token", 30, context=op)
+                assert connects == ([authority] if proxied else [])
+                if client is untrusted:
+                    assert not data and "tls" in err and not requests and not origin_headers, err
+                    assert budget.requests == budget.bytes == 0
+                else:
+                    assert data == b"ok" and not err and requests == ["/page"], (data, err)
+                    assert origin_headers == [("Bearer origin-token", None)]
+                    assert budget.requests == 1 and budget.bytes == 2
 
 
 @test
