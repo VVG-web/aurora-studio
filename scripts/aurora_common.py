@@ -5579,7 +5579,7 @@ def _guarded_handlers():
             def _read_next_chunk_size(self):
                 line = self._framing_line()
                 if len(line) > 65_536:
-                    raise _hc.LineTooLong("chunk size")
+                    raise _WebFramingError(_hc.LineTooLong("chunk size"))
                 if not chunk_size.fullmatch(line):
                     raise _hc.IncompleteRead(b"")
                 return int(line if b";" not in line else line.split(b";", 1)[0], 16)
@@ -5588,7 +5588,7 @@ def _guarded_handlers():
                 while True:
                     line = self._framing_line()
                     if len(line) > 65_536:
-                        raise _hc.LineTooLong("trailer")
+                        raise _WebFramingError(_hc.LineTooLong("trailer"))
                     if line == b"\r\n":
                         return
                     if not line.endswith(b"\r\n"):
