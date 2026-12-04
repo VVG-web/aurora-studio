@@ -212,7 +212,7 @@ def collect(root: str = ".") -> tuple:
         if not os.path.isdir(full):
             continue
         for p in walk_md(full):
-            full_p = real_inside(root, os.path.relpath(p, root))
+            full_p = real_inside(root, os.path.relpath(os.path.abspath(p), os.path.abspath(root)))
             if not full_p:
                 continue                             # ссылка наружу — не читаем (AC-18)
             # Служебный файл зеркала — не артефакт и не задача. Состояние синка перечисляет

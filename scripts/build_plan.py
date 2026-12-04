@@ -116,7 +116,7 @@ def is_source_file(path: str) -> bool:
     name = os.path.basename(path)
     if not name.endswith(".md") or name.startswith("~"):
         return False
-    if os.path.islink(path) and not real_inside(".", os.path.relpath(path, os.getcwd())):
+    if os.path.islink(path) and not real_inside(".", os.path.relpath(path, os.path.abspath(os.getcwd()))):
         return False                # ссылка наружу — не источник; ссылка внутри читается (AC-18)
     if name != "index.md":
         return name not in SKIP

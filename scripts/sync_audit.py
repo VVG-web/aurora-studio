@@ -554,7 +554,7 @@ def _site_inventory(root: str, state_name: str):
                          and not os.path.islink(os.path.join(dirpath, d)))
         for f in sorted(names):
             full = os.path.join(dirpath, f)
-            rel = nfc(os.path.relpath(full, root).replace("\\", "/"))
+            rel = nfc(os.path.relpath(os.path.abspath(full), os.path.abspath(root)).replace("\\", "/"))
             if f.startswith(".") or rel == nfc(state_name) or SERVICE_RE.search(f):
                 continue
             files.append((rel, os.path.islink(full)))
