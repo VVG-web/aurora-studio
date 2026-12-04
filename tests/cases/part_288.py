@@ -3619,6 +3619,102 @@ def test_web_fuses_deadline_batches_chunked_attachment_and_rolls_back_flush(tmp)
 
 
 @test
+def test_web_fuses_deadline_staging_failure_reports_disk_error_and_first_stop(tmp):
+    W = _w()
+    clock = [0.0]
+    phase, point, first, interrupted = "", 0.0, False, False
+    tree = None
+    handles, events = {}, []
+    create, unlink, run = W._PageStage._create, W._PublicationArea.unlink, W.TreeRun.run
+    robots = b"User-agent: *\nAllow: /\n"
+    routes = {"/robots.txt": robots, "/old.jpg": b"old", "/new.jpg": b"new"}
+
+    def track_run(current):
+        nonlocal tree
+        tree = current
+        return run(current)
+
+    def fail():
+        clock[0] = point
+        if first:
+            try:
+                tree.budget._hit("run-bytes")
+            except W.Stop:
+                pass
+        if interrupted:
+            signal.raise_signal(signal.SIGINT)
+        raise OSError(errno.ENOSPC, "injected staging failure")
+
+    class TrackedFile:
+        def __init__(self, real):
+            self.real = real
+            self.closing_failed = False
+
+        def write(self, data):
+            if phase == "write":
+                events.append("write-error")
+                fail()
+            return self.real.write(data)
+
+        def close(self):
+            if not self.real.closed:
+                if phase == "close" and point == 60 and not self.closing_failed:
+                    self.closing_failed = True
+                    events.append("close-error")
+                    fail()
+                self.real.close()
+                events.append("close")
+                if phase == "close" and not self.closing_failed:
+                    fail()
+
+    def track_create(stage, path):
+        result = create(stage, path)
+        if phase and Path(path).name == "asset-0":
+            handles[path] = result
+            events.append("open")
+            return TrackedFile(result)
+        return result
+
+    def track_unlink(area, path, **kwargs):
+        if path in handles:
+            assert handles[path].closed, "unlink before closing attachment descriptor"
+            events.append("unlink")
+        return unlink(area, path, **kwargs)
+
+    def route(h):
+        data = _page_links("/new.jpg" if phase else "/old.jpg") if h.path == "/seed" else routes[h.path]
+        _deadline_reply(h, 200, data)
+
+    with (_deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: clock[0]),
+          patch.object(W.TreeRun, "run", track_run), patch.object(W._PageStage, "_create", track_create),
+          patch.object(W._PublicationArea, "unlink", track_unlink)):
+        assert _deadline_main(tmp, origin, "--apply")[0] == 0
+        out = tmp / "Sources/Web"
+        before = _bundle(out)
+        cache = (tmp / W.PAGE_CACHE).read_bytes()
+        cases = [(p, t, prior, False) for p in ("write", "close")
+                 for prior in (False, True) for t in (59.875, 60.0, 60.125)]
+        cases += [(p, 60.125, prior, True) for p in ("write", "close") for prior in (False, True)]
+        for phase, point, first, interrupted in cases:
+            clock[0] = 0.0
+            events.clear()
+            handles.clear()
+            requests.clear()
+            rc, text = _deadline_main(tmp, origin, "--apply", "--force")
+            expected = "run-bytes" if first else "interrupted" if interrupted else "run-time" if point >= 60 else ""
+            stops = [line.split("Stop: ", 1)[1] for line in text.splitlines() if "Stop: " in line]
+            assert (rc, stops, text.count("ENOSPC")) == (130 if interrupted else 2, [expected] if expected else [], 1), (
+                phase, point, first, interrupted, text)
+            assert tree.budget.first_stop == (expected if expected != "interrupted" else "")
+            assert requests == ["/robots.txt", "/seed", "/new.jpg"] and not tree.budget.unknown_response
+            assert tree.budget.bytes == len(robots) + len(_page_links("/new.jpg")) + len(routes["/new.jpg"])
+            failure = ["write-error"] if phase == "write" else ["close-error"] if point == 60 else []
+            assert events == ["open", *failure, "close", "unlink"], events
+            assert _bundle(out) == before and (tmp / W.PAGE_CACHE).read_bytes() == cache
+            assert not list(tmp.rglob("asset-0")) and not list(tmp.rglob("*.part"))
+
+
+@test
 def test_web_fuses_deadline_body_reuses_socket_timeout_without_weakening_cutoff(_tmp):
     from types import SimpleNamespace
 

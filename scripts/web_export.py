@@ -316,10 +316,8 @@ def _attempt(req, timeout: int, limit: int, meta: dict | None,
             return b"", "", NOT_MODIFIED, _timed_info(info, started)
         info["status"], info["reason"] = _http_mapping(int(e.code))
         return b"", "", f"HTTP {e.code}", _timed_info(info, started)
-    except (Stop, _UnknownResponse, _NetworkDeadline):
+    except (Stop, _UnknownResponse, _NetworkDeadline, _AssetStageIO):
         raise
-    except _AssetStageIO as exc:
-        raise exc.error from None
     except _RobotsDeferred as exc:
         info.update(status="unavailable", reason=exc.code.replace("-", "_"))
         return b"", "", exc.code, _timed_info(info, started)
@@ -3933,7 +3931,7 @@ class _StagedBody:
             check()
             self.hash.update(block)
         except OSError as exc:
-            raise _AssetStageIO(exc) from None
+            self._io_failure(exc)
 
     def finish(self):
         check = self.check
@@ -3949,9 +3947,18 @@ class _StagedBody:
             self.file.close()
             self.file = None
         except OSError as exc:
-            raise _AssetStageIO(exc) from None
+            self._io_failure(exc)
         check()
         return self
+
+    def _io_failure(self, error):
+        # Record the cutoff at the failed boundary, before any cleanup.
+        # Neither expiry nor a previous Stop converts a disk failure into a retry.
+        try:
+            self.check()
+        except (Stop, _NetworkDeadline, KeyboardInterrupt):
+            pass
+        raise _AssetStageIO(error) from None
 
     def take(self):
         self.stage._add(self.used, self.stage.added)
@@ -4091,7 +4098,8 @@ def _network_sigint(operation):
         yield
     finally:
         signal.signal(signal.SIGINT, old)
-        if operation.budget.cancelled:
+        # Let the CLI report both the disk failure and cancellation (RC130).
+        if operation.budget.cancelled and not isinstance(sys.exc_info()[1], _AssetStageIO):
             raise KeyboardInterrupt
 
 
@@ -5608,14 +5616,23 @@ def _run_impl(a) -> int:
         print("web_export: прервано (SIGINT)")
         primary_rc = 130
         return primary_rc
-    except OSError as exc:
+    except (OSError, _AssetStageIO) as exc:
+        interrupted = False
+        if isinstance(exc, _AssetStageIO):
+            interrupted = run.budget.cancelled
+            reason = run.budget.first_stop or run.budget.stop or ("interrupted" if interrupted else "")
+            if reason:
+                print(f"⏹ Stop: {reason}")
+            exc = exc.error
         if _disk_full(exc):
             print("web_export: ENOSPC — недостаточно места на диске")
         elif exc.errno == errno.EXDEV or isinstance(exc, (_UnsafePublicationPath, WinFSError)):
             print(f"web_export: staging и цель не поддерживают атомарную замену: {exc}")
         else:
             print(f"web_export: публикация не завершена: {exc}")
-        primary_rc = 2
+        if interrupted:
+            print("web_export: прервано (SIGINT)")
+        primary_rc = 130 if interrupted else 2
         return primary_rc
     finally:
         active_error = sys.exc_info()[0] is not None
