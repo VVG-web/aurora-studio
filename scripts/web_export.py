@@ -3449,6 +3449,12 @@ class TreeRun:
         if meta.get("_bytes"):
             self.budget.add_bytes(meta["_bytes"])
         if err:
+            # Отказ политики (граница коннектора на редиректе вложения) — известный запрет
+            # навсегда: строка отчёта, страница публикуется без вложения, её дочерние
+            # ссылки обходятся. Всё остальное (404, обрыв, предел размера) — недокачанный
+            # комплект: прежняя публикация страницы должна уцелеть (`_AssetDownloadError`).
+            if meta.get("_reason") == "egress_refused":
+                return "", {}, err
             raise _AssetDownloadError(f"вложение {red} — {err}")
         ctype = (meta.get("content_type") or "").lower()
         if ctype in DENIED_TYPES:
