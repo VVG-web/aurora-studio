@@ -41,7 +41,8 @@ from aurora_common import (HEAD_BLOCK_TAIL, KB_ROOT, aliases as card_aliases, ca
                            card_sources, fold_hard, sources_block,
                            quote_safe, split_frontmatter, split_tail, translit_names, walk_md,
                            is_closed_card, is_meeting, is_record_mirror, meeting_turns, title_from_stem, with_meeting_mark)
-from aurora_common import frontmatter as _head_fields, real_inside  # noqa: E402
+from aurora_common import (WEB_RECOVERY_REQUIRED, frontmatter as _head_fields, project_web_recovery,
+                           real_inside, web_page_blocked)  # noqa: E402
 
 MANIFEST = os.path.join(KB_ROOT, "meta", "manifest.json")
 from aurora_common import TODAY, file_hash, replace_file  # noqa: E402 — дата в UTC, одна на движок
@@ -122,6 +123,8 @@ def is_source_file(path: str) -> bool:
     rel = path.replace("\\", "/")
     if not (rel == "Sources/Web" or rel.startswith("Sources/Web/") or "/Sources/Web/" in rel):
         return False
+    if web_page_blocked(path):
+        return False
     try:
         with open(path, "rb") as f:
             text = f.read(WEB_HEAD_BYTES).decode("utf-8", "ignore")
@@ -130,7 +133,7 @@ def is_source_file(path: str) -> bool:
     fields = _head_fields(text) if text.startswith("---") else {}
     kind = (fields.get("source_kind") or "").strip().strip('"').strip("'")
     status = (fields.get("status") or "").strip().strip('"').strip("'").lower()
-    return kind == "web" and status != "incomplete"
+    return kind == "web" and status != "incomplete" and not web_page_blocked(path)
 
 # Раздел базы → тип карточки (тот же список, что в kb_lint и kb_fix).
 # Код документа в начале имени: «AC-3.4.2 Отправка начислений», «US-4.2.19 Поиск в поле».
@@ -2104,6 +2107,12 @@ def main() -> int:
     ap.add_argument("--retry-failed", action="store_true",
                     help="вернуть в план источники, отложенные после сбоев разбора")
     a = ap.parse_args()
+
+    target = a.done or a.failed or a.slice or (a.src if a.card or a.append else "")
+    blocked = (target if web_page_blocked(target) else "") if target else project_web_recovery()
+    if blocked:
+        print(f"build_plan: {WEB_RECOVERY_REQUIRED}: {blocked}", file=sys.stderr)
+        return 2
 
     if not os.path.isdir(KB_ROOT):
         print(f"build_plan: нет {KB_ROOT}/ — запускайте из корня проекта", file=sys.stderr)
