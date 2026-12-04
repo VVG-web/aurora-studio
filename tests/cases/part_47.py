@@ -860,6 +860,7 @@ def test_card_write_sites_scan_forms(tmp: Path):
         "def d(p, t):\n    aurora_common.replace_file(p, t)\n"
         "def e(p, t):\n    write_text_atomic(p, t)\n"
         "def f(p, q):\n    os.rename(p, q)\n"
+        "def hardlink(p, q):\n    os.link(p, q)\n"
         "def g(p, q):\n    shutil.move(p, q)\n"
         "def h(p):\n    open(p, mode='ab').write(b'x')\n"
         "def i(p):\n    Path(p).open('w')\n"
@@ -880,7 +881,7 @@ def test_card_write_sites_scan_forms(tmp: Path):
     (sub / "mod2.py").write_text("def z(p):\n    open(p, 'w')\n", encoding="utf-8")
     found = S.scan(root)
     names = sorted(k.split(":", 1)[1] for k in found)
-    assert names == ["K.m", "a", "b", "c", "d", "e", "f", "g", "h", "i", "lock", "outer.inner", "plain_copy",
+    assert names == ["K.m", "a", "b", "c", "d", "e", "f", "g", "h", "hardlink", "i", "lock", "outer.inner", "plain_copy",
                      "unknown_kw", "unknown_mode", "z"], names
     assert sorted(k.split(":", 1)[0] for k in found if k.endswith(":z")) == ["scripts/deeper/mod2.py"], found
     # синтаксическая ошибка не прячет файл: она сама — расхождение

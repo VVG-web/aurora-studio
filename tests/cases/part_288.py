@@ -7,20 +7,46 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+from email.message import Message
 import importlib
 import io
 import json
 import os
+import shutil
+import signal
+import subprocess
+import stat
 import sys
 from pathlib import Path
+from unittest import SkipTest
+from unittest.mock import patch
 
-from harness import SCRIPTS, test
+from harness import KIT, SCRIPTS, test
 
 
 def _w():
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
     return importlib.import_module("web_export")
+
+
+def _on_mutation(operation, hook):
+    publication = _w()._PublicationArea
+    real = getattr(publication, operation)
+
+    def intercept(area, src, dst):
+        return hook(lambda old, new: real(area, old, new), src, dst)
+
+    return patch.object(publication, operation, intercept)
+
+
+def _on_replace(hook):
+    return _on_mutation("replace", hook)
+
+
+def _on_link(hook):
+    return _on_mutation("link", hook)
 
 
 def _html(title: str, body: str) -> bytes:
@@ -92,6 +118,1219 @@ def _cfg(depth: int, width: int, *, url: str = "https://site.example/",
 
 def _indexes(out: Path) -> list:
     return sorted(p for p in out.rglob("index.md") if "_files" not in p.parts)
+
+
+def _disk_fixture(tmp):
+    seed = "https://site.example/"
+    cfg = _cfg(0, 0)
+    rc, out, text = _run(tmp, cfg, {seed: _page_links("/old.jpg"), seed + "old.jpg": b"old"})
+    assert rc == 0, text
+    index, = _indexes(out)
+    (index.parent / "foreign.txt").write_bytes(b"foreign")
+    return seed, cfg, index.parent
+
+
+def _bundle(folder):
+    return {p.relative_to(folder): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+@contextlib.contextmanager
+def _in_project(root):
+    cwd = os.getcwd()
+    os.chdir(root)
+    try:
+        yield
+    finally:
+        os.chdir(cwd)
+
+
+@test
+def test_web_disk_existing_stage_must_prove_privacy(tmp):
+    W = _w()
+    sid = "S-1-5-21-123-456-789-1001"
+    ace = f"(A;OICI;FA;;;{sid})"
+    assert W._private_windows_sddl(f"O:{sid}D:P{ace}", sid)
+    for bad in (f"O:BAD:{ace}", f"O:{sid}D:{ace}", f"O:{sid}D:P{ace}(A;;FA;;;WD)", f"O:{sid}D:P"):
+        assert not W._private_windows_sddl(bad, sid), bad
+    seed, cfg, folder = _disk_fixture(tmp)
+    state = tmp / "p/.aurora"
+    stage = state / "state/web-stage"
+    if os.name == "nt":
+        bad_privacy = patch.object(W, "_windows_stage_sddl", return_value=f"O:{sid}D:P{ace}(A;;FA;;;WD)")
+    else:
+        stage.chmod(0o755)
+        bad_privacy = contextlib.nullcontext()
+    before = _bundle(state), _bundle(folder.parent)
+    with bad_privacy, patch.object(W.Lock, "acquire", side_effect=AssertionError("lock before privacy")):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links()})
+    assert rc == 2 and "staging не приватный" in text, text
+    assert before == (_bundle(state), _bundle(folder.parent)) and not list(stage.iterdir())
+    if sys.platform == "darwin":
+        stage.chmod(0o700)
+        subprocess.run(["chmod", "+a", "everyone allow list,search", str(stage)], check=True)
+        try:
+            rc, _, text = _run(tmp, cfg, {seed: _page_links()})
+            assert rc == 2 and "staging не приватный" in text, text
+        finally:
+            subprocess.run(["chmod", "-N", str(stage)], check=True)
+
+
+@test
+def test_web_disk_inventory_follows_lock_and_counts_unknown_paths(tmp):
+    W = _w()
+    seed = "https://site.example/"
+    cfg = _cfg(0, 0, extra="      max_disk_mb: 1\n  max_disk_mb: 1\n")
+    _, _, folder = _disk_fixture(tmp)
+    foreign = folder / "other" / "unclassified.bin"
+    foreign.parent.mkdir()
+    foreign.write_bytes(b"x" * 30_000)
+    acquire, snapshot = W.Lock.acquire, W._PublicationArea.admit
+    events, held = [], []
+
+    def ordered(lock):
+        if not events:
+            events.append("second-before-lock")
+            first, _, msg = _run(tmp, cfg, {seed: _page_links("/first.jpg"), seed + "first.jpg": b"a" * 510_000})
+            assert first == 0 and "disk-budget" not in msg, msg
+        assert acquire(lock)
+        held.append(lock)
+        events.append("lock")
+        return True
+
+    def inventory(area):
+        assert held[-1].held, events
+        events.append("snapshot")
+        return snapshot(area)
+
+    with patch.object(W.Lock, "acquire", ordered), patch.object(W._PublicationArea, "admit", inventory):
+        rc, out, text = _run(tmp, cfg, {seed: _page_links("/second.jpg"), seed + "second.jpg": b"b" * 510_000})
+    assert events == ["second-before-lock", "lock", "snapshot", "lock", "snapshot"], events
+    assert rc == 0 and "Stop: disk-budget" in text, text
+    stored = {p.read_bytes() for p in out.rglob("*.jpg")}
+    assert b"a" * 510_000 in stored and b"b" * 510_000 not in stored, [len(data) for data in stored]
+    assert foreign.read_bytes() == b"x" * 30_000
+    assert sum(map(len, _bundle(out).values())) <= 1024**2
+    assert not list(out.rglob("*.part")) and not list((tmp / "p/.aurora/state/web-stage").iterdir())
+
+
+@test
+def test_web_disk_sigint_immediately_after_marker_link_allows_retry(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    before, hits = _bundle(folder), []
+    stage = tmp / "p/.aurora/state/web-stage"
+    routes = {seed: _page_links("/new.jpg"), seed + "new.jpg": b"new"}
+
+    def interrupt(link, src, dst):
+        result = link(src, dst)
+        if Path(dst).name == W.WEB_PUBLICATION_PENDING:
+            hits.append(dst)
+            assert list(stage.rglob("backup-*")), "visible marker has no reserved publication"
+            assert os.path.samefile(src, folder / W.WEB_PUBLICATION_PENDING)
+            raise KeyboardInterrupt()
+        return result
+
+    with _on_link(interrupt):
+        rc, _, text = _run(tmp, cfg, routes)
+    assert rc == 130 and len(hits) == 1 and _bundle(folder) == before, text
+    assert not W.web_page_blocked(str(folder / "index.md")) and not list(stage.iterdir())
+    rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 0 and any(p.read_bytes() == b"new" for p in out.rglob("*.jpg")), text
+    assert not list(out.rglob(W.WEB_PUBLICATION_PENDING)) and not list(out.rglob("*.part"))
+
+
+@test
+def test_web_disk_sigint_after_private_mkdir_leaves_no_empty_reserve(tmp):
+    W = _w()
+    import web_winfs as win
+
+    routes = {"https://site.example/": _page_links()}
+    for prefix in ("run-", "transaction-"):
+        case, mkdir, hits = tmp / prefix, os.mkdir, []
+
+        def interrupt(path, *args, **kwargs):
+            mkdir(path, *args, **kwargs)
+            if kwargs.get("dir_fd") is not None and str(path).startswith(prefix):
+                hits.append(path)
+                raise KeyboardInterrupt()
+
+        open_at = win.WinFS.open_at
+
+        def win_interrupt(api, fd, name, *args, **kwargs):
+            handle = open_at(api, fd, name, *args, **kwargs)
+            if kwargs.get('create') and kwargs.get('directory') and name.startswith(prefix):
+                api.close(handle)
+                hits.append(name)
+                raise KeyboardInterrupt()
+            return handle
+
+        fault = patch.object(win.WinFS, 'open_at', win_interrupt) if os.name == 'nt' else patch.object(os, 'mkdir', interrupt)
+        with fault:
+            rc, _, text = _run(case, _cfg(0, 0), routes)
+        stage = case / "p/.aurora/state/web-stage"
+        assert rc == 130 and len(hits) == 1 and not list(stage.iterdir()), (hits, text)
+        rc, out, text = _run(case, _cfg(0, 0), routes)
+        assert rc == 0 and len(_indexes(out)) == 1 and not list(stage.iterdir()), text
+
+
+@test
+def test_web_disk_unproven_descriptor_platform_refuses_before_lock(tmp):
+    W = _w()
+    with patch.object(W, '_windows_publication_api', return_value=None), \
+            patch.object(W._PublicationArea, '_dir_fd_supported', False), \
+            patch.object(W.Lock, "acquire", side_effect=AssertionError("lock before admission")):
+        rc, out, text = _run(tmp, _cfg(0, 0), {"https://site.example/": _page_links()})
+    assert rc == 2 and "закреплённые каталоги" in text and not out.exists(), text
+    assert not (tmp / "p/.aurora/state").exists(), text
+
+
+@test
+def test_web_disk_cleanup_keeps_primary_rc(tmp):
+    W = _w()
+    for i, (fault, expected, cleanup_fault) in enumerate(((KeyboardInterrupt(), 130, PermissionError()),
+                                                          (OSError(errno.ENOSPC, "injected"), 2, KeyboardInterrupt()))):
+        case = tmp / str(i)
+        seed, cfg, folder = _disk_fixture(case)
+        before, hits = _bundle(folder), []
+
+        def fail(replace, src, dst):
+            if Path(src).name.startswith("asset-"):
+                hits.append("replace")
+                raise fault
+            return replace(src, dst)
+
+        def fail_close(_area, _path, *, empty=False):
+            if empty:
+                return
+            hits.append("stage cleanup")
+            raise cleanup_fault
+
+        def fail_run_cleanup(_area):
+            hits.append("run cleanup")
+            raise cleanup_fault
+
+        with _on_replace(fail), patch.object(W._PublicationArea, "remove_stage", fail_close), \
+                patch.object(W._PublicationArea, "close", fail_run_cleanup):
+            rc, _, text = _run(case, cfg, {seed: _page_links("/new.jpg"), seed + "new.jpg": b"new"})
+        assert rc == expected and hits == ["replace", "stage cleanup", "run cleanup"], (hits, text)
+        assert _bundle(folder) == before and not (case / "p" / W.LOCK_FILE).exists(), text
+
+
+def _check_web_disk_stop(tmp, *, source):
+    W = _w()
+    seed, _, folder = _disk_fixture(tmp / "measure")
+    before = _bundle(folder)
+    initial = sum(map(len, before.values()))
+    initial += (folder.parent / "update_log.md").stat().st_size
+    page = _page_links("/new.jpg")
+    huge = b"a" * (1024**2 + 1)
+    rc, _, text = _run(tmp / "measure", _cfg(0, 0), {seed: page, seed + "new.jpg": huge})
+    assert rc == 0 and "Stop:" not in text, text
+    after = _bundle(folder)
+    title, body, _, _ = W.to_markdown(page.decode(), seed)
+    head, _ = W.file_head(str(folder / "index.md"))
+    # Incomplete uses the same header but a pending hash and the page before local links.
+    rec = {"id": W.page_id(seed), "url": seed, "requested_url": seed, "seed": seed,
+           "title": title, "trusted": True, "feed": False,
+           "status": "incomplete", "content_sha256": "pending"}
+    assert W.head_scalar(head, "status") == "complete", head
+    overhead = initial + len(after[Path("index.md")]) + len(after[Path("_files/manifest.json")])
+    overhead += len(W.page_text(rec, body, []).encode())
+    # The serialized decimal size is part of the manifest, and has the same width here.
+    exact = 1024**2 - overhead
+    assert len(str(exact)) == len(str(len(huge))), (exact, overhead)
+    extra = "      max_disk_mb: 1\n  max_disk_mb: 0\n" if source else (
+        "      max_disk_mb: 0\n  max_disk_mb: 1\n")
+    cfg = _cfg(0, 0, url="https://SITE.example:443/" if source else seed, extra=extra)
+    opts = W.web_config(cfg)
+    assert opts["pages"][0]["limits"]["max_disk_mb"] == int(source)
+    assert opts["run"]["max_disk_mb"] == int(not source)
+    for more in (1, 0):
+        project = tmp / str(more)
+        _, _, target = _disk_fixture(project)
+        _disk_unknown_length(project, cfg, target, page, exact + more, stop=bool(more))
+
+
+def _disk_unknown_length(tmp, cfg, target, page, size, *, stop):
+    W = _w()
+    before = _bundle(target)
+    origin = "https://site.example/"
+    asset = origin + "new.jpg"
+    calls = []
+    original = W._call_get
+    mutations = []
+
+    class Stream(io.BytesIO):
+        headers = Message()
+
+    def response(url, *args, **kwargs):
+        if url != asset:
+            return original(url, *args, **kwargs)
+        calls.append(url)
+        raw = W._read_body(Stream(b"a" * size), kwargs["max_bytes"], W._now() + 10)
+        kwargs["meta"].update(_bytes=len(raw), content_type="text/html; charset=utf-8")
+        return raw, "", ""
+
+    def observe(replace, src, dst):
+        if target.resolve() in Path(dst).parents:
+            mutations.append(dst)
+        return replace(src, dst)
+
+    with patch.object(W, "_call_get", response), _on_replace(observe):
+        rc, out, text = _run(tmp, cfg, {origin: page})
+    assert rc == 0 and calls == [asset], (calls, text)
+    assert text.count("Stop: disk-budget") == int(stop), text
+    report = (out / "update_log.md").read_text(encoding="utf-8")
+    assert report.count("**Stop:** disk-budget") == int(stop), report
+    after = _bundle(target)
+    assert after[Path("foreign.txt")] == b"foreign"
+    if stop:
+        assert before == after and not mutations
+    else:
+        assert mutations and any(len(data) == size for data in after.values()), after.keys()
+    assert not list(out.rglob("*.part")) and not list(out.glob(".web-stage-*"))
+
+
+@test
+def test_web_disk_source_stop(tmp):
+    _check_web_disk_stop(tmp, source=True)
+
+
+@test
+def test_web_disk_run_stop(tmp):
+    _check_web_disk_stop(tmp, source=False)
+
+
+@test
+def test_web_disk_publication_order(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    limits = W.web_config(cfg)
+    assert limits["run"]["max_disk_mb"] == limits["pages"][0]["limits"]["max_disk_mb"] == 16384
+    folder = folder.resolve()
+    installed, reserved = [], set()
+
+    def reserve(link, src, dst):
+        result = link(src, dst)
+        if folder in Path(src).parents:
+            assert os.path.samefile(src, dst) and Path(dst).stat().st_dev == folder.stat().st_dev
+            reserved.add(Path(src).name)
+        return result
+
+    def observe(replace, src, dst):
+        target = Path(dst)
+        if folder in target.parents:
+            assert reserved == {"index.md", "manifest.json"}
+            installed.append(next((ln for ln in Path(src).read_text().splitlines()
+                                   if ln.startswith("status: ")), "index.md")
+                             if target.name == "index.md" else target.suffix)
+        return replace(src, dst)
+
+    with _on_replace(observe), _on_link(reserve):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links("/new.jpg"), seed + "new.jpg": b"new"})
+    assert rc == 0 and installed == ["status: incomplete", ".jpg", ".json", "status: complete"], (text, installed)
+    assert (folder / "foreign.txt").read_bytes() == b"foreign"
+
+
+def _disk_fault(tmp, fault, *, after_replace, final=False):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    names = ("one.jpg", "two.jpg", "three.jpg")
+    routes = {seed: _page_links(*(f"/{name}" for name in names)),
+              **{seed + name: name.encode() for name in names}}
+    before = _bundle(folder)
+    log = folder.parent / "update_log.md"
+    prev_log = log.read_bytes()
+    installed = []
+
+    def refuse(replace, src, dst):
+        hit = False
+        if Path(dst).suffix == ".jpg" and Path(src).name.startswith("asset-"):
+            installed.append(dst)
+            hit = not final and len(installed) == 2
+        if hit or (final and Path(src).name == "complete.md"):
+            if after_replace:
+                replace(src, dst)
+            raise fault
+        return replace(src, dst)
+
+    with _on_replace(refuse), patch.object(W, "share_assets", wraps=W.share_assets) as share:
+        rc, out, text = _run(tmp, cfg, routes, argv=("--apply", "--prune"))
+    assert len(installed) == (3 if final else 2) and not share.called, (installed, text)
+    assert _bundle(folder) == before, (rc, text)
+    assert log.read_bytes() == prev_log
+    assert not list(out.rglob("*.part")) and not list(out.glob(".web-stage-*"))
+    cursor = tmp / "p" / ".aurora/state/web_cursor.json"
+    if isinstance(fault, KeyboardInterrupt):
+        assert json.loads(cursor.read_text()) == {"next_seed": 0, "interrupted": True}
+    retry_rc, _, retry_text = _run(tmp, cfg, routes)
+    assert retry_rc == 0, retry_text
+    if isinstance(fault, KeyboardInterrupt):
+        assert "повтор незавершённого прогона" in retry_text
+        assert "interrupted" not in json.loads(cursor.read_text())
+    assets = json.loads((folder / "_files/manifest.json").read_text())["assets"]
+    assert {row["url"] for row in assets.values()} == {seed + name for name in names}
+    for name, row in assets.items():
+        data = (folder / "_files" / name).read_bytes()
+        assert row["bytes"] == len(data) and row["sha256"] == W._sha256_bytes(data)
+    assert (folder / "foreign.txt").read_bytes() == before[Path("foreign.txt")]
+    assert not list(out.rglob("*.part")) and not list(out.glob(".web-stage-*"))
+    return rc, text
+
+
+@test
+def test_web_disk_enospc(tmp):
+    rc, text = _disk_fault(tmp, OSError(errno.ENOSPC, "synthetic ENOSPC"), after_replace=False)
+    assert rc == 2 and "Stop: disk-budget" not in text, text
+
+
+@test
+def test_web_disk_sigint_after_replace(tmp):
+    rc, text = _disk_fault(tmp, KeyboardInterrupt(), after_replace=True)
+    assert rc == 130 and "Stop:" not in text, text
+
+
+@test
+def test_web_disk_sigint_after_complete(tmp):
+    rc, text = _disk_fault(tmp, KeyboardInterrupt(), after_replace=True, final=True)
+    assert rc == 130 and "Stop:" not in text, text
+
+
+@test
+def test_web_disk_sigint_does_not_return_stop_code(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    before = _bundle(folder.parent)
+
+    def interrupted(run):
+        run.stop = "run-requests"
+        return 130
+
+    with patch.object(W.TreeRun, "run", interrupted):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links()}, argv=("--apply", "--prune"))
+    assert rc == 130 and "Stop:" not in text, text
+    assert _bundle(folder.parent) == before
+
+
+@test
+def test_web_disk_failed_rollback_never_restores_complete(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    old = _bundle(folder)
+    installed = []
+    routes = {seed: _page_links("/first.jpg", "/second.jpg"),
+              seed + "first.jpg": b"first", seed + "second.jpg": b"second"}
+    unlink = W._PublicationArea.unlink
+
+    def refuse_install(replace, src, dst):
+        if Path(src).name.startswith("asset-"):
+            installed.append(str(dst))
+            if len(installed) == 2:
+                raise OSError(errno.ENOSPC, "synthetic ENOSPC")
+        return replace(src, dst)
+
+    def refuse_rollback(area, path, *args, **kwargs):
+        if installed and str(path) == installed[0]:
+            raise PermissionError("synthetic rollback refusal")
+        return unlink(area, path, *args, **kwargs)
+
+    with _on_replace(refuse_install), patch.object(W._PublicationArea, "unlink", refuse_rollback):
+        rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 2 and len(installed) == 2, text
+    head, _ = W.file_head(str(folder / "index.md"))
+    assert W.head_scalar(head, "status") == "incomplete", head
+    assert (folder / "foreign.txt").read_bytes() == old[Path("foreign.txt")]
+    assert list((tmp / "p/.aurora/state/web-stage").rglob("backup-*")), text
+    retry_rc, _, retry_text = _run(tmp, cfg, routes)
+    assert retry_rc == 2 and "требуется восстановление резерва" in retry_text, retry_text
+
+
+@test
+def test_web_disk_git_project_uses_private_staging_without_git(tmp):
+    W = _w()
+    project = tmp / "p"
+    project.mkdir()
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    stage = (project / ".aurora/state/web-stage").resolve()
+    files = []
+
+    def observe(replace, src, dst):
+        if Path(src).name == "complete.md":
+            src = Path(src)
+            assert stage in src.parents
+            if os.name != "nt":
+                assert src.parent.stat().st_mode & 0o777 == 0o700
+                assert src.stat().st_mode & 0o777 == 0o600
+            files.append(dst)
+        return replace(src, dst)
+
+    original = subprocess.Popen
+
+    def no_git(args, *a, **kw):
+        assert Path(args[0]).stem.lower() != "git", args
+        return original(args, *a, **kw)
+
+    seed = "https://site.example/"
+    routes = {seed: _page_links("/child"), seed + "child": _page_links()}
+    with _on_replace(observe), patch.object(W.subprocess, "Popen", no_git):
+        rc, out, text = _run(tmp, _cfg(1, 1), routes)
+    assert rc == 0 and len(files) == len(_indexes(out)) == 2, text
+    assert not list(stage.glob("*")) and not list(out.glob(".web-stage-*"))
+
+
+@test
+def test_web_disk_refuses_unverified_recovery(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    root = folder.parent
+    stage = tmp / "p/.aurora/state/web-stage"
+    stage.mkdir(mode=0o700, exist_ok=True)
+    stage = stage / "run-synthetic"
+    stage.mkdir(mode=0o700)
+    (stage / "backup-0").write_bytes(b"reserve")
+    before = _bundle(root)
+    with patch.object(W, "load_query_key", side_effect=AssertionError("state accessed before reserve check")):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links()})
+    assert rc == 2 and "требуется восстановление резерва" in text, text
+    assert _bundle(root) == before
+
+
+@test
+def test_web_disk_shared_manifest_does_not_own_local_foreign(tmp):
+    seed = "https://site.example/"
+    page = _page_links("/same.jpg", "/a")
+    routes = {seed: page, seed + "a": _page_links("/same.jpg"), seed + "same.jpg": b"shared"}
+    rc, out, text = _run(tmp, _cfg(1, 1), routes)
+    assert rc == 0, text
+    folder = out / "site.example"
+    full = folder / "_files/manifest.json"
+    name, = json.loads(full.read_text())["assets"]
+    foreign = full.parent / name
+    assert not foreign.exists()
+    foreign.write_bytes(b"local FOREIGN")
+    before = _bundle(folder)
+    rc, _, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc != 0 and _bundle(folder) == before, text
+    assert (out / "_files" / name).read_bytes() == b"shared"
+
+
+def _disk_shared_fault(tmp, fault, *, target):
+    W = _w()
+    seed = "https://site.example/"
+    cfg = _cfg(1, 1)
+    routes = {seed: _page_links("/same.jpg", "/a"), seed + "a": _page_links("/same.jpg"),
+              seed + "same.jpg": b"shared"}
+    # Сначала публикуем согласованные локальные комплекты. ETag гарантирует, что
+    # следующий Apply действительно пытается изменить именно shared, а не страницы.
+    routes[seed] = (routes[seed], '"root-v1"')
+    routes[seed + "a"] = (routes[seed + "a"], '"child-v1"')
+    with patch.object(W, "share_assets", return_value=0):
+        first, initial, msg = _run(tmp, cfg, routes)
+    assert first == 0, msg
+    previous = _bundle(initial)
+    state = _bundle(tmp / "p/.aurora")
+    hits, snapshots = [], []
+    share = W.share_assets
+
+    def capture(root, *args, **kwargs):
+        snapshots.append(_bundle(Path(root)))
+        return share(root, *args, **kwargs)
+
+    def refuse(replace, src, dst):
+        dst = Path(dst)
+        if dst.parent.name == "_files" and dst.parent.parent.name == "Web" and target(dst):
+            hits.append(dst)
+            if isinstance(fault, KeyboardInterrupt):
+                replace(src, dst)
+            raise fault
+        return replace(src, dst)
+
+    with _on_replace(refuse), patch.object(W, "share_assets", capture):
+        rc, out, text = _run(tmp, cfg, routes)
+    assert len(hits) == 1 and len(snapshots) == 1, (hits, text)
+    assert _bundle(out) == snapshots[0] == previous, text
+    assert _bundle(tmp / "p/.aurora") == state
+    assert len(list(out.rglob("*.jpg"))) == 2
+    assert not list(out.rglob("*.part"))
+    retry, _, msg = _run(tmp, cfg, routes)
+    assert retry == 0, msg
+    name, = (out / "_files").glob("*.jpg")
+    assert name.read_bytes() == b"shared"
+    for index in _indexes(out):
+        row = json.loads((index.parent / "_files/manifest.json").read_text())["assets"][name.name]
+        assert row["stored"] == "shared" and row["sha256"] == W._sha256_bytes(b"shared")
+    assert not list(out.rglob("*.part"))
+    return rc, text
+
+
+@test
+def test_web_disk_shared_exdev_never_copies_into_place(tmp):
+    rc, text = _disk_shared_fault(tmp, OSError(errno.EXDEV, "synthetic EXDEV"),
+                                  target=lambda path: path.suffix == ".jpg")
+    assert rc == 2, text
+
+
+@test
+def test_web_disk_shared_manifest_interruption_preserves_local_assets(tmp):
+    for i, (fault, expected) in enumerate(((KeyboardInterrupt(), 130),
+                                           (OSError(errno.ENOSPC, "synthetic ENOSPC"), 2))):
+        rc, text = _disk_shared_fault(tmp / str(i), fault,
+                                      target=lambda path: path.name == "manifest.json")
+        assert rc == expected, text
+
+
+def _shared_local_fixture(tmp, n, body_size=0):
+    W = _w()
+    seed = "https://site.example/"
+    cfg = _cfg(1, n, extra="  max_disk_mb: 1\n")
+    text = ("Readable page body with words. " * (body_size // 30)) or "Page body."
+    routes = {seed: (_page_links("/same.jpg", *(f"/child-{i}" for i in range(n)), text=text), '"seed"'),
+              seed + "same.jpg": b"shared bytes"}
+    routes.update({seed + f"child-{i}": (_page_links("/same.jpg", text=text), f'"child-{i}"') for i in range(n)})
+    with patch.object(W, "share_assets", return_value=0):
+        rc, out, output = _run(tmp, cfg, routes)
+    assert rc == 0 and "Stop:" not in output and len(_indexes(out)) == n + 1, output
+    return cfg, routes, out
+
+
+@test
+def test_web_disk_shared_rejects_unreadable_and_invalid_root_manifest(tmp):
+    W = _w()
+    for i, data in enumerate((b"{invalid", b'{"version":2,"shared":true,"assets":{"x":"bad"}}',
+                              b'{"version":2,"shared":true,"assets":{}}')):
+        case = tmp / str(i)
+        cfg, routes, out = _shared_local_fixture(case, 1)
+        manifest = (out / "_files/manifest.json").resolve()
+        manifest.parent.mkdir(exist_ok=True)
+        manifest.write_bytes(data)
+        before, open_file, denied = _bundle(out), W._PublicationArea.open, []
+
+        def cannot_read(area, path, flags, *args):
+            if Path(path) == manifest and i == 2:
+                denied.append(path)
+                raise PermissionError(errno.EACCES, "synthetic unreadable manifest")
+            return open_file(area, path, flags, *args)
+
+        with patch.object(W._PublicationArea, "open", cannot_read):
+            rc, _, text = _run(case, cfg, routes)
+        assert rc == 2 and "FOREIGN" in text and bool(denied) == (i == 2), text
+        assert _bundle(out) == before, "unconfirmed root manifest or existing targets changed"
+
+
+def _two_shared_groups(tmp, *, size=310_000):
+    W = _w()
+    seed = "https://site.example/"
+    cfg = _cfg(1, 1, extra="  max_disk_mb: 1\n")
+    routes = {seed: (_page_links("/a.jpg", "/z.jpg", "/child"), '"v1"'),
+              seed + "child": (_page_links("/a.jpg", "/z.jpg"), '"v2"'),
+              seed + "a.jpg": b"a" * size, seed + "z.jpg": b"z" * size}
+    with patch.object(W, "share_assets", return_value=0):
+        rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 0 and "Stop:" not in text and len(list(out.rglob("*.jpg"))) == 4, text
+    return cfg, routes, out
+
+
+@test
+def test_web_disk_shared_first_page_manifest_fault_leaves_no_orphan(tmp):
+    W = _w()
+    for i, (fault, want) in enumerate(((KeyboardInterrupt(), 130), (OSError(errno.ENOSPC, "injected"), 2))):
+        case = tmp / str(i)
+        cfg, routes, out = _two_shared_groups(case, size=30_000)
+        manifests, count = {}, []
+        root = out.resolve()
+
+        def fail_second_group(replace, src, dst):
+            if Path(src).name == "shared-page-manifest":
+                count.append(dst)
+                if len(count) == 2:
+                    manifests.update(_bundle(root / "_files"))
+                if len(count) == 3:  # Первая страница второй группы.
+                    assert len(list((root / "_files").glob("*.jpg"))) == 2
+                    if want == 130:
+                        replace(src, dst)
+                    raise fault
+            return replace(src, dst)
+
+        with _on_replace(fail_second_group):
+            rc, _, text = _run(case, cfg, routes)
+        assert rc == want and len(count) == 3, (count, text)
+        assert _bundle(root / "_files") == manifests, "orphan or changed previously published shared"
+        assert len(list(root.rglob("*.jpg"))) == 3 and not list(root.rglob("*.part"))
+        rc, _, text = _run(case, cfg, routes)
+        assert rc == 0 and len(list(root.rglob("*.jpg"))) == 2 and not list(root.rglob("*.part")), text
+
+
+@test
+def test_web_disk_shared_two_fallback_groups_finish_under_one_mib(tmp):
+    W = _w()
+    cfg, routes, out = _two_shared_groups(tmp)
+    stage_root = tmp / "p/.aurora/state/web-stage"
+    copies, peak = [], []
+    write = W._PageStage._write
+
+    def fallback(link, src, dst):
+        if Path(dst).name.startswith("shared-asset-"):
+            copies.append(src)
+            raise PermissionError(errno.EPERM, "injected hardlink fallback")
+        return link(src, dst)
+
+    def measure(stage, name, blocks, scopes):
+        path = write(stage, name, blocks, scopes)
+        if name.startswith("shared-asset-"):
+            assert len(list(stage_root.rglob("shared-asset-*"))) == 1
+            assert any(p.read_bytes() == Path(path).read_bytes() for p in out.glob("**/site.example/**/_files/*.jpg"))
+        sizes = {}
+        for folder in (out, stage_root):
+            for file in folder.rglob("*"):
+                if file.is_file():
+                    info = file.stat()
+                    sizes[info.st_dev, info.st_ino] = info.st_size
+        peak.append(sum(sizes.values()))
+        return path
+
+    with _on_link(fallback), patch.object(W._PageStage, "_write", measure):
+        rc, _, text = _run(tmp, cfg, routes)
+    assert rc == 0 and "Stop:" not in text and len(copies) == 2 and max(peak) <= 1024**2, (peak, text)
+    assert len(list(out.rglob("*.jpg"))) == 2 and not list(out.rglob("*.part")) and not list(stage_root.iterdir())
+
+
+@test
+def test_web_disk_shared_reuses_hash_for_unchanged_inode(tmp):
+    W = _w()
+    cfg, routes, out = _shared_local_fixture(tmp, 8)
+    assets = list(out.rglob("*.jpg"))
+    assert len(assets) == 9 and len({p.stat().st_ino for p in assets}) == 1, assets
+    read, reads = W._hash_open_asset, []
+
+    def count(stream):
+        info = os.fstat(stream.fileno())
+        reads.append((info.st_ino, info.st_ctime_ns))
+        return read(stream)
+
+    with patch.object(W, "_hash_open_asset", count):
+        rc, _, text = _run(tmp, cfg, routes)
+    assert rc == 0 and len(list(out.rglob("*.jpg"))) == 1, text
+    assert 0 < len(reads) == len(set(reads)) <= 4, reads
+
+
+@test
+def test_web_disk_shared_checks_every_local_hash_and_identity(tmp):
+    W = _w()
+    changed = b"WRONG bytes!"
+    cfg, routes, out = _shared_local_fixture(tmp, 2)
+    seed_idx, stale_idx, swapped_idx = _indexes(out)
+    first, stale, swapped = [next(p.parent.glob("_files/*.jpg")) for p in (seed_idx, stale_idx, swapped_idx)]
+    stale.unlink()  # Не портим валидный hardlink первого владельца.
+    stale.write_bytes(changed)
+    stale_manifest = (stale.parent / "manifest.json").read_bytes()
+    swaps = []
+
+    def change_identity(replace, src, dst):
+        result = replace(src, dst)
+        if Path(src).name == "shared-complete" and Path(dst) == swapped_idx.resolve():
+            new = tmp / "same-bytes-different-inode"
+            new.write_bytes(swapped.read_bytes())
+            os.replace(new, swapped)
+            swaps.append(swapped.stat().st_ino)
+        return result
+
+    with _on_replace(change_identity):
+        rc, _, output = _run(tmp, cfg, routes)
+    assert rc == 0 and len(swaps) == 1, output
+    assert stale.read_bytes() == changed and (stale.parent / "manifest.json").read_bytes() == stale_manifest
+    assert swapped.read_bytes() == b"shared bytes" and swapped.stat().st_ino == swaps[0]
+    assert not first.exists() and next((out / "_files").glob("*.jpg")).read_bytes() == b"shared bytes"
+    assert not list(out.rglob("*.part"))
+
+
+@test
+def test_web_disk_shared_prepares_only_one_page_under_limit(tmp):
+    W = _w()
+    cfg, routes, out = _shared_local_fixture(tmp, 4, body_size=130_000)
+    stage = tmp / "p/.aurora/state/web-stage"
+    assert sum(map(len, _bundle(out).values())) * 2 > 1024**2, "fixture cannot distinguish all-page staging"
+    commits, write = [], W._PageStage._write
+
+    def measure(self, name, blocks, scopes):
+        path = write(self, name, blocks, scopes)
+        if name == "shared-complete":
+            assert len(list(stage.rglob("shared-complete"))) == 1
+            physical = {}
+            for p in (*out.rglob("*"), *stage.rglob("*")):
+                if p.is_file():
+                    stat = p.stat()
+                    physical[(stat.st_dev, stat.st_ino or p)] = stat.st_size
+            commits.append(sum(physical.values()))
+        return path
+
+    with patch.object(W._PageStage, "_write", measure):
+        rc, _, output = _run(tmp, cfg, routes)
+    assert rc == 0 and "Stop:" not in output, output
+    assert len(commits) == 5 and max(commits) <= 1024**2, commits
+    assert len(list(out.rglob("*.jpg"))) == 1
+    for index in _indexes(out):
+        entries = json.loads((index.parent / "_files/manifest.json").read_text())["assets"]
+        assert len(entries) == 1 and next(iter(entries.values()))["stored"] == "shared"
+    assert not list(stage.iterdir()) and not list(out.rglob("*.part"))
+
+
+@test
+def test_web_disk_asset_404_keeps_previous_publication(tmp):
+    seed, cfg, folder = _disk_fixture(tmp)
+    before = _bundle(folder)
+    routes = {seed: _page_links("/first.jpg", "/second.jpg", "/third.jpg"),
+              seed + "first.jpg": b"first", seed + "third.jpg": b"third"}
+    rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 1 and "404" in text and _bundle(folder) == before, text
+    new_rc, fresh, msg = _run(tmp / "fresh", cfg, routes)
+    assert new_rc == 1 and not _indexes(fresh), msg
+    stage = tmp / "p/.aurora/state/web-stage"
+    assert not list(stage.glob("*")) and not list(out.rglob("*.part"))
+    routes[seed + "second.jpg"] = b"second"
+    rc, _, text = _run(tmp, cfg, routes)
+    assert rc == 0 and len(json.loads((folder / "_files/manifest.json").read_text())["assets"]) == 3, text
+
+
+@test
+def test_web_disk_out_same_volume_and_other_volume_admission(tmp):
+    W = _w()
+    seed = "https://site.example/"
+    cfg, routes = _cfg(0, 0), {seed: _page_links()}
+    alt = tmp / "alternative/Web"
+    rc, _, text = _run(tmp, cfg, routes, argv=("--apply", "--out", str(alt)))
+    assert rc == 0 and len(_indexes(alt)) == 1, text
+    alien = tmp / "different-volume"
+    alien.mkdir()
+    _assert_admission_refused(tmp, cfg, routes, alien / "absent/Web", alien)
+    assert not list(alien.iterdir())
+    _assert_admission_refused(tmp, cfg, routes, alt, _indexes(alt)[0].parent / "_files")
+
+
+def _assert_admission_refused(tmp, cfg, routes, out, other):
+    W = _w()
+    volume = W._local_volume
+    project = tmp / "p"
+    before = _bundle(project / ".aurora"), _bundle(out)
+    checked = []
+
+    def foreign(path):
+        if Path(path) == other.resolve():
+            checked.append(path)
+            return "synthetic other mount"
+        return volume(path)
+
+    kwargs = {"side_effect": AssertionError("read or write local key before admission")}
+    with patch.object(W, "_local_volume", foreign), patch.object(W, "load_query_key", **kwargs):
+        rc, _, text = _run(tmp, cfg, routes, argv=("--apply", "--out", str(out)))
+    assert rc == 2 and checked and "атомарную замену" in text, (checked, text)
+    assert (_bundle(project / ".aurora"), _bundle(out)) == before
+
+
+@test
+def test_web_symlink_refuses_files_parent_before_admission(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    original = folder / "_files"
+    outside = tmp / "untouched"
+    original.rename(outside)
+    try:
+        original.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            raise SkipTest("Windows без права SeCreateSymbolicLinkPrivilege") from exc
+        raise
+    before = _bundle(outside), _bundle(tmp / "p/.aurora"), (folder / "index.md").read_bytes()
+    with patch.object(W, "load_query_key", side_effect=AssertionError("key before admission")):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links()})
+    assert rc == 2 and "symlink/junction/reparse" in text, text
+    assert before == (_bundle(outside), _bundle(tmp / "p/.aurora"), (folder / "index.md").read_bytes())
+
+
+@test
+def test_web_symlink_rechecks_created_files_parent_before_replace(tmp):
+    W = _w()
+    seed = "https://site.example/"
+    real_mkdir, calls = os.mkdir, []
+    outside = tmp / "outside"
+    outside.mkdir()
+
+    def substitute(path, *args, **kwargs):
+        if Path(path).name == "_files":
+            calls.append(path)
+            if kwargs.get("dir_fd") is not None:
+                os.symlink(outside, path, target_is_directory=True, dir_fd=kwargs["dir_fd"])
+            else:
+                Path(path).symlink_to(outside, target_is_directory=True)
+        else:
+            real_mkdir(path, *args, **kwargs)
+
+    mkdir = W._PublicationArea._win_mkdir
+
+    def win_substitute(area, path, parent, fd, private):
+        if Path(path).name != '_files':
+            return mkdir(area, path, parent, fd, private)
+        calls.append(path)
+        Path(path).symlink_to(outside, target_is_directory=True)
+
+    if os.name == "nt":
+        probe = tmp / "symlink-probe"
+        try:
+            probe.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                raise SkipTest("Windows без права SeCreateSymbolicLinkPrivilege") from exc
+            raise
+        probe.unlink()
+        fault = patch.object(W._PublicationArea, '_win_mkdir', win_substitute)
+    else:
+        fault = patch.object(W.os, "mkdir", substitute)
+    with fault:
+        routes = {seed: _page_links("/a.jpg"), seed + "a.jpg": b"never escapes"}
+        rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 2 and len(calls) == 1 and "symlink/junction/reparse" in text, text
+    assert not list(outside.iterdir()), text
+    indexes = _indexes(out)
+    assert all(W.web_page_blocked(str(index)) and b"status: incomplete" in index.read_bytes()
+               for index in indexes), (indexes, text)
+    assert not list(out.rglob("*.part"))
+
+
+@test
+def test_web_disk_unconfirmed_header_rollback_blocks_all_readers(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    index = folder / "index.md"
+    root = folder.parent
+    before = index.read_bytes()
+    log = (root / "update_log.md").read_bytes()
+    local = _bundle(tmp / "p/.aurora")
+    faults = []
+
+    def interrupt_and_refuse(replace, src, dst):
+        name = Path(src).name
+        if name == "complete.md":
+            replace(src, dst)
+            faults.append("complete")
+            raise KeyboardInterrupt()
+        if name.startswith("undo-install-"):
+            faults.append("undo")
+            raise PermissionError("synthetic failing undo-header replace")
+        return replace(src, dst)
+
+    routes = {seed: _page_links(text="Текст новой страницы для проверки чтения.")}
+    with _on_replace(interrupt_and_refuse):
+        rc, _, text = _run(tmp, cfg, routes)
+    assert rc == 130 and faults == ["complete", "undo"], (faults, text)
+    assert index.read_bytes() != before and b"status: complete" in index.read_bytes()
+    assert W.web_page_blocked(str(index))
+    assert (root / "update_log.md").read_bytes() == log
+    build_plan = importlib.import_module("build_plan")
+    kb_trust = importlib.import_module("kb_trust")
+    audit = importlib.import_module("sync_audit")
+    assert not build_plan.is_source_file(str(index))
+    assert kb_trust.declared_trust(str(index)) is False
+    pages, blocked, _ = audit._site_inventory(str(root), "update_log.md")
+    assert not pages and blocked == {folder.name}
+    _assert_public_recovery(tmp, cfg, routes, index)
+    stage = tmp / "p/.aurora/state/web-stage"
+    assert list(stage.rglob("backup-*")) and not list(stage.rglob("*.part"))
+    assert not list(root.rglob("*.part"))
+    after = _bundle(tmp / "p/.aurora")
+    assert {k: v for k, v in after.items() if "web-stage" not in k.parts} == local
+    retry, _, msg = _run(tmp, cfg, routes)
+    assert retry == 2 and "требуется восстановление резерва" in msg, msg
+    assert _bundle(tmp / "p/.aurora") == after
+
+
+@test
+def test_web_symlink_refuses_parent_swap_before_marker(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    old, outside = tmp / "old-page", tmp / "outside"
+    outside.mkdir()
+    try:
+        (tmp / "probe").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            raise SkipTest("Windows без права SeCreateSymbolicLinkPrivilege") from exc
+        raise
+    before = _bundle(folder)
+    link_marker, calls = W._PublicationArea.link_marker, []
+
+    def substitute(area, token, marker):
+        calls.append(marker)
+        folder.rename(old)
+        folder.symlink_to(outside, target_is_directory=True)
+        return link_marker(area, token, marker)
+
+    with patch.object(W._PublicationArea, "link_marker", substitute):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links("/new.jpg"), seed + "new.jpg": b"new"})
+    assert rc == 2 and len(calls) == 1 and not list(outside.iterdir()), text
+    assert _bundle(old) == before, "foreign mirror or previously published bytes changed"
+
+
+@test
+def test_web_symlink_parent_swap_after_pin_refuses_before_mutation(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX syscall fixture; Windows handle fixtures exercise the equivalent separately')
+    W = _w()
+    for operation in ("replace", "unlink", "link"):
+        case = tmp / operation
+        case.mkdir()
+        root, alien = case / "mirror", case / "alien"
+        root.mkdir()
+        alien.mkdir()
+        parent = root / "page"
+        parent.mkdir()
+        leaf = W.WEB_PUBLICATION_PENDING if operation == "link" else "target"
+        path = parent / leaf
+        if operation != "link":
+            path.write_bytes(b"old")
+        (alien / "target").write_bytes(b"foreign")
+        before = _bundle(alien)
+        with _in_project(case):
+            area = W._PublicationArea(str(root))
+            area.admit()
+            source = Path(area.workdir()) / "source"
+            source.write_bytes(b"new")
+            verify = W._PublicationArea._posix_verify
+            moved = root / "displaced"
+            calls = []
+
+            def swap(area, expected, fd):
+                if expected == str(parent):
+                    calls.append(W._posix_fd_path(fd))
+                    parent.rename(moved)
+                    parent.symlink_to(alien, target_is_directory=True)
+                    assert W._posix_fd_path(fd) == str(moved)
+                return verify(area, expected, fd)
+
+            with W._PageStage(area, W._DiskUsage(), {None: 0}):
+                area.check(str(parent))  # already cached before the parent moves
+                with patch.object(W._PublicationArea, '_posix_verify', swap), \
+                        patch.object(os, operation, side_effect=AssertionError('mutation before path check')):
+                    try:
+                        if operation == "unlink":
+                            area.unlink(str(path))
+                        elif operation == "link":
+                            area.link_marker(str(source), str(path))
+                        else:
+                            area.replace(str(source), str(path))
+                    except W._MovedPublicationDirectory:
+                        pass
+                    else:
+                        raise AssertionError('moved directory was accepted')
+            assert calls == [str(parent)], calls
+            assert _bundle(alien) == before, operation
+            relocated = moved / leaf
+            if operation == "link":
+                assert not relocated.exists(), calls
+            else:
+                assert relocated.read_bytes() == b"old", calls
+            assert source.read_bytes() == b'new'
+
+
+def _assert_public_recovery(tmp, cfg, routes, index):
+    W = _w()
+    proj = tmp / "p"
+    (proj / "AuroraKnowledgeDB").mkdir()
+    connector = proj / ".aurora/connectors/web.json"
+    connector.parent.mkdir()
+    connector.write_text(json.dumps({"id": "web", "kind": "site", "role": "artifacts",
+                                     "mirror": {"default_path": "Sources/Web"},
+                                     "run": {"command": "sync:web", "script": "web_export.py"}}))
+    cfg += "\nsources:\n  - id: Web\n    module: web\n    path: Sources/Web\n"
+    common = importlib.import_module("aurora_common")
+    audit = importlib.import_module("sync_audit")
+    trust = importlib.import_module("kb_trust")
+    plan = importlib.import_module("build_plan")
+    real_head = common.file_head
+
+    def no_head(path, *args, **kwargs):
+        assert Path(path).resolve() != index.resolve(), "blocked header was opened"
+        return real_head(path, *args, **kwargs)
+
+    with patch.object(common, "file_head", no_head), patch.object(audit, "file_head", no_head), \
+            patch.object(trust, "file_head", no_head), patch.object(W, "file_head", no_head):
+        tree = W.SiteMirror(str(index.parent.parent)).load_tree()
+        assert all(row["status"] == "incomplete" and not row["trusted"] for row in tree.values()), tree
+        diag_rc, _, diag = _run(tmp, cfg, routes, argv=("--diagnose-tree",))
+        assert diag_rc == 2 and W.WEB_RECOVERY_REQUIRED in diag and "status=complete" not in diag, diag
+        foreign = tmp / "foreign"
+        foreign.mkdir()
+        assert _run(tmp, cfg, routes, argv=("--diagnose-tree", "--out", str(foreign)))[0] == 0
+        assert not list(foreign.iterdir())
+        with _in_project(proj):
+            for module, args, expected in ((audit, ["--json"], 1), (audit, ["--drift"], 2),
+                                           (plan, ["--status"], 2), (plan, ["--slice", str(index)], 2),
+                                           (trust, [], 2)):
+                buf = io.StringIO()
+                with patch.object(sys, "argv", [module.__name__, *args]), \
+                        contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    rc = module.main()
+                output = buf.getvalue()
+                assert rc == expected and W.WEB_RECOVERY_REQUIRED in output, (module.__name__, rc, output)
+                if args == ["--json"]:
+                    data = json.loads(output)
+                    assert data["problems"] > 0 and data["mirrors"]["Web"]["status"] == "recovery-required", data
+                    assert "pages" not in data["mirrors"]["Web"], data
+    connector.unlink()
+    (proj / "aurora.config.yaml").write_text(cfg.split("\nsources:", 1)[0], encoding="utf-8")
+
+
+@test
+def test_web_disk_plan_slice_checks_target_without_scanning_mirror(tmp):
+    W = _w()
+    plan = importlib.import_module("build_plan")
+    (tmp / "AuroraKnowledgeDB").mkdir()
+    note = tmp / "note.md"
+    note.write_text("# Local source\n\n## Section\n\nUseful local text.\n", encoding="utf-8")
+    mirror = tmp / "Sources/Web"
+    blocked = mirror / "blocked/index.md"
+    blocked.parent.mkdir(parents=True)
+    blocked.write_text("# Must not open this page\n", encoding="utf-8")
+    (blocked.parent / W.WEB_PUBLICATION_PENDING).touch()
+    for i in range(128):
+        (mirror / f"page-{i}").mkdir()
+    scandir, reads = os.scandir, []
+
+    def watch(path):
+        if not isinstance(path, int) and str(Path(path).resolve()).startswith(str(mirror.resolve())):
+            reads.append(path)
+        return scandir(path)
+
+    with _in_project(tmp), patch.object(os, "scandir", watch):
+        for target, want in ((note, 0), (blocked, 2)):
+            buf = io.StringIO()
+            with patch.object(sys, "argv", ["build_plan.py", "--slice", str(target)]), \
+                    contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = plan.main()
+            assert rc == want and (W.WEB_RECOVERY_REQUIRED if want else "Раскадровка") in buf.getvalue(), buf.getvalue()
+    assert not reads, reads
+
+
+@test
+def test_web_disk_panel_renders_recovery_without_green_counts(tmp):
+    node = shutil.which("node")
+    if not node:
+        raise SkipTest("node is required for offline mirrors render")
+    module = KIT / "cockpit/modules/mirrors"
+    view = tmp / "mirrors.mjs"
+    view.write_bytes((module / "view.js").read_bytes())
+    langs = {lang: json.loads((module / f"i18n/{lang}.json").read_text(encoding="utf-8")) for lang in ("en", "ru")}
+    script = f"import {{refresh}} from {json.dumps(view.as_uri())};\nconst langs = {json.dumps(langs)};\n" + '''
+const inst = {id:"Web", module:"web", kind:"site", path:"Sources/Web"};
+for (const [lang, catalog] of Object.entries(langs)) {
+  const nodes = [];
+  const ctx = {
+    t: key => catalog[key] || key,
+    el: (tag, attrs, ...children) => ({tag, attrs, children}),
+    $: () => ({append: (...items) => nodes.push(...items)}),
+    ui: {has: () => true}, project: {has_env: true}, state: {commands: []},
+    health: {mirrors: {Web: {status:"recovery-required", reason:"blocked", site:{missing:0}}},
+             sources:{instances:[inst], installed:[]}}
+  };
+  await refresh(ctx);
+  const text = JSON.stringify(nodes);
+  const expected = catalog["mirrors.recovery_required"];
+  if (!expected || !text.includes(expected) || /MISSING|ORPHAN|undefined/.test(text))
+    throw Error(lang + " " + text);
+}
+'''
+    cp = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+    assert cp.returncode == 0, cp.stderr
+
+
+def _disk_three_applies(tmp, *, fallback):
+    W = _w()
+    seed = "https://site.example/"
+    cfg = _cfg(1, 1, extra=("      max_disk_mb: 1\n  max_disk_mb: 0\n" if fallback else
+                            "      max_disk_mb: 0\n  max_disk_mb: 1\n"))
+    project = tmp / "p"
+    mirror = project / "Sources/Web"
+    private = project / ".aurora/state/web-stage"
+    peak, copies = [], []
+    write = W._PageStage._write
+
+    def measure():
+        inodes = {}
+        for folder in (mirror, private):
+            for path in folder.rglob("*"):
+                if path.is_file():
+                    info = path.stat()
+                    inodes.setdefault((info.st_dev, info.st_ino or path), info.st_size)
+        peak.append(sum(inodes.values()))
+
+    def observe_replace(replace, src, dst):
+        result = replace(src, dst)
+        measure()
+        return result
+
+    def observe_write(*args, **kwargs):
+        result = write(*args, **kwargs)
+        measure()
+        return result
+
+    def maybe_copy(link, src, dst):
+        if fallback and Path(dst).name.startswith(("asset-", "shared-asset-")):
+            copies.append(dst)
+            raise OSError(errno.EPERM, "synthetic unavailable hardlink")
+        return link(src, dst)
+
+    with _on_replace(observe_replace), patch.object(W._PageStage, "_write", observe_write), \
+            _on_link(maybe_copy):
+        for i in range(3):
+            asset = f"asset-{i}.jpg"
+            routes = {seed: _page_links("/" + asset, "/child"),
+                      seed + "child": _page_links("/" + asset),
+                      seed + asset: bytes([i]) * (300_000 if fallback else 380_000)}
+            before = {p: p.read_bytes() for p in _indexes(mirror)}
+            rc, out, text = _run(tmp, cfg, routes)
+            assert rc == 0, text
+            assert ("Stop: disk-budget" in text) == (i >= (1 if fallback else 2)), text
+            assert not list(private.iterdir()) and not list(out.rglob("*.part"))
+            if i == 2:
+                assert {p: p.read_bytes() for p in _indexes(mirror)} == before
+    assert peak and max(peak) <= 1024**2, max(peak)
+    assert bool(copies) == fallback
+    assert any(path.read_bytes() == bytes(300_000 if fallback else 380_000)
+               for path in mirror.rglob("*.jpg")), "old bytes were deleted rather than inventoried"
+
+
+@test
+def test_web_disk_three_applies_account_orphans_with_hardlinks(tmp):
+    _disk_three_applies(tmp, fallback=False)
+
+
+@test
+def test_web_disk_three_applies_account_orphans_with_copy_fallback(tmp):
+    _disk_three_applies(tmp, fallback=True)
+
+
+@test
+def test_web_fuses_request_stop_during_second_attachment_preserves_bundle(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    assets = ("first.jpg", "second.jpg", "third.jpg")
+    routes = {seed: _page_links(*(f"/{asset}" for asset in assets)),
+              **{seed + asset: asset.encode() for asset in assets}}
+    before = _bundle(folder)
+    original = W._call_get
+    observed = []
+
+    def observe(url, *args, **kwargs):
+        if url.endswith(".jpg"):
+            observed.append(url)
+        return original(url, *args, **kwargs)
+
+    limited = _cfg(0, 0, extra="  max_requests: 3\n")
+    with patch.object(W, "_call_get", observe):
+        rc, out, text = _run(tmp, limited, routes)
+    assert rc == 0 and text.count("Stop: run-requests") == 1, text
+    assert observed == [seed + assets[0]] and _bundle(folder) == before, observed
+    assert not list(out.rglob("*.part"))
+    rc, _, text = _run(tmp, cfg, routes)
+    assert rc == 0 and len(json.loads((folder / "_files/manifest.json").read_text())["assets"]) == 3, text
 
 
 @test
@@ -238,3 +1477,1253 @@ def test_web_foreign_and_read_paths(tmp: Path):
     foreign.write_text("не трогать", encoding="utf-8")
     rc2, _out, text2 = _run(tmp, _cfg(1, 1), routes, argv=("--apply", "--prune"))
     assert rc2 == 1 and "FOREIGN" in text2 and foreign.exists(), text2
+
+
+@test
+def test_web_disk_windows_api_missing_refuses_before_mutation(tmp):
+    W = _w()
+    with patch.object(W, '_windows_publication_api', side_effect=OSError('WinAPI missing')), \
+            patch.object(W.Lock, 'acquire', side_effect=AssertionError('lock before WinAPI admission')):
+        rc, out, text = _run(tmp, _cfg(0, 0), {'https://site.example/': _page_links()})
+    assert rc == 2 and 'WinAPI missing' in text and not out.exists(), text
+    assert not (tmp / 'p/.aurora/state').exists(), text
+
+
+class _WinDLL:
+    """Injectable ABI test double; its OS backing is only for running the real Apply."""
+
+    def __init__(self):
+        import ctypes as C
+        import web_winfs as F
+
+        self.c, self.f = C, F
+        self.handles, self.descriptors, self.calls, self.pending = {}, {}, [], {}
+        self.directory_shares = {}
+        self.sid = 'S-1-5-21-1-2-3-1001'
+        self.acl = f'O:{self.sid}D:P(A;OICI;FA;;;{self.sid})'
+        self.fail, self.on_call, self.error = None, None, 5
+
+    def __getattr__(self, name):
+        def call(*args):
+            return getattr(self, '_' + name)(*args)
+        if name.startswith('_'):
+            raise AttributeError(name)
+        return call
+
+    def api(self):
+        return self.f.WinFS(self, self, self, last_error=lambda: self.error,
+                             adopt=self.adopt, from_fd=lambda fd: fd, sid=lambda: self.sid)
+
+    def log(self, name, *args):
+        self.calls.append((name, *args))
+        if self.on_call:
+            self.on_call(name, *args)
+
+    def adopt(self, fd, _flags):
+        self.handles.pop(fd)
+        return fd
+
+    def _CreateFileW(self, path, access, share, security, mode, flags, template):
+        self.log('directory', path, access, flags, share)
+        assert security is None and template is None and mode == 3
+        assert flags == 0x02200000
+        if self.fail == 'directory':
+            return self.f.HANDLE(-1).value
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if access & self.f.DELETE and self._delete_denied(os.fstat(fd)):
+            os.close(fd)
+            self.error = 32
+            return self.f.HANDLE(-1).value
+        self.handles[fd] = None
+        self.directory_shares[fd] = share
+        return fd
+
+    def _delete_denied(self, info):
+        return any(not share & 4 and os.path.samestat(info, os.fstat(fd))
+                   for fd, share in self.directory_shares.items())
+
+    def move_directory(self, parent, moved):
+        if self._delete_denied(parent.stat()):
+            raise PermissionError(errno.EACCES, 'ERROR_SHARING_VIOLATION', str(parent))
+        parent.rename(moved)
+
+    def _GetFileInformationByHandleEx(self, fd, kind, dest, size):
+        import stat
+        import struct
+        info = os.fstat(fd)
+        if kind == 18:
+            self.log('identity', fd)
+            if self.fail == 'identity':
+                return 0
+            data = struct.pack('<QQQ', info.st_dev, info.st_ino, self.fail == 'different-id')
+        elif kind == 9:
+            data = struct.pack('<II', 0x10 if stat.S_ISDIR(info.st_mode) else 0x80, 0)
+        else:
+            assert kind == 0
+            data = struct.pack('<qqqqQ', 0, 0, 0, info.st_ctime_ns, 0)
+        assert len(data) == size
+        self.c.memmove(dest, data, size)
+        return 1
+
+    def _GetVolumeInformationByHandleW(self, fd, _name, _n, _serial, _maximum, flags, _fs, _s):
+        self.log('volume', fd)
+        flags._obj.value = 0 if self.fail == 'volume' else 0x00400408
+        return 1
+
+    def _NtQueryVolumeInformationFile(self, fd, _io, dest, size, info_class):
+        self.log('device', fd)
+        assert size == 8 and info_class == 4
+        dest._obj[1] = 0x10 if self.fail == 'remote' else 0
+        return 0
+
+    def _ConvertStringSecurityDescriptorToSecurityDescriptorW(self, text, version, dest, _size):
+        self.log('make-dacl', text)
+        assert version == 1 and text == self.acl
+        dest._obj.value = 10001
+        return 1
+
+    def _GetSecurityInfo(self, fd, kind, flags, _owner, _group, _dacl, _sacl, dest):
+        self.log('read-dacl', fd)
+        assert kind == 1 and flags == 5
+        dest._obj.value = 10002
+        return 0
+
+    def _ConvertSecurityDescriptorToStringSecurityDescriptorW(self, _descriptor, version, flags, dest, _size):
+        assert version == 1 and flags == 5
+        buf = self.c.create_unicode_buffer(self.acl if self.fail != 'dacl' else 'D:(A;;FA;;;WD)')
+        self.descriptors[self.c.addressof(buf)] = buf
+        self.c.cast(dest, self.c.POINTER(self.f.HANDLE))[0] = self.c.addressof(buf)
+        return 1
+
+    def _LocalFree(self, ptr):
+        self.descriptors.pop(ptr.value, None)
+        return None
+
+    def _CloseHandle(self, fd):
+        if fd in self.pending:
+            parent, name, is_dir = self.pending.pop(fd)
+            (os.rmdir if is_dir else os.unlink)(name, dir_fd=parent)
+        self.handles.pop(fd)
+        self.directory_shares.pop(fd, None)
+        os.close(fd)
+        return 1
+
+    def _NtCreateFile(self, out, access, obj, _io, _size, attrs, _share, disp, options, _ea, _ea_size):
+        oa = obj._obj
+        name = self.c.string_at(oa.name.contents.buffer, oa.name.contents.length).decode('utf-16-le')
+        is_dir, create = bool(options & 1), disp == 2
+        self.log('open-at', oa.root, name, create, is_dir, bool(oa.security))
+        assert oa.root in self.handles and oa.attributes == 0x40 and options & 0x200020 == 0x200020
+        assert not is_dir or not _share & 4
+        assert disp in (1, 2) and attrs == (0 if is_dir else 0x80)
+        assert not any(x in name for x in '/\\:')
+        if self.fail == 'create' and create:
+            return -5
+        try:
+            if is_dir and create:
+                os.mkdir(name, 0o700, dir_fd=oa.root)
+            flags = os.O_RDONLY | os.O_NOFOLLOW
+            if is_dir:
+                flags |= os.O_DIRECTORY
+            elif create:
+                flags |= os.O_CREAT | os.O_EXCL | os.O_WRONLY
+            fd = os.open(name, flags, 0o600, dir_fd=oa.root)
+        except FileNotFoundError:
+            return -2
+        except FileExistsError:
+            return -183
+        self.handles[fd] = oa.root, name, is_dir
+        if is_dir:
+            self.directory_shares[fd] = _share
+        out._obj.value = fd
+        self.log('opened-at', fd, name, create, is_dir)
+        return 0
+
+    def _RtlNtStatusToDosError(self, status):
+        return -status
+
+    def _destination(self, data, size):
+        obj = self.f._NameInfo.from_buffer(data)
+        assert size == len(data) and obj.root in self.handles
+        name = self.c.string_at(self.c.addressof(data) + self.f._NameInfo.name.offset,
+                                 obj.length).decode('utf-16-le')
+        assert not any(x in name for x in '/\\:')
+        return obj.flags, obj.root, name
+
+    def _SetFileInformationByHandle(self, fd, kind, data, size):
+        parent, old, is_dir = self.handles[fd]
+        if kind == 4:
+            self.log('dispose', fd, parent, old)
+            assert size == 1 and data._obj.value == 1
+            if self.fail == 'dispose':
+                return 0
+            if is_dir and os.listdir(fd):
+                self.error = 145
+                return 0
+            self.pending[fd] = parent, old, is_dir
+        else:
+            assert kind == 22
+            flags, root, name = self._destination(data, size)
+            self.log('rename', fd, root, name, flags)
+            if self.fail == 'rename':
+                return 0
+            os.rename(old, name, src_dir_fd=parent, dst_dir_fd=root)
+        return 1
+
+    def _NtSetInformationFile(self, fd, _io, data, size, kind):
+        assert kind == 11
+        parent, old, _ = self.handles[fd]
+        flags, root, name = self._destination(data, size)
+        self.log('hardlink', fd, root, name, flags)
+        os.link(old, name, src_dir_fd=parent, dst_dir_fd=root, follow_symlinks=False)
+        return 0
+
+    def _NtQueryDirectoryFile(self, fd, _event, _apc, _context, io, data, size, kind, single, name, restart):
+        import struct
+        assert kind == 12 and not single and not name and size == len(data)
+        if not restart:
+            return -2147483642
+        names = ['.', '..', *os.listdir(fd)]
+        records = []
+        for n in names:
+            raw = n.encode('utf-16-le')
+            stride = (len(raw) + 15) & ~3
+            records.append(struct.pack('<III', stride if n != names[-1] else 0, 0, len(raw))
+                           + raw + bytes(stride - 12 - len(raw)))
+        records = b''.join(records)
+        self.c.memmove(data, records, len(records))
+        io._obj.information = len(records)
+        return 0
+
+
+def _windows_fake():
+    _w()
+    if os.name == 'nt':
+        raise SkipTest('ABI double uses POSIX dir_fd; real Windows Apply is tested separately')
+    return _WinDLL()
+
+
+@test
+def test_web_disk_windows_apply_uses_relative_winapi_and_preserves_previous_on_failure(tmp):
+    W, dll = _w(), _windows_fake()
+    url = 'https://site.example/'
+    routes = {url: _page_links('/old.jpg'), url + 'old.jpg': b'old bytes'}
+    with patch.object(W, '_windows_publication_api', dll.api), patch.object(W, '_windows_user_sid', lambda: dll.sid):
+        rc, out, text = _run(tmp, _cfg(0, 0), routes)
+        assert rc == 0 and len(_indexes(out)) == 1, text
+        assert not dll.handles, dll.handles
+        assert not (tmp / 'p/.aurora/state/web-sync.lock').exists()
+        for i, event in enumerate(dll.calls):
+            op = event[0]
+            if op == 'directory':
+                assert event[2] & dll.f.DELETE and event[3:] == (0x02200000, 3)
+            elif op == 'rename':
+                assert event[4] == 3 and dll.calls[i - 1] == ('identity', event[2])
+                assert ('identity', event[2]) in dll.calls[i + 1:i + 5]
+            elif op == 'open-at' and event[3]:
+                assert any(e == ('identity', event[1]) for e in dll.calls[max(0, i - 3):i])
+                assert event[4] or event[5]  # Protected descriptor before creating a writable file.
+        assert {'rename', 'dispose', 'hardlink', 'read-dacl', 'volume'} <= {e[0] for e in dll.calls}
+        old = _bundle(out)
+        updates = {url: _page_links('/new.jpg'), url + 'new.jpg': b'new bytes'}
+        hits = []
+
+        def fail_once(op, *args):
+            if op == 'rename' and args[2] == 'manifest.json' and not hits:
+                hits.append(args)
+                dll.fail = 'rename'
+            else:
+                dll.fail = None
+
+        dll.on_call = fail_once
+        rc, _, text = _run(tmp, _cfg(0, 0), updates)
+        assert rc == 2 and len(hits) == 1 and 'FileRenameInfoEx' in text, text
+        assert _bundle(out) == old and not dll.handles
+        assert not list((tmp / 'p/.aurora/state/web-stage').iterdir())
+        dll.on_call = None
+        rc, _, text = _run(tmp, _cfg(0, 0), updates)
+        assert rc == 0 and b'new bytes' in _bundle(out).values(), text
+
+
+@test
+def test_web_disk_windows_api_preflight_failures_never_mutate(tmp):
+    W = _w()
+    for failure in ('directory', 'identity', 'volume', 'dacl', 'remote'):
+        dll = _windows_fake()
+        case = tmp / failure
+        project = case / 'p'
+        if failure == 'dacl':
+            (project / '.aurora/state/web-stage').mkdir(parents=True)
+        dll.fail = failure
+        with patch.object(W, '_windows_publication_api', dll.api), patch.object(W, '_windows_user_sid', lambda: dll.sid), \
+                patch.object(W.Lock, 'acquire', side_effect=AssertionError('lock before failed preflight')):
+            rc, out, text = _run(case, _cfg(0, 0), {'https://site.example/': _page_links()})
+        assert rc == 2 and not out.exists() and not dll.handles, text
+        assert not any(e[0] in ('open-at', 'rename', 'dispose', 'hardlink') for e in dll.calls), dll.calls
+
+
+@test
+def test_web_disk_windows_apply_native_or_dll_double(tmp):
+    W = _w()
+    cfg = _cfg(1, 2)
+    seed = 'https://site.example/'
+    routes = {seed: (_page_links('/a', '/b'), 'root'), seed + 'a': (_page_links('/same.jpg'), 'a'),
+              seed + 'b': (_page_links('/same.jpg'), 'b'), seed + 'same.jpg': b'binary\x00\r\n\x1a'}
+    with contextlib.ExitStack() as stack:
+        if os.name != 'nt':
+            dll = _windows_fake()
+            stack.enter_context(patch.object(W, '_windows_publication_api', dll.api))
+            stack.enter_context(patch.object(W, '_windows_user_sid', lambda: dll.sid))
+        rc, out, text = _run(tmp, cfg, routes)
+        assert rc == 0 and len(_indexes(out)) == 3, text
+        root_manifest = json.loads((out / '_files/manifest.json').read_text(encoding='utf-8'))
+        shared, = root_manifest['assets']
+        assert (out / '_files' / shared).read_bytes() == routes[seed + 'same.jpg']
+        assert list(out.rglob('*.jpg')) == [out / '_files' / shared], text
+        before = {path: data for path, data in _bundle(out).items() if path.name != 'update_log.md'}
+        rc, _, text = _run(tmp, cfg, routes)
+        assert rc == 0 and 'ошибок: 0' in text, text
+        assert {path: data for path, data in _bundle(out).items() if path.name != 'update_log.md'} == before
+        assert not list((tmp / 'p/.aurora/state/web-stage').iterdir())
+        assert not list(out.rglob(W.WEB_PUBLICATION_PENDING)) and not list(out.rglob('*.part'))
+        assert not (tmp / 'p/.aurora/state/web-sync.lock').exists()
+
+
+@test
+def test_web_disk_windows_create_and_dispose_failure_never_fall_back(tmp):
+    W, dll = _w(), _windows_fake()
+    seed = 'https://site.example/'
+    with _in_project(tmp), patch.object(W, '_windows_publication_api', dll.api), \
+            patch.object(W, '_windows_user_sid', lambda: dll.sid):
+        folder = tmp / 'mirror'
+        folder.mkdir()
+        area = W._PublicationArea(str(folder))
+        target = str(folder / 'target')
+        dll.fail = 'create'
+        try:
+            area.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        except dll.f.WinFSError as exc:
+            assert 'NtCreateFile' in str(exc)
+        else:
+            raise AssertionError('create failure ignored')
+        assert not Path(target).exists() and not dll.handles
+        dll.fail = 'dispose'
+        Path(target).write_bytes(b'original')
+        try:
+            area.unlink(target)
+        except dll.f.WinFSError as exc:
+            assert 'FileDispositionInfo' in str(exc)
+        else:
+            raise AssertionError('dispose failure ignored')
+        assert Path(target).read_bytes() == b'original' and not dll.handles
+    dll.fail = 'create'
+    with patch.object(W, '_windows_publication_api', dll.api), patch.object(W, '_windows_user_sid', lambda: dll.sid):
+        rc, out, text = _run(tmp, _cfg(0, 0), {seed: _page_links()})
+    assert rc == 2 and 'NtCreateFile' in text and not out.exists() and not dll.handles, text
+
+
+@test
+def test_web_disk_windows_directory_share_blocks_swap_before_rename(tmp):
+    W, dll = _w(), _windows_fake()
+    mirror, foreign = tmp / 'mirror', tmp / 'foreign'
+    parent, moved = mirror / 'parent', mirror / 'moved'
+    parent.mkdir(parents=True)
+    foreign.mkdir()
+    (foreign / 'dst').write_bytes(b'foreign')
+    (parent / 'dst').write_bytes(b'old')
+    source = mirror / 'src'
+    source.write_bytes(b'new')
+
+    denied = []
+
+    def swap(op, *_args):
+        if op == 'rename':
+            try:
+                dll.move_directory(parent, moved)
+            except PermissionError as exc:
+                denied.append(str(exc))
+                assert (parent / 'dst').read_bytes() == b'old'
+            else:
+                raise AssertionError('directory can be moved with a publication handle open')
+
+    with _in_project(tmp), patch.object(W, '_windows_publication_api', dll.api), \
+            patch.object(W, '_windows_user_sid', lambda: dll.sid):
+        area = W._PublicationArea(str(mirror))
+        dll.on_call = swap
+        area.replace(str(source), str(parent / 'dst'))
+        dll.on_call = None
+        (parent / 'same-dir-source').write_bytes(b'same dir')
+        area.replace(str(parent / 'same-dir-source'), str(parent / 'same-dir-target'))
+        assert (parent / 'same-dir-target').read_bytes() == b'same dir'
+    assert len(denied) == 1 and 'ERROR_SHARING_VIOLATION' in denied[0]
+    assert not moved.exists() and (parent / 'dst').read_bytes() == b'new'
+    assert (foreign / 'dst').read_bytes() == b'foreign' and not dll.handles
+
+
+@test
+def test_web_disk_windows_mismatched_file_id_blocks_relative_create(tmp):
+    W, dll = _w(), _windows_fake()
+    mirror = tmp / 'mirror'
+    mirror.mkdir()
+    path = mirror / 'new'
+    with _in_project(tmp), patch.object(W, '_windows_publication_api', dll.api), \
+            patch.object(W, '_windows_user_sid', lambda: dll.sid):
+        area = W._PublicationArea(str(mirror))
+        queries = []
+
+        def change_id(op, *_args):
+            if op == 'identity':
+                queries.append(op)
+                if len(queries) == 2:
+                    dll.fail = 'different-id'
+
+        dll.on_call = change_id
+        try:
+            area.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_EXCL)
+        except W._UnsafePublicationPath as exc:
+            assert 'file ID' in str(exc)
+        else:
+            raise AssertionError('mismatched identity accepted')
+    assert len(queries) == 2 and not path.exists() and not dll.handles
+    assert not any(event[0] == 'open-at' for event in dll.calls)
+
+
+@test
+def test_web_disk_windows_posix_rename_keeps_open_reader_and_replaces_name(tmp):
+    W = _w()
+    mirror = tmp / 'mirror'
+    mirror.mkdir()
+    dst = mirror / 'замена-𐐷.md'
+    dst.write_bytes(b'old')
+    with _in_project(tmp), contextlib.ExitStack() as stack:
+        if os.name != 'nt':
+            dll = _windows_fake()
+            stack.enter_context(patch.object(W, '_windows_publication_api', dll.api))
+            stack.enter_context(patch.object(W, '_windows_user_sid', lambda: dll.sid))
+        area = W._PublicationArea(str(mirror))
+        source = Path(area.workdir()) / 'new'
+        with os.fdopen(area.open(str(source), os.O_CREAT | os.O_WRONLY | os.O_EXCL), 'wb') as fout:
+            fout.write(b'new')
+        with area.read(str(dst), binary=True) as reader:
+            area.replace(str(source), str(dst))
+            assert reader.read() == b'old' and dst.read_bytes() == b'new'
+        area.close()
+    assert not source.exists()
+
+
+@test
+def test_web_disk_windows_sigint_inside_nt_create_leaves_no_handle_or_directory(tmp):
+    W = _w()
+    for prefix in ('run-', 'transaction-'):
+        dll = _windows_fake()
+        case, hits = tmp / prefix, []
+
+        def interrupt(op, *args):
+            if op == 'opened-at' and args[1].startswith(prefix) and args[2:] == (True, True):
+                hits.append(args[0])  # HANDLE already filled, NtCreateFile has not returned to Python.
+                raise KeyboardInterrupt()
+
+        cfg, routes = _cfg(0, 0), {'https://site.example/': _page_links()}
+        dll.on_call = interrupt
+        with patch.object(W, '_windows_publication_api', dll.api), patch.object(W, '_windows_user_sid', lambda: dll.sid):
+            rc, _, text = _run(case, cfg, routes)
+            stage = case / 'p/.aurora/state/web-stage'
+            assert rc == 130 and len(hits) == 1 and not dll.handles and not dll.directory_shares, text
+            assert not list(stage.iterdir()), list(stage.iterdir())
+            dll.on_call = None
+            rc, out, text = _run(case, cfg, routes)
+            assert rc == 0 and len(_indexes(out)) == 1 and not dll.handles and not list(stage.iterdir()), text
+
+
+@test
+def test_web_disk_windows_busy_preflight_does_not_open_or_scan_pages(tmp):
+    W, dll = _w(), _windows_fake()
+    proj = tmp / 'p'
+    state = proj / '.aurora/state'
+    state.mkdir(parents=True)
+    lock = state / 'web-sync.lock'
+    lock.write_bytes(b'business as usual')
+    seed = 'https://site.example/'
+    measured = []
+    with patch.object(W, '_windows_publication_api', dll.api), patch.object(W, '_windows_user_sid', lambda: dll.sid), \
+            patch.object(W._PublicationArea, '_mirror_files', side_effect=AssertionError('inventory before busy')):
+        for n in (0, 128):
+            if n:
+                for i in range(n):
+                    page = proj / 'Sources/Web' / str(i) / '_files'
+                    page.mkdir(parents=True)
+                    (page.parent / 'index.md').write_bytes(b'old')
+            else:
+                (proj / 'Sources/Web').mkdir(parents=True)
+            dll.calls.clear()
+            rc, _, text = _run(tmp, _cfg(0, 0), {seed: _page_links()})
+            assert rc == 2 and 'другой прогон держит' in text and not dll.handles, text
+            dirs = [e[1] for e in dll.calls if e[0] == 'directory']
+            assert not any(str(proj / 'Sources/Web') + os.sep in path for path in dirs), dirs
+            measured.append((len(dirs), sum(e[0] == 'identity' for e in dll.calls)))
+    assert measured == [(8, 16), (8, 16)] and lock.read_bytes() == b'business as usual', measured
+
+
+@test
+def test_web_disk_foreign_recursive_root_manifest_refuses_without_mutation(tmp):
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    out, state = folder.parent, tmp / 'p/.aurora'
+    manifest = out / '_files/manifest.json'
+    manifest.parent.mkdir(exist_ok=True)
+    n = sys.getrecursionlimit() + 100
+    manifest.write_bytes(b'[' * n + b'0' + b']' * n)
+    before = _bundle(out), _bundle(state)
+    with patch.object(W, 'load_query_key', side_effect=AssertionError('preparation before FOREIGN refusal')):
+        rc, _, text = _run(tmp, cfg, {seed: _page_links()})
+    assert rc == 2 and 'FOREIGN' in text and before == (_bundle(out), _bundle(state)), text
+
+
+@test
+def test_web_symlink_posix_prune_does_not_delete_in_moved_or_substitute_directory(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX fd pathname fixture')
+    W = _w()
+    seed, cfg = 'https://site.example/', _cfg(0, 0)
+    routes = {seed: _page_links()}
+    rc, root, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    # This test targets the deletion callback, not the independent FOREIGN gate.
+    manifest = _indexes(root)[0].parent / '_files/manifest.json'
+    manifest.unlink()
+    manifest.parent.rmdir()
+    folder, moved, foreign = root / 'old-docs', tmp / 'moved', tmp / 'foreign'
+    folder.mkdir()
+    foreign.mkdir()
+    leaf = 'promoted.md'
+    (folder / leaf).write_bytes(b'original')
+    (foreign / leaf).write_bytes(b'foreign')
+    hits, verify = [], W._PublicationArea._posix_verify
+
+    def swap(area, parent, fd):
+        if parent == str(folder):
+            hits.append(W._posix_fd_path(fd))
+            folder.rename(moved)
+            folder.symlink_to(foreign, target_is_directory=True)
+        verify(area, parent, fd)
+
+    with patch.object(W.TreeRun, '_prepare_page', return_value=({'content_sha256': 'unchanged'}, {})), \
+            patch.object(W.SiteMirror, 'extra_files', return_value=[f'old-docs/{leaf}']), \
+            patch.object(W, 'is_promoted_document', return_value=True), \
+            patch.object(W._PublicationArea, '_posix_verify', swap):
+        rc, _, text = _run(tmp, cfg, routes, argv=('--apply', '--prune'))
+    assert rc == 2 and hits == [str(folder)] and 'закреплённого каталога' in text, text
+    assert (moved / leaf).read_bytes() == b'original' and (foreign / leaf).read_bytes() == b'foreign'
+
+
+@test
+def test_web_disk_posix_accepts_case_alias_but_not_a_different_directory(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX fd pathname fixture')
+    W = _w()
+    seed, cfg = 'https://site.example/', _cfg(0, 0)
+    out = tmp / 'p/Sources/Web'
+    out.mkdir(parents=True)
+    alias = out.with_name('web')
+    if not alias.exists() or not alias.samefile(out):
+        raise SkipTest('fixture requires a case-insensitive volume')
+    for i, spelling in enumerate((out, alias)):
+        content = f'Тело страницы, версия номер {i}'
+        rc, _, text = _run(tmp, cfg, {seed: _page_links(text=content)},
+                           argv=('--apply', '--out', str(spelling)))
+        assert rc == 0 and content in _indexes(out)[0].read_text(), text
+    assert W._posix_case_alias(str(alias), str(out))
+    before, moved = _bundle(out), out.with_name('moved')
+    with _in_project(tmp / 'p'):
+        private_alias = str(tmp / 'p/.AURORA/STATE/WEB-STAGE')
+        try:
+            W._PublicationArea(private_alias)
+        except W._UnsafePublicationPath as exc:
+            assert 'пересекаются' in str(exc)
+        else:
+            raise AssertionError('staging accepted as a case alias of --out')
+        area = W._PublicationArea(str(alias))
+        with area.directory(str(alias)) as fd:
+            out.rename(moved)
+            alias.mkdir()
+            try:
+                W._PublicationArea._posix_verify(area, str(alias), fd)
+            except W._MovedPublicationDirectory:
+                pass
+            else:
+                raise AssertionError('substituted directory accepted')
+    assert _bundle(moved) == before and not list(alias.iterdir())
+
+
+@test
+def test_web_foreign_prune_refuses_replaced_file_after_classification(tmp):
+    _assert_prune_refuses_replaced_file(tmp)
+    if os.name != 'nt':
+        W, dll = _w(), _windows_fake()
+        with patch.object(W, '_windows_publication_api', dll.api), \
+                patch.object(W, '_windows_user_sid', lambda: dll.sid):
+            _assert_prune_refuses_replaced_file(tmp / 'win-api')
+        assert not dll.handles
+
+
+def _assert_prune_refuses_replaced_file(tmp):
+    W = _w()
+    seed, cfg = 'https://site.example/', _cfg(0, 0)
+    routes = {seed: _page_links()}
+    rc, root, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    manifest = _indexes(root)[0].parent / '_files/manifest.json'
+    manifest.unlink()
+    manifest.parent.rmdir()
+    rel = 'old-docs/promoted.md'
+    path, original = root / rel, tmp / 'original.md'
+    path.parent.mkdir()
+    body, foreign = b'---\nsource_kind: web-document\n---\nold', b'foreign replacement'
+    hits = []
+    prune = W.SiteMirror.prune
+
+    def substitute(mirror, *args, **kwargs):
+        hits.append(path.stat().st_ino)
+        path.rename(original)
+        path.write_bytes(foreign)
+        return prune(mirror, *args, **kwargs)
+
+    with patch.object(W.TreeRun, '_prepare_page', return_value=({'content_sha256': 'unchanged'}, {})), \
+            patch.object(W.SiteMirror, 'prune', substitute):
+        path.write_bytes(body)
+        rc, _, text = _run(tmp, cfg, routes, argv=('--apply', '--prune'))
+        assert rc == 2 and 'изменился классифицированный файл prune' in text, text
+        assert hits == [original.stat().st_ino] and path.stat().st_ino != hits[0]
+        assert original.read_bytes() == body and path.read_bytes() == foreign
+    with patch.object(W.TreeRun, '_prepare_page', return_value=({'content_sha256': 'unchanged'}, {})):
+        path.write_bytes(body)  # control: no swap means the classified file is pruned
+        rc, _, text = _run(tmp, cfg, routes, argv=('--apply', '--prune'))
+        assert rc == 0 and not path.exists() and original.read_bytes() == body, text
+
+
+@contextlib.contextmanager
+def _posix_prune_fixture(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX prune isolation fixture')
+    W = _w()
+    cfg, routes = _cfg(0, 0), {'https://site.example/': _page_links()}
+    rc, root, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    manifest = _indexes(root)[0].parent / '_files/manifest.json'
+    manifest.unlink()
+    manifest.parent.rmdir()
+    path = root / 'old-docs/promoted.md'
+    path.parent.mkdir()
+    path.write_bytes(b'---\nsource_kind: web-document\n---\noriginal bytes')
+    with patch.object(W.TreeRun, '_prepare_page', return_value=({'content_sha256': 'unchanged'}, {})):
+        yield path, lambda: _run(tmp, cfg, routes, argv=('--apply', '--prune'))
+
+
+def _local_prune_bucket(tmp, original):
+    mirror = tmp / 'p/Sources/Web'
+    key = _w()._prune_receipt_key(str(mirror.resolve())).removesuffix('.json')
+    bucket = tmp / 'p/.aurora/state/web-quarantine'
+    for part in (key, *original.parent.relative_to(mirror).parts):
+        bucket.mkdir(mode=0o700, exist_ok=True)
+        bucket /= part
+    bucket.mkdir(mode=0o700, exist_ok=True)
+    return bucket
+
+
+def _prune_origin(original):
+    mirror = next(p for p in original.parents if p.name == 'Web')
+    return {role: [info.st_dev, info.st_ino] for role, info in
+            (('mirror', mirror.stat()), ('parent', original.parent.stat()))}
+
+
+def _write_prune_origin(stored, original):
+    record = stored.parent / _w()._PRUNE_ORIGIN
+    record.write_text(json.dumps(dict(_prune_origin(original), path=str(stored))))
+    record.chmod(0o600)
+    return record
+
+
+@test
+def test_web_disk_posix_prune_refuses_other_quarantine_volume_and_exdev(tmp):
+    W = _w()
+    with _posix_prune_fixture(tmp) as (path, apply):
+        original = path.read_bytes(), path.stat().st_ino
+        local = W._local_volume
+        moves = []
+
+        def other_volume(name):
+            return 'injected foreign mount' if 'web-quarantine' in Path(name).parts else local(name)
+
+        def exdev(src_fd, src, dst_fd, dst):
+            moves.append((W._posix_fd_path(src_fd), W._posix_fd_path(dst_fd)))
+            raise OSError(errno.EXDEV, 'injected quarantine EXDEV')
+
+        _local_prune_bucket(tmp, path)
+        with patch.object(W, '_local_volume', side_effect=other_volume), \
+                patch.object(W, '_posix_rename_exclusive', return_value=exdev):
+            rc, _, text = apply()
+        assert rc == 2 and 'другой том' in text and not moves, text
+        assert (path.read_bytes(), path.stat().st_ino) == original
+        with patch.object(W, '_posix_rename_exclusive', return_value=exdev):
+            rc, _, text = apply()
+        assert rc == 2 and len(moves) == 1 and 'web-quarantine' in moves[0][1], (moves, text)
+        assert (path.read_bytes(), path.stat().st_ino) == original
+        assert not list((tmp / 'p/.aurora/state/web-quarantine').rglob(W.WEB_PRUNE_QUARANTINE + '*'))
+
+
+@test
+def test_web_foreign_posix_prune_restores_swap_at_isolation(tmp):
+    W = _w()
+    with _posix_prune_fixture(tmp) as (path, apply):
+        rename = W._posix_rename_exclusive()
+        classified, backup, foreign = path.read_bytes(), tmp / 'original.md', b'foreign replacement'
+        calls = []
+
+        def swap(src_fd, src, dst_fd, dst):
+            calls.append((W._posix_fd_path(src_fd), W._posix_fd_path(dst_fd)))
+            if len(calls) == 1:
+                assert calls[0][0] == str(path.parent) and src == dst == path.name
+                path.rename(backup)
+                path.write_bytes(foreign)
+                calls.append(path.stat().st_ino)
+            rename(src_fd, src, dst_fd, dst)
+
+        with patch.object(W, '_posix_rename_exclusive', return_value=swap):
+            rc, _, text = apply()
+        assert rc == 2 and 'изменился классифицированный файл prune' in text, text
+        assert len(calls) == 3 and calls[2] == calls[0][::-1], calls
+        assert path.stat().st_ino == calls[1] and path.read_bytes() == foreign
+        assert backup.read_bytes() == classified and list(path.parent.iterdir()) == [path]
+        path.write_bytes(classified)
+        rc, _, text = apply()
+        assert rc == 0 and backup.read_bytes() == classified and not list(path.parent.iterdir()), text
+
+
+@test
+def test_web_foreign_posix_prune_never_overwrites_during_restore(tmp):
+    W = _w()
+    from local_paths import ensure_gitignore
+
+    prepare = W.TreeRun._prepare_page
+    with _posix_prune_fixture(tmp) as (path, apply):
+        project = tmp / 'p'
+        subprocess.run(['git', 'init', '-q', str(project)], check=True)
+        ensure_gitignore(project / '.gitignore')
+        later = path
+        path = path.parent / 'deep' / path.name
+        path.parent.mkdir()
+        path.write_bytes(later.read_bytes())
+        rename, classified = W._posix_rename_exclusive(), path.read_bytes()
+        backup = tmp / 'original.md'
+        isolated = []
+
+        def collide(src_fd, src, dst_fd, dst):
+            forward = W._posix_fd_path(src_fd) == str(path.parent)
+            if forward:
+                path.rename(backup)
+                path.write_bytes(b'foreign')
+            rename(src_fd, src, dst_fd, dst)
+            if forward:
+                isolated.append(Path(W._posix_fd_path(dst_fd)) / dst)
+                path.write_bytes(b'new occupant')
+
+        with patch.object(W, '_posix_rename_exclusive', return_value=collide):
+            rc, _, text = apply()
+        assert rc == 2 and 'сохранённый карантин' in text and W.WEB_RECOVERY_REQUIRED in text, text
+        assert len(isolated) == 1 and str(isolated[0].parent) in text
+        assert isolated[0].read_bytes() == b'foreign' and path.read_bytes() == b'new occupant'
+        assert backup.read_bytes() == classified and later.read_bytes() == classified
+        info = isolated[0].stat()
+        quarantine = project / '.aurora/state/web-quarantine'
+        mirror = later.parent.parent
+        key = W._prune_receipt_key(str(mirror.resolve())).removesuffix('.json')
+        assert isolated[0].is_relative_to(quarantine / key)
+        assert not list(mirror.rglob(W.WEB_PRUNE_QUARANTINE + '*'))
+        receipt, = (project / '.aurora/state/web-preserved').glob('*.json')
+        assert receipt.name == W._prune_receipt_key(str(isolated[0].parent.resolve()))
+        proof = {'path': str(isolated[0]), 'dev': info.st_dev, 'inode': info.st_ino,
+                 'size': info.st_size, 'sha256': W.hashlib.sha256(b'foreign').hexdigest(),
+                 'origin': _prune_origin(path)}
+        assert json.loads(receipt.read_text()) == proof
+        assert stat.S_IMODE(receipt.stat().st_mode) == 0o600
+        assert stat.S_IMODE(receipt.parent.stat().st_mode) == 0o700
+        origin = isolated[0].parent / W._PRUNE_ORIGIN
+        assert set(isolated[0].parent.iterdir()) == {*isolated, origin}
+        subprocess.run(['git', '-C', str(project), 'add', '-A'], check=True)
+        staged = subprocess.check_output(['git', '-C', str(project), 'ls-files', '-z']).split(b'\0')
+        assert any(item.endswith(b'index.md') for item in staged)
+        assert not any(b'.aurora/' in item or b'.preserved.json' in item or
+                       b'.web-stage-prune-' in item for item in staged)
+        assert all(subprocess.check_output(['git', '-C', str(project), 'show', ':' + os.fsdecode(item)])
+                   != b'foreign' for item in staged if item)
+        run, attempts, runs = W.TreeRun.run, [], []
+
+        def track_run(tree):
+            rc = run(tree)
+            for accounted in (isolated[0], receipt, origin):
+                info = accounted.stat()
+                assert tree.disk.inode(str(accounted)) == (info.st_dev, info.st_ino), accounted
+            runs.append(tree.area.prune_recovered)
+            return rc
+
+        def track_restore(src_fd, src, dst_fd, dst):
+            attempts.append((W._posix_fd_path(src_fd), W._posix_fd_path(dst_fd)))
+            return rename(src_fd, src, dst_fd, dst)
+
+        with patch.object(W, '_posix_rename_exclusive', return_value=track_restore), \
+                patch.object(W.TreeRun, '_prepare_page', prepare), \
+                patch.object(W.TreeRun, 'run', track_run):
+            occupant = tmp / 'occupant.md'
+            for version in range(2):
+                if version:
+                    path.rename(occupant)  # Even a free name does not retry a confirmed entry.
+                body = f'Новая опубликованная версия {version}'
+                rc, root, text = _run(tmp, _cfg(0, 0), {'https://site.example/': _page_links(text=body)},
+                                      argv=('--apply',))
+                assert rc == 0 and 'сохранённый карантин' in text and str(isolated[0]) in text, text
+                assert body in _indexes(root)[0].read_text(encoding='utf-8'), text
+                assert isolated[0].read_bytes() == b'foreign'
+        assert runs == [False, False] and not attempts, (runs, attempts)
+        assert not path.exists() and occupant.read_bytes() == b'new occupant'
+        assert json.loads(receipt.read_text()) == proof
+        assert backup.read_bytes() == classified
+
+
+@test
+def test_web_disk_posix_prune_quarantine_budget_deduplicates_hardlink(tmp):
+    W = _w()
+    prepare = W.TreeRun._prepare_page
+    with _posix_prune_fixture(tmp) as (path, apply):
+        local = _local_prune_bucket(tmp, path) / (W.WEB_PRUNE_QUARANTINE + 'e' * 24)
+        local.mkdir(mode=0o700)
+        quarantined = local / path.name
+        quarantined.write_bytes(b'f' * 650_000)
+        _write_prune_origin(quarantined, path)
+        mirror = path.parent.parent
+        alias = mirror / 'alias.bin'
+        os.link(quarantined, alias)
+        rc, _, text = apply()  # Occupied destination produces a private preservation receipt.
+        assert rc == 0 and 'сохранённый карантин' in text, text
+        assert os.path.samefile(quarantined, alias)
+        cfg = _cfg(0, 0, extra='      max_disk_mb: 1\n  max_disk_mb: 1\n')
+        seed = 'https://site.example/'
+        with patch.object(W.TreeRun, '_prepare_page', prepare):
+            routes = {seed: _page_links('/first.jpg', text='Новая версия с малым вложением'),
+                      seed + 'first.jpg': b'a' * 170_000}
+            rc, root, text = _run(tmp, cfg, routes)
+            assert rc == 0 and 'disk-budget' not in text and list(root.rglob('*.jpg')), text
+            # Once the shared inode is reachable only from quarantine, it still consumes budget.
+            alias.unlink()
+            index, = _indexes(root)
+            published = index.read_bytes()
+            routes = {seed: _page_links('/large.jpg', text='Версия не помещается вместе с карантином'),
+                      seed + 'large.jpg': b'b' * 470_000}
+            rc, _, text = _run(tmp, cfg, routes)
+            assert rc == 0 and 'disk-budget' in text and index.read_bytes() == published, text
+        assert quarantined.read_bytes() == b'f' * 650_000 and not list(mirror.rglob('*.part'))
+
+
+@test
+def test_web_foreign_posix_prune_retains_old_unbound_quarantine(tmp):
+    W = _w()
+    with _posix_prune_fixture(tmp) as (path, apply):
+        private = path.parent / (W.WEB_PRUNE_QUARANTINE + 'c' * 24)
+        private.mkdir(mode=0o700)
+        stored = private / path.name
+        stored.write_bytes(b'FOREIGN previously stranded')
+        before = path.read_bytes(), stored.read_bytes()
+        path.unlink()  # A free name is not permission to adopt an unknown physical origin.
+        rc, _, text = apply()
+        local, = (tmp / 'p/.aurora/state/web-quarantine').rglob(path.name)
+        assert rc == 2 and 'не подтверждена физическая цель карантина' in text and str(local) in text, text
+        assert not private.exists() and not path.exists() and local.read_bytes() == before[1]
+
+
+@test
+def test_web_foreign_posix_prune_migrates_verified_legacy_receipt(tmp):
+    W = _w()
+    with _posix_prune_fixture(tmp) as (path, apply):
+        private = path.parent / (W.WEB_PRUNE_QUARANTINE + 'd' * 24)
+        private.mkdir(mode=0o700)
+        stored = private / path.name
+        stored.write_bytes(b'FOREIGN with an R11 receipt')
+        fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            proof, _ = W._prune_receipt_snapshot(str(stored), fd, stored.name)
+        finally:
+            os.close(fd)
+        legacy = private / '.preserved.json'
+        legacy.write_text(json.dumps(proof))
+        legacy.chmod(0o600)
+        path.unlink()
+        with patch.object(W, '_prune_site', side_effect=AssertionError('prune during migration')):
+            rc, _, text = apply()
+        assert rc == 0 and 'сохранённый карантин' in text and not path.exists(), text
+        local, = (tmp / 'p/.aurora/state/web-quarantine').rglob(path.name)
+        assert not private.exists() and list(local.parent.iterdir()) == [local]
+        assert local.read_bytes() == b'FOREIGN with an R11 receipt' and local.stat().st_ino == proof['inode']
+        receipt, = (tmp / 'p/.aurora/state/web-preserved').glob('*.json')
+        assert json.loads(receipt.read_text()) == dict(proof, path=str(local))
+
+
+@test
+def test_web_disk_posix_prune_sigint_after_migrating_confirmed_quarantine(tmp):
+    W = _w()
+    with _posix_prune_fixture(tmp) as (path, apply):
+        old = path.parent / (W.WEB_PRUNE_QUARANTINE + 'f' * 24)
+        old.mkdir(mode=0o700)
+        payload = old / path.name
+        foreign = b'FOREIGN already confirmed in R12'
+        payload.write_bytes(foreign)
+        info = payload.stat()
+        receipts = tmp / 'p/.aurora/state/web-preserved'
+        receipts.mkdir(mode=0o700)
+        proof = {'path': str(payload), 'dev': info.st_dev, 'inode': info.st_ino, 'size': info.st_size,
+                 'sha256': W.hashlib.sha256(foreign).hexdigest()}
+        old_receipt = receipts / W._prune_receipt_key(str(old))
+        old_receipt.write_text(json.dumps(proof))
+        old_receipt.chmod(0o600)
+        path.unlink()  # An old confirmation means a now-free name still must not be restored.
+        rename = W._posix_rename_exclusive()
+
+        def interrupt(src_fd, src, dst_fd, dst):
+            rename(src_fd, src, dst_fd, dst)
+            assert src == dst == old.name and W._posix_fd_path(src_fd) == str(path.parent)
+            signal.raise_signal(signal.SIGINT)
+
+        with patch.object(W, '_posix_rename_exclusive', return_value=interrupt):
+            rc, _, text = apply()
+        assert rc == 130 and not old.exists() and not path.exists(), text
+        local, = (tmp / 'p/.aurora/state/web-quarantine').rglob(path.name)
+        assert local.read_bytes() == foreign and local.stat().st_ino == info.st_ino
+        rc, _, text = apply()
+        assert rc == 0 and str(local) in text and not path.exists(), text
+        current, = receipts.glob('*.json')
+        assert json.loads(current.read_text()) == dict(proof, path=str(local))
+
+
+@test
+def test_web_disk_posix_prune_unproven_preservation_stops_before_publication(tmp):
+    W = _w()
+    for failure in ('open', 'hash', 'write', 'receipt mismatch'):
+        with _posix_prune_fixture(tmp / failure) as (path, apply):
+            private = _local_prune_bucket(tmp / failure, path) / (W.WEB_PRUNE_QUARANTINE + 'b' * 24)
+            private.mkdir(mode=0o700)
+            quarantined = private / path.name
+            quarantined.write_bytes(b'FOREIGN contents')
+            _write_prune_origin(quarantined, path)
+            root = path.parent.parent
+            old = {rel: value for rel, value in _bundle(root).items() if private.name not in rel.parts}
+            original_open = os.open
+
+            def fail_open(name, flags, *args, **kwargs):
+                if name == path.name and kwargs.get('dir_fd') is not None:
+                    raise PermissionError(errno.EACCES, 'injected quarantine read failure')
+                return original_open(name, flags, *args, **kwargs)
+
+            fsync = os.fsync
+
+            def fail_receipt_write(fd):
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(errno.ENOSPC, 'receipt full')
+                fsync(fd)
+
+            with contextlib.ExitStack() as stack:
+                if failure == 'open':
+                    stack.enter_context(patch.object(os, 'open', fail_open))
+                elif failure == 'hash':
+                    stack.enter_context(patch.object(W, '_hash_open_asset', side_effect=OSError('hash failure')))
+                elif failure == 'write':
+                    stack.enter_context(patch.object(os, 'fsync', side_effect=fail_receipt_write))
+                else:
+                    fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        receipt, _ = W._prune_receipt_snapshot(str(quarantined), fd, path.name)
+                    finally:
+                        os.close(fd)
+                    receipt['sha256'] = '0' * 64
+                    receipt['origin'] = _prune_origin(path)
+                    proof = tmp / failure / 'p/.aurora/state/web-preserved' / W._prune_receipt_key(str(private))
+                    proof.parent.mkdir(mode=0o700)
+                    proof.write_text(json.dumps(receipt))
+                    proof.chmod(0o600)
+                stack.enter_context(patch.object(W.TreeRun, 'run', side_effect=AssertionError('published before proof')))
+                rc, _, text = apply()
+            assert rc == 2 and W.WEB_RECOVERY_REQUIRED in text and private.name in text, (failure, text)
+            assert _bundle(root) == old and not list((tmp / failure / 'p/.aurora/state/web-preserved').glob('.receipt-*')), (failure, text)
+            local, = (tmp / failure / 'p/.aurora/state/web-quarantine').rglob(path.name)
+            assert local.read_bytes() == b'FOREIGN contents'
+
+
+@test
+def test_web_disk_posix_prune_releases_1024_directory_pins(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX prune isolation fixture')
+    W = _w()
+    with _in_project(tmp):
+        root = tmp / 'mirror'
+        root.mkdir()
+        area = W._PublicationArea(str(root))
+        bucket = Path(area._prune_bucket(str(root)))
+        fixed = set(area.pins)
+        path = root / 'old.md'
+        for _ in range(1024):
+            path.write_bytes(b'document to prune')
+            assert area.prune_file(str(path), W._file_identity(path.stat())) is True
+        assert set(area.pins) == fixed and not list(root.iterdir()) and not list(bucket.iterdir()), area.pins.keys() - fixed
+
+
+@test
+def test_web_symlink_posix_prune_leaves_substituted_quarantine(tmp):
+    W = _w()
+    for payload in (False, True):
+        case = tmp / str(payload)
+        with _posix_prune_fixture(case) as (path, apply):
+            clean = W._PublicationArea._clean_prune_quarantine
+            hits = []
+
+            def substitute(area, private, bucket, fd):
+                private = Path(private)
+                assert not path.exists() and not any(private.iterdir())
+                moved = case / 'original-quarantine'
+                private.rename(moved)
+                private.mkdir(mode=0o700)
+                if payload:
+                    (private / 'foreign.md').write_bytes(b'keep FOREIGN')
+                hits.append((private, moved))
+                return clean(area, str(private), bucket, fd)
+
+            with patch.object(W._PublicationArea, '_clean_prune_quarantine', substitute):
+                rc, _, text = apply()
+            assert rc == 2 and len(hits) == 1 and 'изменился каталог карантина prune' in text, text
+            private, moved = hits[0]
+            assert private.is_dir() and moved.is_dir() and not path.exists()
+            if payload:
+                assert (private / 'foreign.md').read_bytes() == b'keep FOREIGN'
+
+
+@test
+def test_web_symlink_posix_prune_requires_controlled_rmdir_parent(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX prune isolation fixture')
+    W = _w()
+    darwin_cases = ('acl', 'mount') if sys.platform == 'darwin' else ()
+    for reason in ('group', 'other', 'owner') + darwin_cases:
+        case = tmp / reason
+        with _posix_prune_fixture(case) as (path, apply):
+            parent = _local_prune_bucket(case, path)
+            isolated = parent / (W.WEB_PRUNE_QUARANTINE + '0' * 24)
+            isolated.mkdir(mode=0o700)
+            rmdir, removals = os.rmdir, []
+            real_fstat = os.fstat
+            clean = W._PublicationArea._clean_prune_quarantine
+            checking = False
+
+            def intercept_clean(area, *args):
+                nonlocal checking
+                checking = True
+                try:
+                    return clean(area, *args)
+                finally:
+                    checking = False
+
+            def fstat(fd):
+                info = real_fstat(fd)
+                if checking and reason in ('owner', 'group', 'other') and W._posix_fd_path(fd) == str(parent):
+                    values = list(info)
+                    if reason == 'owner':
+                        values[4] += 1  # st_uid
+                    else:
+                        values[0] |= 0o020 if reason == 'group' else 0o002
+                    return os.stat_result(values)
+                return info
+
+            def record(name, *args, **kwargs):
+                if name == isolated.name:
+                    removals.append(name)
+                return rmdir(name, *args, **kwargs)
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(os, 'rmdir', record))
+                stack.enter_context(patch.object(os, 'fstat', fstat))
+                stack.enter_context(patch.object(W._PublicationArea, '_clean_prune_quarantine', intercept_clean))
+                if reason == 'acl':
+                    has_acl = W._darwin_has_acl
+                    stack.enter_context(patch.object(W, '_darwin_has_acl', side_effect=lambda p, **kw:
+                                                    (checking and p == str(parent)) or has_acl(p, **kw)))
+                elif reason == 'mount':
+                    ignores = W._darwin_ignores_ownership
+                    stack.enter_context(patch.object(W, '_darwin_ignores_ownership', side_effect=lambda p, fd:
+                                                    (checking and p == str(parent)) or ignores(p, fd)))
+                rc, _, text = apply()
+            assert rc == 2 and W.WEB_RECOVERY_REQUIRED in text and str(parent) in text, (reason, text)
+            assert isolated.is_dir() and not removals, reason
+            parent.chmod(0o700)
+            rc, _, text = apply()
+            assert rc == 0 and not isolated.exists(), (reason, text)
+
+
+@test
+def test_web_disk_posix_prune_sigint_during_recovery(tmp):
+    W = _w()
+    for when in ('before', 'after'):
+        with _posix_prune_fixture(tmp / when) as (path, apply):
+            private = _local_prune_bucket(tmp / when, path) / (W.WEB_PRUNE_QUARANTINE + 'a' * 24)
+            private.mkdir(mode=0o700)
+            quarantined = private / path.name
+            foreign = b'FOREIGN, never prune'
+            quarantined.write_bytes(foreign)
+            _write_prune_origin(quarantined, path)
+            path.unlink()
+            rename, calls = W._posix_rename_exclusive(), []
+
+            def interrupt(src_fd, src, dst_fd, dst):
+                calls.append((W._posix_fd_path(src_fd), W._posix_fd_path(dst_fd)))
+                if when == 'after':
+                    rename(src_fd, src, dst_fd, dst)
+                signal.raise_signal(signal.SIGINT)
+
+            with patch.object(W, '_posix_rename_exclusive', return_value=interrupt):
+                rc, _, text = apply()
+            assert rc == 130 and calls == [(str(private), str(path.parent))], text
+            if when == 'before':
+                assert quarantined.read_bytes() == foreign and not path.exists()
+            else:
+                assert not private.exists() and path.read_bytes() == foreign
+            rc, _, text = apply() if when == 'before' else _run(
+                tmp / when, _cfg(0, 0), {'https://site.example/': _page_links()})
+            assert rc == 0 and not private.exists() and path.read_bytes() == foreign, text
+
+
+@test
+def test_web_disk_posix_prune_sigint_restores_and_retries(tmp):
+    W = _w()
+    for window in ('mkdir', 'origin', 'rename', 'restore'):
+        case = tmp / window
+        with _posix_prune_fixture(case) as (path, apply):
+            body, ino = path.read_bytes(), path.stat().st_ino
+            rename, mkdir = W._posix_rename_exclusive(), os.mkdir
+            install = W._PublicationArea._install_prune_receipt
+            hits = []
+
+            def interrupt_mkdir(name, *args, **kwargs):
+                mkdir(name, *args, **kwargs)
+                if window == 'mkdir' and os.fsdecode(name).startswith('.web-stage-prune-'):
+                    hits.append(window)
+                    signal.raise_signal(signal.SIGINT)
+
+            def interrupt_rename(src_fd, src, dst_fd, dst):
+                forward = W._posix_fd_path(src_fd) == str(path.parent)
+                rename(src_fd, src, dst_fd, dst)
+                if forward and window in ('rename', 'restore'):
+                    assert not path.exists() and os.stat(dst, dir_fd=dst_fd).st_ino == ino
+                    hits.append('rename')
+                    signal.raise_signal(signal.SIGINT)
+                if not forward and window == 'restore':
+                    assert path.stat().st_ino == ino
+                    hits.append('restore')
+                    signal.raise_signal(signal.SIGINT)
+
+            def interrupt_origin(area, fd, key, snapshot, **kwargs):
+                install(area, fd, key, snapshot, **kwargs)
+                if window == 'origin' and key == W._PRUNE_ORIGIN:
+                    assert path.read_bytes() == body
+                    assert {k: snapshot[k] for k in ('mirror', 'parent')} == _prune_origin(path)
+                    hits.append(window)
+                    signal.raise_signal(signal.SIGINT)
+
+            with patch.object(os, 'mkdir', interrupt_mkdir), \
+                    patch.object(W._PublicationArea, '_install_prune_receipt', interrupt_origin), \
+                    patch.object(W, '_posix_rename_exclusive', return_value=interrupt_rename):
+                rc, _, text = apply()
+            expected = ['rename', 'restore'] if window == 'restore' else [window]
+            assert rc == 130 and hits == expected, (window, hits, text)
+            assert path.read_bytes() == body and path.stat().st_ino == ino
+            assert list(path.parent.iterdir()) == [path], window
+            assert not list((case / 'p/.aurora/state/web-quarantine').rglob(W.WEB_PRUNE_QUARANTINE + '*'))
+            rc, _, text = apply()
+            assert rc == 0 and not list(path.parent.iterdir()), (window, text)
+
+
+@test
+def test_web_symlink_posix_prune_rejects_new_directory_at_old_path(tmp):
+    W = _w()
+    for changed in ('mirror', 'parent'):
+        case = tmp / changed
+        with _posix_prune_fixture(case) as (path, apply):
+            root = path.parent.parent
+            body, inode = path.read_bytes(), path.stat().st_ino
+            rename = W._posix_rename_exclusive()
+            moves = []
+
+            def interrupt(src_fd, src, dst_fd, dst):
+                if src == dst == path.name:
+                    moves.append(W._posix_fd_path(src_fd))
+                    if len(moves) == 1:
+                        rename(src_fd, src, dst_fd, dst)
+                        signal.raise_signal(signal.SIGINT)
+                    raise OSError(errno.EIO, 'restore unavailable during interruption')
+                rename(src_fd, src, dst_fd, dst)
+
+            with patch.object(W, '_posix_rename_exclusive', return_value=interrupt):
+                rc, _, text = apply()
+            assert rc == 130 and len(moves) == 2 and not path.exists(), (moves, text)
+            stored, = (case / 'p/.aurora/state/web-quarantine').rglob(path.name)
+            assert stored.read_bytes() == body and stored.stat().st_ino == inode
+
+            target = root if changed == 'mirror' else path.parent
+            parked = case / 'original-directory'
+            target.rename(parked)
+            if changed == 'mirror':
+                # Keep the original parent ID to ensure the mirror check is independent.
+                root.mkdir()
+                (parked / path.parent.name).rename(path.parent)
+            else:
+                target.mkdir()
+            sentinel = path.parent / 'untouched.txt'
+            sentinel.write_bytes(b'new directory data')
+            snapshot = _bundle(target)
+            rc, _, text = apply()
+            assert rc == 2 and 'сменилась физическая цель карантина' in text and str(stored) in text, text
+            assert _bundle(target) == snapshot and not path.exists() and stored.read_bytes() == body
+
+            if changed == 'mirror':
+                sentinel.unlink()
+                path.parent.rename(parked / path.parent.name)
+                root.rmdir()
+            else:
+                target.rename(case / 'replacement')
+            parked.rename(target)
+            rc, _, text = apply()
+            assert rc == 0 and not stored.exists() and path.read_bytes() == body and path.stat().st_ino == inode, text
+
+
+@test
+def test_web_disk_posix_ancestor_cache_is_scoped_to_one_transaction(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX lstat fixture')
+    W = _w()
+    results = []
+    with _in_project(tmp):
+        for depth in (1, 16):
+            root = tmp / f'mirror-{depth}'
+            parent = root.joinpath(*[f'p{i}' for i in range(depth)])
+            parent.mkdir(parents=True)
+            area = W._PublicationArea(str(root))
+            area.admit()
+            rel = str((parent / 'index.md').relative_to(root))
+
+            def measure(stage, name):
+                source = stage.write(name, b'bytes')
+                with patch.object(os, 'lstat', wraps=os.lstat) as lstat:
+                    stage.install(source, stage.target(rel))
+                return lstat.call_count
+
+            with W._PageStage(area, W._DiskUsage(), {None: 0}) as stage:
+                first, warm = measure(stage, 'first'), measure(stage, 'warm')
+            with W._PageStage(area, W._DiskUsage(), {None: 0}) as stage:
+                assert measure(stage, 'fresh') > warm, 'ancestor cache escaped the transaction'
+            area.close()
+            results.append((first, warm))
+    assert results[1][0] - results[0][0] == 15, results
+    assert results[0][1] == results[1][1] < results[0][0], results

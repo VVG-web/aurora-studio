@@ -537,8 +537,8 @@
   },
   "scripts/aurora_fs.py:_quarantine": {
    "kind": "other",
-   "reason": "перенос повреждённого файла состояния в .corrupt; карточек не касается",
-   "calls": 1,
+   "reason": "резервирование повреждённого файла состояния под .corrupt через hardlink или перенос; не карточка",
+   "calls": 2,
    "git": "local"
   },
   "scripts/aurora_fs.py:replace_file": {
@@ -1503,8 +1503,8 @@
   },
   "scripts/project_tree.py:ProjectTree.write": {
    "kind": "other",
-   "reason": "атомарная запись проверенного дерева проекта: движок и служебные файлы, не карточки",
-   "calls": 2,
+   "reason": "атомарная установка проверенного файла проекта через hardlink без перезаписи либо замену: движок и служебные файлы, не карточки",
+   "calls": 3,
    "git": "local"
   },
   "scripts/publish_doc.py:write_stamped": {
@@ -1627,6 +1627,12 @@
    "calls": 1,
    "git": "local"
   },
+  "scripts/sources_core.py:SiteMirror.write_state": {
+   "kind": "other",
+   "reason": "временный файл и атомарная публикация отчёта веб-зеркала после подготовки страниц или Stop; пользовательский --out может версионироваться",
+   "calls": 1,
+   "git": "shared"
+  },
   "scripts/sources_core.py:WikiMirror.align_case": {
    "kind": "other",
    "reason": "переименование страницы зеркала источников (Sources/)",
@@ -1675,23 +1681,47 @@
    "calls": 1,
    "git": "local"
   },
-  "scripts/web_export.py:TreeRun._asset": {
+  "scripts/web_export.py:_PageStage._write": {
    "kind": "other",
-   "reason": "веб-зеркало в Sources/: вложение источника, не карточка",
+   "reason": "временная подготовка комплекта под дисковым бюджетом в приватном .aurora/state/web-stage, не карточка",
+   "calls": 1,
+   "git": "none"
+  },
+  "scripts/web_export.py:_PageStage.reuse": {
+   "kind": "other",
+   "reason": "hardlink существующего вложения в приватный .aurora/state/web-stage, не карточка",
+   "calls": 1,
+   "git": "none"
+  },
+  "scripts/web_export.py:_PublicationArea._install_prune_receipt": {
+   "kind": "other",
+   "reason": "атомарные записи физических ID в приватном web-quarantine и сохранности в web-preserved, не карточки",
    "calls": 2,
    "git": "none"
   },
-  "scripts/web_export.py:TreeRun._write_page": {
+  "scripts/web_export.py:_PublicationArea.link": {
    "kind": "other",
-   "reason": "веб-зеркало в Sources/: страница источника, не карточка",
-   "calls": 4,
+   "reason": "hardlink для резерва, дедупликации и временного барьера веб-страницы через закреплённые каталоги",
+   "calls": 1,
+   "git": "shared"
+  },
+  "scripts/web_export.py:_PublicationArea.read": {
+   "kind": "other",
+   "reason": "дескриптор открывается только с O_RDONLY для проверки вложения или manifest",
+   "calls": 1,
    "git": "none"
+  },
+  "scripts/web_export.py:_PublicationArea.replace": {
+   "kind": "other",
+   "git": "shared",
+   "reason": "физически проверенная атомарная публикация в зеркале, включая версионируемый --out, не карточка",
+   "calls": 1
   },
   "scripts/web_export.py:_atomic_write": {
    "kind": "other",
-   "reason": "атомарная запись файла веб-зеркала в Sources/: не карточка",
+   "reason": "атомарная запись файла веб-зеркала, включая потенциально версионируемый пользовательский --out; не карточка",
    "calls": 3,
-   "git": "none"
+   "git": "shared"
   },
   "scripts/web_export.py:_journal": {
    "kind": "other",
@@ -1711,52 +1741,16 @@
    "calls": 2,
    "git": "local"
   },
-  "scripts/web_export.py:convert_documents": {
-   "kind": "other",
-   "reason": "веб-зеркало в Sources/: источник, не карточка",
-   "calls": 1,
-   "git": "none"
-  },
   "scripts/web_export.py:fetch_asset": {
    "kind": "other",
    "reason": "веб-зеркало в Sources/: источник, не карточка",
    "calls": 1,
    "git": "none"
   },
-  "scripts/web_export.py:load_query_key": {
-   "kind": "other",
-   "reason": "ключ запросов веб-зеркала в .aurora/state: секрет, не карточка",
-   "calls": 2,
-   "git": "local"
-  },
-  "scripts/web_export.py:save_cache": {
-   "kind": "other",
-   "reason": "кэш страниц веб-зеркала в .aurora/state: служебное состояние, не карточка",
-   "calls": 2,
-   "git": "local"
-  },
-  "scripts/web_export.py:save_cursor": {
-   "kind": "other",
-   "reason": "курсор обхода веб-зеркала в .aurora/state: служебное состояние, не карточка",
-   "calls": 2,
-   "git": "local"
-  },
   "scripts/web_export.py:save_page_cache": {
    "kind": "other",
    "reason": "веб-зеркало в Sources/: источник, не карточка",
    "calls": 1,
-   "git": "none"
-  },
-  "scripts/web_export.py:save_seeds": {
-   "kind": "other",
-   "reason": "кэш полных seed веб-зеркала в .aurora/state: секрет, не карточка",
-   "calls": 2,
-   "git": "local"
-  },
-  "scripts/web_export.py:share_assets": {
-   "kind": "other",
-   "reason": "общие вложения веб-зеркала в Sources/: источник, не карточка",
-   "calls": 3,
    "git": "none"
   },
   "scripts/wiki_build.py:_write": {
