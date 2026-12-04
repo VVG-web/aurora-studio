@@ -3892,6 +3892,90 @@ def test_web_fuses_deadline_trace_rejects_late_304_payload_and_eof(_tmp):
 
 
 @test
+def test_web_fuses_deadline_rechecks_after_real_trace_emit(tmp):
+    W = _w()
+    import timing
+
+    clock = [0.0]
+    advance, cutoff_path = 60.0, None
+    status, candidate = 200, False
+    observed = []
+    old = _page_links(text="Прежняя статья с достаточным текстом.")
+    new = _page_links(text="Новый кандидат с достаточным текстом.")
+
+    class AdvanceOnEmit(timing.Tracer):
+        def emit(self, span):
+            super().emit(span)
+            if span.name == "http.get" and requests[-1:] == [cutoff_path]:
+                observed.append(span.metrics.get("http_status"))
+                clock[0] = advance
+
+    def route(handler):
+        if handler.path == "/robots.txt":
+            _deadline_reply(handler, 404)
+            return
+        headers.append(handler.headers.get("If-None-Match"))
+        _deadline_reply(handler, status, (new if candidate else old) if status == 200 else b"",
+                        etag="candidate-secret" if candidate else "old-etag")
+
+    headers = []
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: clock[0]), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]):
+        for status in (200, 304):
+            for advance in (59.875, 60.0, 60.125):
+                run_dir = tmp / f"get-{status}-{advance}"
+                run_dir.mkdir()
+                cutoff_path = "/test?query-secret=fixture"
+                clock[0] = 0.0
+                requests.clear()
+                observed.clear()
+                trace = AdvanceOnEmit(str(run_dir))
+                budget = W.Budget({}, {})
+                op = W._NetworkOperation(budget, 30)
+                meta = {"etag": "old-etag"}
+                with patch.object(W, "_TRACER", trace), patch.object(W, "_RUN_STATS", {}):
+                    data, _, err = W._get_r(origin + cutoff_path, "", 30, {"If-None-Match": "old-etag"},
+                                             meta=meta, context=op)
+                assert observed == [status] and requests == [cutoff_path] and budget.requests == 1
+                assert budget.bytes == (len(old) if status == 200 else 0)
+                log = (run_dir / "timing.jsonl").read_text()
+                denied = [e for e in map(json.loads, log.splitlines()) if e["name"] == "http.get.acceptance"]
+                assert "query-secret" not in log and "old-etag" not in log
+                if advance < op.deadline:
+                    assert not denied and meta["_http_status"] == status
+                    assert (data, err) == ((old, "") if status == 200 else (b"", W.NOT_MODIFIED))
+                else:
+                    assert not data and W.BODY_REFUSED_PREFIXES[1] in err and meta == {"etag": "old-etag"}
+                    event, = denied
+                    assert event["status"] == "timeout" and event["reason"] == "body_deadline"
+                    assert "http_status" not in event.get("metrics", {})
+        for status_code in (200, 304):
+            project = tmp / f"apply-{status_code}"
+            project.mkdir()
+            cutoff_path, status, candidate = None, 200, False
+            clock[0] = 0.0
+            assert _deadline_main(project, origin, "--apply")[0] == 0
+            folder = _indexes(project / "Sources/Web")[0].parent
+            snapshot = _bundle(folder)
+            cache = project / W.PAGE_CACHE
+            former_cache = cache.read_bytes()
+            clock[0], cutoff_path, status, candidate, advance = 0.0, "/seed", status_code, True, 60.0
+            observed.clear()
+            requests.clear()
+            headers.clear()
+            trace = AdvanceOnEmit(str(project))
+            with patch.object(W, "_new_tracer", return_value=trace):
+                rc, stdout = _deadline_main(project, origin, "--apply")
+            assert rc == 0 and stdout.count("Stop: run-time") == 1, stdout
+            assert observed == [status_code] and requests == ["/robots.txt", "/seed"] and headers == ["old-etag"]
+            assert snapshot == _bundle(folder) and former_cache == cache.read_bytes()
+            trace_text = (project / "timing.jsonl").read_text()
+            assert "candidate-secret" not in trace_text and "304)" not in stdout
+            event, = (e for e in map(json.loads, trace_text.splitlines()) if e["name"] == "http.get.acceptance")
+            assert (event["status"], event["reason"]) == ("stopped", "run-time")
+
+
+@test
 def test_web_fuses_deadline_retry_backoff_sigint_is_prompt_and_releases_writer(tmp):
     from threading import Event, Thread
     from time import monotonic
