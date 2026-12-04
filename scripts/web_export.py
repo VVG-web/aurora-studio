@@ -34,6 +34,7 @@ import hmac
 import http.client
 import io
 import json
+import mmap
 import os
 import re
 import secrets
@@ -46,7 +47,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date, timedelta
 from functools import lru_cache
 import urllib.parse
@@ -1042,6 +1043,7 @@ class _NetworkOperation:
         self.robots = robots
         self.policy = policy
         self.redirect = redirect
+        self.mapped_body = None
         self.relative = timeout
         self.origins = set()
         reasons = budget.deadlines()
@@ -2626,9 +2628,13 @@ class _PageStage:
         return target
 
     def write(self, name, data, scopes=None):
-        view = memoryview(data)
-        blocks = (view[i:i + _CHUNK] for i in range(0, len(view), _CHUNK))
-        return self._write(name, blocks, self.added if scopes is None else {None, *scopes})
+        def sliced(view):
+            for i in range(0, len(view), _CHUNK):
+                with view[i:i + _CHUNK] as block:
+                    yield block
+
+        with memoryview(data) as view, closing(sliced(view)) as blocks:
+            return self._write(name, blocks, self.added if scopes is None else {None, *scopes})
 
     def reuse(self, src, name, scopes=None):
         target = self._path(name)
@@ -3704,6 +3710,10 @@ class TreeRun:
         if not operation.pause(delay):
             raise _AssetDownloadError(f"вложение {red} — robots-crawl-delay")
         operation.preflight()
+        with closing(_MappedBody()) as operation.mapped_body:
+            return self._download_asset(url, red, label, ext, rec, manifest, operation)
+
+    def _download_asset(self, url, red, label, ext, rec, manifest, operation):
         meta = {}
         try:
             data, _enc, err = _call_get(url, "", ASSET_TIMEOUT, max_bytes=ASSET_MAX_BYTES,
@@ -3731,6 +3741,7 @@ class TreeRun:
         if e.lower() != ext:
             name = f"{base}{ext}"
         rel, _ = self._asset_target(rec, name)
+        stage = rec["_stage"]
         stage.pending[rel] = stage.write(f"asset-{len(stage.pending)}", data)
         ent = {"url": red, "query_sha256": query_sha256(url, self.key) or None,
                "sha256": sha, "bytes": len(data), "content_type": ctype,
@@ -3823,6 +3834,39 @@ def _deadline_error(exc):
     return "robots-timeout" if str(exc) == "robots-timeout" else BODY_REFUSED_PREFIXES[1]
 
 
+class _MappedBody:
+    """One asset attempt, with only its confirmed prefix exposed to staging."""
+
+    def __init__(self):
+        self.mapping = self.view = None
+        self.capacity = self.used = 0
+
+    def write(self, block):
+        if self.mapping is None:
+            # On POSIX use private anonymous pages, not a shared-memory file.
+            # Windows has no flags/prot arguments for the anonymous mapping.
+            options = ({} if os.name == "nt" else {"flags": mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS})
+            self.mapping = mmap.mmap(-1, self.capacity, **options)
+        end = self.used + len(block)
+        self.mapping[self.used:end] = block
+        self.used = end
+
+    def getvalue(self):
+        if self.mapping is None:
+            return b""
+        self.view = memoryview(self.mapping)[:self.used].toreadonly()
+        return self.view
+
+    def close(self):
+        if self.view is not None:
+            self.view.release()
+            self.view = None
+        if self.mapping is not None:
+            self.mapping.close()
+            self.mapping = None
+        self.used = 0
+
+
 def _read_network_body(response, cap, operation):
     headers = response.headers
     lengths = headers.get_all("Content-Length", [])
@@ -3850,7 +3894,10 @@ def _read_network_body(response, cap, operation):
     room, reason = budget.byte_room()
     count, relative = operation.count, operation.relative
     # One synchronous owner: nothing else can spend this byte room during the body.
-    buf, got = io.BytesIO(), 0
+    mapped = operation.mapped_body
+    if mapped is not None:
+        mapped.capacity = min(cap, room, cap if declared is None else declared)
+    buf, got = (io.BytesIO() if mapped is None else mapped), 0
     write = buf.write
     check()
     while declared != got and not (declared is None and response.isclosed()):
@@ -4007,7 +4054,9 @@ def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
         if token:
             req.add_header("Authorization", f"Bearer {token}")
         attempt_meta = {} if context is not None and meta is not None else meta
+        mapped = context.mapped_body if context is not None else None
         emitted = False
+        accepted = False
         try:
             data, enc, err, info = _attempt(req, timeout, limit, attempt_meta, bool(headers), resolve, context)
             left = context.check() if context is not None else float("inf")
@@ -4018,11 +4067,15 @@ def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
             emitted = tracer is not None
             if context is not None and emitted:
                 context.check()
+            accepted = not err
         except (_NetworkDeadline, Stop) as exc:
             _trace_network_cutoff(tracer, attempt, exc, after_emit=emitted)
             if isinstance(exc, Stop):
                 raise
             return b"", "", _deadline_error(exc)
+        finally:
+            if mapped is not None and not accepted:
+                mapped.close()
         if meta is not None:
             if context is not None and err in ("", NOT_MODIFIED):
                 meta.update(attempt_meta)
