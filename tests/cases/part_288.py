@@ -3398,6 +3398,56 @@ def test_web_fuses_deadline_truncated_body_memory_tracks_received_bytes(_tmp):
 
 
 @test
+def test_web_fuses_deadline_large_assets_release_each_mapping_before_next_request(tmp):
+    import hashlib
+    import mmap
+    from types import SimpleNamespace
+
+    W = _w()
+    native_map = mmap.mmap
+    maps, before_request = [], []
+    payloads = [bytes([i]) * (10 * 2**20) for i in range(4)]
+    links = [f"/{i}.jpg" for i in range(4)]
+    failed = False
+
+    def serve(h):
+        nonlocal failed
+        before_request.append(all(m.closed for m in maps))
+        if h.path == "/robots.txt":
+            _deadline_reply(h, 404)
+        elif h.path == "/seed":
+            _deadline_reply(h, 200, _page_links(*links))
+        elif h.path == "/0.jpg" and not failed:
+            failed = True
+            h.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Length: 52428800\r\n\r\nx")
+        else:
+            _deadline_reply(h, 200, payloads[links.index(h.path)])
+
+    # Count native maps without wrapping their buffer protocol.
+    def track(*args, **kwargs):
+        value = native_map(*args, **kwargs)
+        maps.append(value)
+        return value
+
+    facade = SimpleNamespace(**{**vars(mmap), "mmap": track})
+    with _deadline_server(serve) as (origin, requests), patch.object(W, "mmap", facade, create=True), \
+            patch.object(W, "RETRY_WAIT", 0.001):
+        rc, stdout = _deadline_main(tmp, origin, "--apply")
+    assert rc == 0 and requests == ["/robots.txt", "/seed", links[0], *links], stdout
+    assert len(maps) == 5 and all(before_request) and all(m.closed for m in maps)
+    index, = _indexes(tmp / "Sources/Web")
+    assert "status: complete" in index.read_text()
+    assets = index.parent / "_files"
+    manifest = json.loads((assets / "manifest.json").read_text())["assets"]
+    assert len(manifest) == 4
+    for name, entry in manifest.items():
+        expected = payloads[links.index(entry["url"].removeprefix(origin))]
+        sha = hashlib.sha256(expected).hexdigest()
+        assert entry["bytes"] == len(expected) and entry["sha256"] == sha
+        assert hashlib.sha256((assets / name).read_bytes()).hexdigest() == sha
+
+
+@test
 def test_web_fuses_deadline_body_reuses_socket_timeout_without_weakening_cutoff(_tmp):
     from types import SimpleNamespace
 
