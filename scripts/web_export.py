@@ -1923,7 +1923,7 @@ class _PublicationArea:
                 raise _UnsafePublicationPath(f'зеркало не каталог: {self.out}')
             with self.directory(nearest) as fd:
                 self._posix_verify(nearest, fd)
-                physical = os.path.normpath(os.path.join(_posix_fd_path(fd), os.path.relpath(self.out, nearest)))
+                physical = os.path.normpath(os.path.join(_posix_fd_path(fd), os.path.relpath(self.out, os.path.abspath(nearest))))
             key = _prune_receipt_key(physical).removesuffix('.json')
             self.prune_target = os.path.join(self.quarantine, key)
         return self.prune_target
@@ -1932,7 +1932,7 @@ class _PublicationArea:
         # Mirror only the relative directory structure, never the files. The
         # entry directory itself maps an interrupted rename back to its parent.
         target = self._prune_target_directory()
-        relative = os.path.relpath(parent, self.out)
+        relative = os.path.relpath(parent, os.path.abspath(self.out))
         if relative == '..' or relative.startswith('..' + os.sep):
             raise _UnsafePublicationPath(f'карантин не относится к зеркалу: {parent}')
         parts = [] if relative == '.' else relative.split(os.sep)
@@ -3171,7 +3171,7 @@ class TreeRun:
                     referenced.setdefault(name, set()).add((seed, seed_query))
         all_seeds = self.disk_limits.keys() - {None}
         for path, info in self.area.inventory:
-            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            rel = os.path.relpath(path, os.path.abspath(root)).replace(os.sep, "/")
             parts = rel.split("/")
             if parts[0] == '..':
                 scopes = all_seeds  # Private quarantine and receipts have no reliable seed attribution.
@@ -4854,7 +4854,7 @@ def convert_documents(out_dir: str, apply: bool, max_files: int = 500,
                       f"{reason or conv or 'нет конвертера'}")
                 continue
             output = OI.render(src, text, conv, digest)
-            rel_dst = os.path.relpath(dst, out_dir)
+            rel_dst = os.path.relpath(dst, os.path.abspath(out_dir))
             if store:
                 store(rel_dst, output, src)
             elif not _atomic_write(out_dir, rel_dst, output):
@@ -5179,7 +5179,7 @@ def _shared_page(stage, folder, manifest, changes):
     head, _ = file_head(idx)
     title = head_scalar(head or "", "title") or ""
     link = os.path.relpath(os.path.join(stage.root, ASSET_DIR),
-                           os.path.join(stage.root, folder)).replace(os.sep, "/")
+                           os.path.abspath(os.path.join(stage.root, folder))).replace(os.sep, "/")
     new = text
     for old, name in changes.items():
         new = new.replace(f"]({ASSET_DIR}/{old})", f"]({link}/{name})")
