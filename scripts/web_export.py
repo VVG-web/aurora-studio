@@ -4351,21 +4351,22 @@ def _fetch_page(url: str, token: str = "", known: dict | None = None,
         span.note(http_status=probe.get("_http_status", 0), latency_ms=latency)
         span.finish(status, reason, latency)
     text = ""
-    if not err:
-        text, known_enc = decode_page(raw, enc)
-        if not known_enc:
-            probe["charset_unknown"] = True
-    if context is not None:
-        if err in ("", NOT_MODIFIED):
-            try:
+    try:
+        if context is not None and err in ("", NOT_MODIFIED):
+            context.check()
+        if not err:
+            text, known_enc = decode_page(raw, enc)
+            if context is not None:
                 context.check()
-            except (_NetworkDeadline, Stop) as exc:
-                _trace_network_cutoff(_TRACER, None, exc, after_emit=True, operation="fetch")
-                if isinstance(exc, Stop):
-                    raise
-                return "", _deadline_error(exc)
-        if meta is not None:
-            meta.update(probe)
+            if not known_enc:
+                probe["charset_unknown"] = True
+    except (_NetworkDeadline, Stop) as exc:
+        _trace_network_cutoff(_TRACER, None, exc, after_emit=True, operation="fetch")
+        if isinstance(exc, Stop):
+            raise
+        return "", _deadline_error(exc)
+    if context is not None and meta is not None:
+        meta.update(probe)
     return text, err
 
 
