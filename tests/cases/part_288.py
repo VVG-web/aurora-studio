@@ -68,11 +68,20 @@ def _run(tmp: Path, cfg: str, routes, argv=("--apply",)):
     out = proj / "Sources" / "Web"
 
     def fake_get(url, token="", timeout=0, headers=None, meta=None, **kw):
+        operation = kw.get("context")
+        if operation is not None:
+            operation.check_url(url)
+            operation.admit_send()
         if meta is not None:
             meta.update(final_url=url, _bytes=0, _status="ok", _http_status=200,
                         content_type="text/html; charset=utf-8")
         if url.endswith("/robots.txt"):
-            return b"User-agent: *\nAllow: /\n", "", ""
+            data = b"User-agent: *\nAllow: /\n"
+            if operation is not None:
+                operation.count(len(data), *operation.budget.byte_room())
+            if meta is not None:
+                meta["content_type"] = "text/plain"
+            return data, "", ""
         route = routes.get(url)
         if route is None:
             if meta is not None:
@@ -86,6 +95,8 @@ def _run(tmp: Path, cfg: str, routes, argv=("--apply",)):
                 meta.update(_status="ok", _http_status=304)
             return b"", "", W.NOT_MODIFIED
         data = route if isinstance(route, bytes) else route.encode("utf-8")
+        if operation is not None:
+            operation.count(len(data), *operation.budget.byte_room())
         if meta is not None:
             meta["_bytes"] = len(data)
             if etag:
@@ -367,7 +378,10 @@ def _disk_unknown_length(tmp, cfg, target, page, size, *, stop):
         if url != asset:
             return original(url, *args, **kwargs)
         calls.append(url)
+        operation = kwargs["context"]
+        operation.admit_send()
         raw = W._read_body(Stream(b"a" * size), kwargs["max_bytes"], W._now() + 10)
+        operation.count(len(raw), *operation.budget.byte_room())
         kwargs["meta"].update(_bytes=len(raw), content_type="text/html; charset=utf-8")
         return raw, "", ""
 
@@ -2943,3 +2957,1633 @@ def test_web_disk_posix_ancestor_cache_is_scoped_to_one_transaction(tmp):
             results.append((first, warm))
     assert results[1][0] - results[0][0] == 15, results
     assert results[0][1] == results[1][1] < results[0][0], results
+
+
+@contextlib.contextmanager
+def _deadline_server(route, *, tls=None, tunnel=None):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            route(self)
+
+        def do_CONNECT(self):
+            requests.append(self.path)
+            tunnel(self)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        if tls is not None:
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            scheme = "https" if tls is not None else "http"
+            yield f"{scheme}://127.0.0.1:{server.server_port}", requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@test
+def test_web_fuses_deadline_rejects_late_headers_and_redirect(_tmp):
+    W = _w()
+    now = [0.0]
+    began = []
+    def route(handler):
+        handler.send_response(302)
+        handler.send_header("Location", "/next")
+        handler.end_headers()
+
+    begin = W.http.client.HTTPResponse.begin
+    def late(response):
+        began.append(now[0])
+        begin(response)
+        now[0] = 30.0
+
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: now[0]), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W.http.client.HTTPResponse, "begin", late):
+        budget = W.Budget({}, {})
+        operation = W._NetworkOperation(budget, 30, robots=True)
+        data, _, error = W._get_r(origin + "/robots.txt", "", 30, context=operation)
+        assert data == b"" and error == "robots-timeout", (data, error)
+        assert began == [0.0] and requests == ["/robots.txt"] and budget.requests == 1
+
+
+def _deadline_reply(handler, code, data=b"", *, location=None, etag=None):
+    handler.send_response(code)
+    handler.send_header("Content-Length", str(len(data)))
+    if location:
+        handler.send_header("Location", location)
+    if etag:
+        handler.send_header("ETag", etag)
+    handler.end_headers()
+    if data:
+        handler.wfile.write(data)
+
+
+@test
+def test_web_fuses_deadline_does_not_start_header_read_after_send_returns(_tmp):
+    from threading import Event
+
+    W = _w()
+    now = [0.0]
+    sent = Event()
+    request = W.http.client.HTTPConnection.request
+
+    def route(handler):
+        sent.set()
+        _deadline_reply(handler, 304)
+
+    def send(*args, **kwargs):
+        request(*args, **kwargs)
+        assert sent.wait(2), "the admitted request never reached the loopback server"
+        now[0] = 30.0
+
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: now[0]), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W.http.client.HTTPConnection, "request", send), \
+            patch.object(W.http.client.HTTPResponse, "begin", side_effect=AssertionError("late header read")) as begin:
+        budget = W.Budget({}, {})
+        op = W._NetworkOperation(budget, 30, robots=True)
+        assert W._get_r(origin + "/robots.txt", "", 30, context=op) == (b"", "", "robots-timeout")
+        assert requests == ["/robots.txt"] and budget.requests == 1 and not begin.called
+
+
+@test
+def test_web_fuses_deadline_keeps_tls_verification_direct_and_through_connect(tmp):
+    import select
+    import socket
+    import ssl
+
+    W = _w()
+    tool = shutil.which("openssl")
+    if tool is None and os.name == "nt":
+        raise SkipTest("OpenSSL executable unavailable")
+    assert tool, "OpenSSL executable required for loopback TLS fixture"
+    config = tmp / "req.cnf"
+    config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n"
+                      "[dn]\nCN=127.0.0.1\n[v3]\nsubjectAltName=IP:127.0.0.1\n"
+                      "basicConstraints=critical,CA:TRUE\n", encoding="ascii")
+    cert, key = tmp / "local.crt", tmp / "local.key"
+    subprocess.run([tool, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                    "-config", str(config), "-keyout", str(key), "-out", str(cert)],
+                   check=True, capture_output=True, timeout=15)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    trusted = ssl.create_default_context(cafile=str(cert))
+    untrusted = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    origin_headers = []
+
+    def route(handler):
+        origin_headers.append((handler.headers.get("Authorization"), handler.headers.get("Proxy-Authorization")))
+        _deadline_reply(handler, 200, b"ok")
+
+    def tunnel(handler):
+        assert handler.path == authority and not handler.headers.get("Authorization")
+        with socket.create_connection(("127.0.0.1", int(authority.split(":")[-1])), timeout=2) as upstream:
+            handler.send_response(200)
+            handler.end_headers()
+            try:
+                while True:
+                    readable, _, _ = select.select([handler.connection, upstream], [], [], 2)
+                    if not readable:
+                        return
+                    for incoming in readable:
+                        chunk = incoming.recv(65536)
+                        if not chunk:
+                            return
+                        (upstream if incoming is handler.connection else handler.connection).sendall(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # Closing an invalid TLS handshake is expected.
+
+    with _deadline_server(route, tls=tls) as (origin, requests), \
+            _deadline_server(lambda _: None, tunnel=tunnel) as (proxy, connects), \
+            patch.object(W.urllib.request, "proxy_bypass", return_value=False), \
+            patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]):
+        authority = W.urllib.parse.urlsplit(origin).netloc
+        for proxied in (False, True):
+            for client in (untrusted, trusted):
+                requests.clear()
+                connects.clear()
+                origin_headers.clear()
+                budget = W.Budget({}, {})
+                op = W._NetworkOperation(budget, 30)
+                with patch.object(W._common, "EGRESS_PROXIES", {"https": proxy} if proxied else {}), \
+                        patch.object(ssl, "_create_default_https_context", return_value=client), \
+                        patch.object(ssl, "_create_https_context", return_value=client, create=True):
+                    data, _, err = W._get_r(origin + "/page", "origin-token", 30, context=op)
+                assert connects == ([authority] if proxied else [])
+                if client is untrusted:
+                    assert not data and "tls" in err and not requests and not origin_headers, err
+                    assert budget.requests == budget.bytes == 0
+                else:
+                    assert data == b"ok" and not err and requests == ["/page"], (data, err)
+                    assert origin_headers == [("Bearer origin-token", None)]
+                    assert budget.requests == 1 and budget.bytes == 2
+
+
+@test
+def test_web_fuses_deadline_userinfo_redirect_rejected_before_admission(_tmp):
+    W = _w()
+    seen = []
+    authority, userinfo = "", ""
+
+    def route(handler):
+        path = W.urllib.parse.urlsplit(handler.path).path
+        seen.append((path, handler.headers.get("Authorization")))
+        if path == "/next":
+            _deadline_reply(handler, 200, b"ok")
+        else:
+            _deadline_reply(handler, 302, location=f"http://{userinfo}{authority}/next?hidden=query-secret")
+
+    with _deadline_server(route) as (proxy, requests), \
+            patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W.urllib.request, "proxy_bypass", return_value=False):
+        for proxied in (False, True):
+            origin = "http://fixture.example" if proxied else proxy
+            authority = origin.removeprefix("http://")
+            with patch.object(W._common, "EGRESS_PROXIES", {"http": proxy} if proxied else {}):
+                for path, is_robots in (("/page", False), ("/robots.txt", True), ("/asset.jpg", False)):
+                    for userinfo in ("user-secret:password-secret@", "user-secret@", ""):
+                        seen.clear()
+                        requests.clear()
+                        budget, redirects = W.Budget({}, {}), []
+                        op = W._NetworkOperation(budget, 30, robots=is_robots,
+                                                 redirect=lambda url, _: redirects.append(url))
+                        token = "bearer-secret" if not is_robots else ""
+                        with patch.object(W._common, "_guard", wraps=W._common._guard) as guard:
+                            data, _, err = W._get_r(origin + path, token, 30, context=op)
+                        if userinfo:
+                            assert not data and "userinfo" in err and "secret" not in err, err
+                            assert not redirects and budget.requests == guard.call_count == len(requests) == 1
+                        else:
+                            assert not err and data == b"ok" and len(redirects) == 1, (err, data)
+                            assert budget.requests == guard.call_count == len(requests) == 2
+                            assert seen == [(p, f"Bearer {token}" if token else None) for p in (path, "/next")]
+
+
+@test
+def test_web_fuses_deadline_robots_accepts_only_timely_well_formed_absence(_tmp):
+    W = _w()
+    now = [0.0]
+    status, malformed, late = 404, False, False
+    begin = W.http.client.HTTPResponse.begin
+
+    def route(handler):
+        handler.wfile.write(f"HTTP/1.1 {status} Missing\r\nContent-Length: 3\r\n".encode()
+                            + (b"not a field\r\n" if malformed else b"") + b"\r\nraw")
+
+    def read_headers(response):
+        begin(response)
+        if late:
+            now[0] = 30.0
+
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: now[0]), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W.http.client.HTTPResponse, "begin", read_headers), \
+            patch.object(W.http.client.HTTPResponse, "read1", side_effect=AssertionError("robots body")):
+        def fetch(url):
+            op = W._NetworkOperation(budget, 30, robots=True)
+            meta = {}
+            body, _, err = W._get_r(url, "", 30, meta=meta, context=op)
+            return body, err, op, meta
+
+        for status in (404, 410):
+            for malformed, late in ((False, False), (True, False), (False, True)):
+                now[0] = 0.0
+                requests.clear()
+                budget, robots = W.Budget({}, {}), W.Robots()
+                allowed = not (malformed or late)
+                assert robots.check(origin + "/target", fetch, lambda *_: True, "direct") == (allowed, 0)
+                assert bool(robots.cache) == allowed and budget.bytes == budget.robots_bytes == 0
+                assert requests == ["/robots.txt"] and budget.requests == 1
+
+
+@test
+def test_web_fuses_deadline_late_payload_and_confirmed_partial(_tmp):
+    W = _w()
+    clock = [100.0]
+    trace = []
+    read1 = W.http.client.HTTPResponse.read1
+    close = W.http.client.HTTPResponse.close
+    partial = False
+
+    def read(response, size):
+        trace.append(("read", clock[0], size))
+        if len(trace) == 2:
+            if partial:
+                # This exception confirms only this call's bytes, not the prefix.
+                clock[0] = 130.0
+                raise W.http.client.IncompleteRead(b"c")
+            data = read1(response, size)
+            clock[0] = 130.125
+            return data
+        return read1(response, size)
+
+    def closed(response):
+        trace.append(("close", clock[0]))
+        return close(response)
+
+    with _deadline_server(lambda h: _deadline_reply(h, 200, b"abcdefgh", etag='"discard"')) as (origin, seen), \
+            patch.object(W, "_now", lambda: clock[0]), patch.object(W, "_CHUNK", 2), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W.http.client.HTTPResponse, "read1", read), \
+            patch.object(W.http.client.HTTPResponse, "close", closed):
+        for partial in (False, True):
+            clock[0] = 100.0
+            trace.clear()
+            budget = W.Budget({}, {})
+            op = W._NetworkOperation(budget, 30, robots=True)
+            meta = {}
+            data, _, error = W._get_r(origin + "/robots.txt", "", 30, meta=meta, context=op)
+            assert data == b"" and error == "robots-timeout" and not meta, (data, error, meta)
+            assert budget.bytes == budget.robots_bytes == (3 if partial else 4)
+            assert budget.requests == 1 and not budget.unknown_response
+            assert trace == [("read", 100.0, 2), ("read", 100.0, 2),
+                             ("close", 130.0 if partial else 130.125)], trace
+        assert seen == ["/robots.txt"] * 2
+
+
+@test
+def test_web_fuses_deadline_connect_return_and_redirect_share_window(_tmp):
+    W = _w()
+    now = [0.0]
+    connect = W.http.client.HTTPConnection.connect
+    begin = W.http.client.HTTPResponse.begin
+    late_connect = False
+    redirect_returns = []
+
+    def dial(conn):
+        connect(conn)
+        if late_connect:
+            now[0] = 30.0
+
+    def headers(response):
+        begin(response)
+        if response.status == 302:
+            now[0] = 29.875
+            redirect_returns.append(now[0])
+        else:
+            now[0] = 30.125
+
+    def route(handler):
+        if handler.path == "/robots.txt":
+            _deadline_reply(handler, 302, location="/target")
+        else:
+            _deadline_reply(handler, 404)
+
+    with _deadline_server(route) as (origin, seen), patch.object(W, "_now", lambda: now[0]), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W.http.client.HTTPConnection, "connect", dial), \
+            patch.object(W.http.client.HTTPResponse, "begin", headers):
+        for late_connect in (False, True):
+            now[0] = 0.0
+            budget = W.Budget({}, {})
+            op = W._NetworkOperation(budget, 30, robots=True)
+            assert W._get_r(origin + "/robots.txt", "", 30, context=op)[2] == "robots-timeout"
+            assert budget.requests == (0 if late_connect else 2)
+        assert seen == ["/robots.txt", "/target"] and redirect_returns == [29.875]
+
+
+def _deadline_main(project, origin, *flags, config=None):
+    W = _w()
+    with _in_project(project), patch.object(W.urllib.request, "getproxies", return_value={}), \
+            patch.object(sys, "argv", ["web_export.py", "--out", str(project / "Sources/Web"), *flags]), \
+            contextlib.redirect_stdout(io.StringIO()) as stdout:
+        (project / ".aurora").mkdir(exist_ok=True)
+        (project / "aurora.config.yaml").write_text(config or _cfg(0, 0, url=origin + "/seed",
+            extra="  allow_private: [127.0.0.1]\n  max_minutes: 1\n"), encoding="utf-8")
+        return W.main(), stdout.getvalue()
+
+
+@test
+def test_web_fuses_deadline_robots_validates_declared_length_before_payload(_tmp):
+    W = _w()
+    body = b"User-agent: *\nAllow: /\n"
+    length, wire_body = None, b""
+    read = W.http.client.HTTPResponse.read1
+
+    def serve(handler):
+        header = b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n"
+        if length is not None:
+            header += b"Content-Length: " + length + b"\r\n"
+        handler.wfile.write(header + b"\r\n" + wire_body)
+
+    def fetch(url):
+        op = W._NetworkOperation(budget, 30, robots=True)
+        meta = {}
+        data, _, err = W._get_r(url, "", 30, meta=meta, context=op)
+        return data, err, op, meta
+
+    with _deadline_server(serve) as (origin, requests), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W.http.client.HTTPResponse, "read1", autospec=True, side_effect=read) as reads:
+        for length, wire_body, allow, payload_reads in (
+                (b"9" * 5000, body, False, 0), (b"3x", b"", False, 0),
+                (str(len(body)).encode(), body, True, 1), (b"0", b"", True, 0), (None, body, True, 2)):
+            robots, budget = W.Robots(), W.Budget({}, {})
+            reads.reset_mock()
+            requests.clear()
+            assert robots.check(origin + "/target", fetch, lambda *_: True, "direct") == (allow, 0), (len(length or b""), allow)
+            assert bool(robots.cache) == allow and budget.bytes == (len(wire_body) if allow else 0)
+            assert reads.call_count == payload_reads and requests == ["/robots.txt"] and budget.requests == 1
+
+
+@test
+def test_web_fuses_deadline_truncated_body_memory_tracks_received_bytes(_tmp):
+    import gc
+    import tracemalloc
+    import weakref
+    from types import SimpleNamespace
+
+    W = _w()
+    mib = 2**20
+    payload = b"x" * (4 * mib)
+    refs = []
+    original = W.io.BytesIO
+
+    def storage():
+        buf = original()
+        refs.append(weakref.ref(buf))
+        return buf
+
+    def serve(handler):
+        if handler.path == "/broken-chunk":
+            handler.wfile.write(b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400000\r\n")
+            handler.wfile.write(payload)  # No separator or final chunk.
+        else:
+            handler.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Length: 52428800\r\n\r\n")
+            if handler.path == "/one":
+                handler.wfile.write(b"x")
+
+    with _deadline_server(serve) as (origin, requests), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "RETRIES", 1), \
+            patch.object(W, "io", SimpleNamespace(BytesIO=storage)):
+        def fetch(path, confirmed):
+            budget = W.Budget({}, {})
+            op = W._NetworkOperation(budget, 30)
+            data, _, err = W._call_get(origin + path, "", 30, max_bytes=50 * mib, context=op)
+            assert not data and "incomplete" in err, (path, err)
+            assert budget.bytes == confirmed and budget.requests == 1 and not budget.unknown_response
+
+        started = not tracemalloc.is_tracing()
+        if started:
+            tracemalloc.start()
+        enabled = gc.isenabled()
+        try:
+            for path, confirmed in (("/zero", 0), ("/one", 1)):
+                before = tracemalloc.get_traced_memory()[0]
+                tracemalloc.reset_peak()
+                fetch(path, confirmed)
+                assert tracemalloc.get_traced_memory()[1] - before < 8 * mib, path
+            for switch in (gc.enable, gc.disable):
+                switch()
+                refs.clear()
+                for _ in range(4):
+                    fetch("/broken-chunk", len(payload))
+                    assert all(ref() is None for ref in refs), (switch.__name__, len(refs))
+                assert len(refs) == 4
+            assert requests == ["/zero", "/one"] + ["/broken-chunk"] * 8
+        finally:
+            (gc.enable if enabled else gc.disable)()
+            if started:
+                tracemalloc.stop()
+
+
+@test
+def test_web_fuses_deadline_assets_stage_only_received_bytes_and_retry(tmp):
+    import hashlib
+    import mmap
+
+    W = _w()
+    discarded, retries = [], []
+    payloads = [bytes([i]) * (10 * 2**20) for i in range(4)]
+    links = [f"/{i}.jpg" for i in range(4)]
+    short = iter((b"", b"x"))
+    area_unlink = W._PublicationArea.unlink
+
+    def unlink(area, path, **kwargs):
+        if Path(path).name == "asset-0":
+            discarded.append(Path(path).stat().st_size)
+        return area_unlink(area, path, **kwargs)
+
+    def serve(h):
+        if h.path == "/robots.txt":
+            _deadline_reply(h, 404)
+        elif h.path == "/seed":
+            _deadline_reply(h, 200, _page_links(*links))
+        else:
+            if h.path == links[0]:
+                retries.append(list(tmp.rglob("asset-0")))
+                prefix = next(short, None)
+                if prefix is not None:
+                    h.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Length: 52428800\r\n\r\n" + prefix)
+                    return
+            _deadline_reply(h, 200, payloads[links.index(h.path)])
+
+    with _deadline_server(serve) as (origin, requests), patch.object(W._PublicationArea, "unlink", unlink), \
+            patch.object(mmap, "mmap", side_effect=AssertionError("attachment must not reserve mapping")), \
+            patch.object(W, "RETRY_WAIT", 0.001):
+        rc, stdout = _deadline_main(tmp, origin, "--apply")
+    assert rc == 0 and requests == ["/robots.txt", "/seed", links[0], links[0], *links], (requests, stdout)
+    # Both truncated prefixes fit in the bounded buffer, so neither opens a file.
+    assert discarded == [] and retries == [[], [], []], (discarded, retries)
+    assert not list(tmp.rglob("asset-0")) and not list(tmp.rglob("*.part"))
+    index, = _indexes(tmp / "Sources/Web")
+    assert "status: complete" in index.read_text()
+    assets = index.parent / "_files"
+    manifest = json.loads((assets / "manifest.json").read_text())["assets"]
+    assert len(manifest) == 4
+    for name, entry in manifest.items():
+        expected = payloads[links.index(entry["url"].removeprefix(origin))]
+        sha = hashlib.sha256(expected).hexdigest()
+        assert entry["bytes"] == len(expected) and entry["sha256"] == sha
+        assert hashlib.sha256((assets / name).read_bytes()).hexdigest() == sha
+
+
+@test
+def test_web_fuses_deadline_rejected_mime_does_not_open_asset_stage(tmp):
+    W = _w()
+    body = b"x" * (2 * 2**20)
+    good = b"allowed asset"
+    opens, runs = [], []
+    mode = "denied"
+    create, run = W._PageStage._create, W.TreeRun.run
+
+    def track_create(stage, path):
+        if Path(path).name.startswith("asset-"):
+            opens.append(Path(path).name)
+        return create(stage, path)
+
+    def track_run(tree):
+        runs.append(tree)
+        return run(tree)
+
+    def route(h):
+        if h.path == "/robots.txt":
+            _deadline_reply(h, 404)
+        elif h.path == "/seed":
+            path = "/wrong" if mode == "unknown-extension" else "/wrong.jpg"
+            _deadline_reply(h, 200, page(path))
+        else:
+            data = good if h.path == "/ok.jpg" else body
+            ctype = "image/jpeg" if h.path == "/ok.jpg" or mode == "allowed" else (
+                "application/octet-stream" if mode == "unknown-extension" else "text/html; charset=UTF-8")
+            h.send_response(200)
+            h.send_header("Content-Type", ctype)
+            h.send_header("Content-Length", str(len(data)))
+            h.end_headers()
+            h.wfile.write(data)
+
+    def page(path):
+        return _html("MIME", f'<p>Проверка MIME.</p><img src="{path}"><img src="/ok.jpg">')
+
+    with (_deadline_server(route) as (origin, requests), patch.object(W._PageStage, "_create", track_create),
+          patch.object(W.TreeRun, "run", track_run)):
+        settings = _cfg(0, 0, url=origin + "/seed", extra="  allow_private: [127.0.0.1]\n  max_disk_mb: 1\n")
+        for mode, wrong, reason in (("denied", "/wrong.jpg", "запрещённый Content-Type"),
+                                    ("unknown-extension", "/wrong", "тип не определён")):
+            project = tmp / mode
+            project.mkdir()
+            out = project / "Sources/Web"
+            opens.clear()
+            requests.clear()
+            rc, text = _deadline_main(project, origin, "--apply", config=settings)
+            assert rc == 0 and reason in text and "disk-budget" not in text, (rc, text)
+            assert requests == ["/robots.txt", "/seed", wrong, "/ok.jpg"]
+            assert opens == ["asset-0"], opens
+            assert runs[-1].budget.bytes == len(body) + len(good) + len(page(wrong))
+            index, = _indexes(out)
+            assert "status: complete" in index.read_text()
+            files = index.parent / "_files"
+            asset, = files.glob("*.jpg")
+            assert asset.read_bytes() == good
+            assert f"- вложение пропущено: <{origin}{wrong}>" in (out / "update_log.md").read_text()
+        before = _bundle(index.parent)
+        mode = "allowed"
+        requests.clear()
+        rc, text = _deadline_main(project, origin, "--apply", "--force", config=settings)
+        assert rc == 0 and "Stop: disk-budget" in text, (rc, text)
+        assert requests == ["/robots.txt", "/seed", "/wrong.jpg"]
+        assert _bundle(index.parent) == before and not list(tmp.rglob("*.part"))
+
+
+@test
+def test_web_fuses_deadline_batches_chunked_attachment_and_rolls_back_flush(tmp):
+    import hashlib
+
+    W = _w()
+    sizes = (2 * 2**20, 10 * 2**20)
+    frame = b"40\r\n" + b"x" * 64 + b"\r\n"
+    wire = {n: frame * (n // 64) + b"0\r\n\r\n" for n in sizes}
+    writes, rooms, charges = [], [], []
+    create, room, add = W._PageStage._create, W._PageStage._disk_room, W._PageStage._add
+    active, in_download = set(), False
+    download = W.TreeRun._download_asset
+    size, broken = sizes[0], False
+
+    class TrackedFile:
+        def __init__(self, real, stage):
+            self.real, self.stage = real, stage
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.close()
+
+        def write(self, block):
+            writes.append(len(block))
+            if broken and len(writes) == 2:
+                raise OSError(errno.ENOSPC, "asset flush fault")
+            return self.real.write(block)
+
+        def close(self):
+            self.real.close()
+
+    def track_create(stage, target):
+        file = create(stage, target)
+        if Path(target).name == "asset-0":
+            active.add(stage)
+            return TrackedFile(file, stage)
+        return file
+
+    def track_room(stage, scopes):
+        if in_download:
+            rooms.append(stage)
+        return room(stage, scopes)
+
+    def track_add(stage, n, scopes):
+        if in_download:
+            charges.append((stage, n))
+        return add(stage, n, scopes)
+
+    def track_download(tree, *args):
+        nonlocal in_download
+        in_download = True
+        try:
+            return download(tree, *args)
+        finally:
+            in_download = False
+
+    def route(h):
+        if h.path == "/robots.txt":
+            _deadline_reply(h, 404)
+        elif h.path == "/seed":
+            _deadline_reply(h, 200, _page_links(f"/{size}.jpg"))
+        else:
+            h.send_response(200)
+            h.send_header("Content-Type", "image/jpeg")
+            h.send_header("Transfer-Encoding", "chunked")
+            h.end_headers()
+            try:
+                h.wfile.write(wire[size])
+            except (BrokenPipeError, ConnectionResetError):
+                if not broken:
+                    raise
+
+    with (_deadline_server(route) as (origin, requests), patch.object(W._PageStage, "_create", track_create),
+          patch.object(W.TreeRun, "_download_asset", track_download),
+          patch.object(W._PageStage, "_disk_room", track_room), patch.object(W._PageStage, "_add", track_add)):
+        index, before = None, {}
+        for size, broken in ((sizes[0], False), (sizes[1], True), (sizes[1], False)):
+            active.clear()
+            writes.clear()
+            rooms.clear()
+            charges.clear()
+            requests.clear()
+            rc, text = _deadline_main(tmp, origin, "--apply", "--force")
+            assert requests == ["/robots.txt", "/seed", f"/{size}.jpg"], (rc, requests, text)
+            assert len(active) == 1 and [stage for stage in rooms if stage in active] == list(active), len(rooms)
+            asset_charges = [n for stage, n in charges if stage in active]
+            if broken:
+                assert rc == 2 and len(writes) == 2 and not asset_charges, (rc, writes[:4], asset_charges, text)
+                assert index is not None and _bundle(index.parent) == before
+            else:
+                assert rc == 0 and writes == [2**16] * (size // 2**16) and asset_charges == [size], (
+                    rc, len(writes), len(asset_charges), text)
+                index, = _indexes(tmp / "Sources/Web")
+                before = _bundle(index.parent)
+                manifest = json.loads((index.parent / "_files/manifest.json").read_text())["assets"]
+                name, = manifest
+                sha = hashlib.sha256(b"x" * size).hexdigest()
+                assert hashlib.sha256(before[Path("_files") / name]).hexdigest() == manifest[name]["sha256"] == sha
+            assert not list(tmp.rglob("asset-0")) and not list(tmp.rglob("*.part"))
+
+
+@test
+def test_web_fuses_deadline_staging_failure_reports_disk_error_and_first_stop(tmp):
+    W = _w()
+    clock = [0.0]
+    phase, point, first, interrupted = "", 0.0, False, False
+    tree = None
+    handles, events = {}, []
+    create, unlink, run = W._PageStage._create, W._PublicationArea.unlink, W.TreeRun.run
+    robots = b"User-agent: *\nAllow: /\n"
+    routes = {"/robots.txt": robots, "/old.jpg": b"old", "/new.jpg": b"new"}
+
+    def track_run(current):
+        nonlocal tree
+        tree = current
+        return run(current)
+
+    def fail():
+        clock[0] = point
+        if first:
+            try:
+                tree.budget._hit("run-bytes")
+            except W.Stop:
+                pass
+        if interrupted:
+            signal.raise_signal(signal.SIGINT)
+        raise OSError(errno.ENOSPC, "injected staging failure")
+
+    class TrackedFile:
+        def __init__(self, real):
+            self.real = real
+            self.closing_failed = False
+
+        def write(self, data):
+            if phase == "write":
+                events.append("write-error")
+                fail()
+            return self.real.write(data)
+
+        def close(self):
+            if not self.real.closed:
+                if phase == "close" and point == 60 and not self.closing_failed:
+                    self.closing_failed = True
+                    events.append("close-error")
+                    fail()
+                self.real.close()
+                events.append("close")
+                if phase == "close" and not self.closing_failed:
+                    fail()
+
+    def track_create(stage, path):
+        result = create(stage, path)
+        if phase and Path(path).name == "asset-0":
+            handles[path] = result
+            events.append("open")
+            return TrackedFile(result)
+        return result
+
+    def track_unlink(area, path, **kwargs):
+        if path in handles:
+            assert handles[path].closed, "unlink before closing attachment descriptor"
+            events.append("unlink")
+        return unlink(area, path, **kwargs)
+
+    def route(h):
+        data = _page_links("/new.jpg" if phase else "/old.jpg") if h.path == "/seed" else routes[h.path]
+        _deadline_reply(h, 200, data)
+
+    with (_deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: clock[0]),
+          patch.object(W.TreeRun, "run", track_run), patch.object(W._PageStage, "_create", track_create),
+          patch.object(W._PublicationArea, "unlink", track_unlink)):
+        assert _deadline_main(tmp, origin, "--apply")[0] == 0
+        out = tmp / "Sources/Web"
+        before = _bundle(out)
+        cache = (tmp / W.PAGE_CACHE).read_bytes()
+        cases = [(p, t, prior, False) for p in ("write", "close")
+                 for prior in (False, True) for t in (59.875, 60.0, 60.125)]
+        cases += [(p, 60.125, prior, True) for p in ("write", "close") for prior in (False, True)]
+        for phase, point, first, interrupted in cases:
+            clock[0] = 0.0
+            events.clear()
+            handles.clear()
+            requests.clear()
+            rc, text = _deadline_main(tmp, origin, "--apply", "--force")
+            expected = "run-bytes" if first else "interrupted" if interrupted else "run-time" if point >= 60 else ""
+            stops = [line.split("Stop: ", 1)[1] for line in text.splitlines() if "Stop: " in line]
+            assert (rc, stops, text.count("ENOSPC")) == (130 if interrupted else 2, [expected] if expected else [], 1), (
+                phase, point, first, interrupted, text)
+            assert tree.budget.first_stop == (expected if expected != "interrupted" else "")
+            assert requests == ["/robots.txt", "/seed", "/new.jpg"] and not tree.budget.unknown_response
+            assert tree.budget.bytes == len(robots) + len(_page_links("/new.jpg")) + len(routes["/new.jpg"])
+            failure = ["write-error"] if phase == "write" else ["close-error"] if point == 60 else []
+            assert events == ["open", *failure, "close", "unlink"], events
+            assert _bundle(out) == before and (tmp / W.PAGE_CACHE).read_bytes() == cache
+            assert not list(tmp.rglob("asset-0")) and not list(tmp.rglob("*.part"))
+
+
+@test
+def test_web_fuses_deadline_body_reuses_socket_timeout_without_weakening_cutoff(_tmp):
+    from types import SimpleNamespace
+
+    W = _w()
+    clock = [0.0]
+    applied = [30.0]
+    timeouts, reads = [], []
+
+    def settimeout(seconds):
+        timeouts.append(seconds)
+        applied[0] = seconds
+
+    def read(size):
+        assert size == 1 and 0 < applied[0] <= min(30, 60 - clock[0]), (size, applied, clock)
+        reads.append(clock[0])
+        clock[0] = {0: 1, 1: 30.125, 30.125: 30.2, 30.2: 59.875, 59.875: 60}[clock[0]]
+        return b"x"
+
+    response = SimpleNamespace(headers=Message(), length=6, read1=read,
+        _aurora_socket=SimpleNamespace(gettimeout=lambda: applied[0], settimeout=settimeout))
+    with patch.object(W, "_now", lambda: clock[0]), patch.object(W, "_CHUNK", 1):
+        budget = W.Budget({"max_total_mb": 1}, {"max_total_mb": 1})
+        op = W._NetworkOperation(budget, 30)
+        with patch.object(budget, "byte_room", wraps=budget.byte_room) as room:
+            try:
+                W._read_network_body(response, 6, op)
+            except W._NetworkDeadline:
+                pass
+            else:
+                raise AssertionError("late data accepted")
+        assert room.call_count == 1 and budget.bytes == budget.src_bytes == 5
+        assert reads == [0, 1, 30.125, 30.2, 59.875] and timeouts == [29.5, 0.125]
+
+
+@test
+def test_web_fuses_deadline_cli_minutes_bounds(tmp):
+    W = _w()
+    with _deadline_server(lambda h: _deadline_reply(h, 404 if h.path == "/robots.txt" else 200,
+                                                   b"<html>ok</html>")) as (origin, requests):
+        for scope in ("source", "run"):
+            for value, rc in ((0, 0), (W._MAX_NETWORK_MINUTES, 0),
+                              (W._MAX_NETWORK_MINUTES + 1, 2), ("9" * 4400, 2)):
+                requests.clear()
+                indent = "      " if scope == "source" else "  "
+                cfg = _cfg(0, 0, url=origin + "/seed",
+                           extra=f"{indent}max_minutes: {value}\n  allow_private: [127.0.0.1]\n")
+                actual, out = _deadline_main(tmp, origin, "--apply", "--force", config=cfg)
+                assert actual == rc, (scope, rc, out)
+                assert bool(requests) == (rc == 0), (scope, rc, requests)
+
+
+@test
+def test_web_fuses_deadline_unknown_apply_report_matrix(tmp):
+    W = _w()
+    old = True
+    robots = b"User-agent: *\nAllow: /\n"
+    target = ""
+    first_stop = ""
+    interrupt = False
+    budget = None
+    body_reads = []
+    report_rows = W._report_rows
+    original_run = W.TreeRun.run
+    read1 = W.http.client.HTTPResponse.read1
+
+    def track(run):
+        nonlocal budget
+        budget = run.budget
+        return original_run(run)
+
+    def route(handler):
+        data = {"/robots.txt": robots,
+                "/seed": _page_links("/old.jpg") if old else _page_links("/one.jpg", "/two.jpg", "/three.jpg"),
+                "/old.jpg": b"old", "/one.jpg": b"one", "/two.jpg": b"two", "/three.jpg": b"three"}
+        _deadline_reply(handler, 200, data[handler.path])
+
+    def read(response, size):
+        path = W.urllib.parse.urlsplit(response.geturl()).path
+        body_reads.append(path)
+        if not old and path == target:
+            if first_stop:
+                try:
+                    budget._hit(first_stop)
+                except W.Stop:
+                    pass
+            if interrupt:
+                signal.raise_signal(signal.SIGINT)
+            raise TimeoutError("request-secret-not-for-report")
+        return read1(response, size)
+
+    stages = [(path, stop, sig, True, "") for path in ("/robots.txt", "/seed", "/two.jpg")
+              for stop in ("", "run-bytes") for sig in (False, True)]
+    stages.extend(("/two.jpg", stop, sig, active, fail) for stop in ("", "run-bytes")
+                  for sig in (False, True) for active, fail in ((False, ""), (True, "enospc")))
+    stages.extend(("/two.jpg", stop, False, True, fail) for stop in ("", "run-bytes")
+                  for fail in ("prepare-sigint", "replace-sigint", "disk-stop"))
+    with _deadline_server(route) as (origin, server_paths), patch.object(W.TreeRun, "run", track), \
+            patch.object(W.http.client.HTTPResponse, "read1", read):
+        for i, (target, first_stop, interrupt, active, fail) in enumerate(stages):
+            project = tmp / str(i)
+            project.mkdir()
+            old = True
+            rc, stdout = _deadline_main(project, origin, "--apply")
+            assert rc == 0, stdout
+            out = project / "Sources/Web"
+            folder = _indexes(out)[0].parent
+            old_bundle = _bundle(folder)
+            paths = [out / "update_log.md", *(project / path for path in
+                     (W.PAGE_CACHE, W.SEEDS_CACHE, os.path.join(W.STATE_DIR, "web_cursor.json")))]
+            snapshots = [p.read_bytes() if p.exists() else None for p in paths]
+            replacements = []
+
+            def replace(actual, src, dst):
+                if Path(dst).name == "update_log.md":
+                    replacements.append(Path(src).read_bytes())
+                    if fail == "replace-sigint":
+                        signal.raise_signal(signal.SIGINT)
+                    if fail == "enospc":
+                        raise OSError(errno.ENOSPC, "injected after complete temp")
+                return actual(src, dst)
+
+            def prepare(run):
+                if run.budget.unknown_response:
+                    if fail == "prepare-sigint":
+                        signal.raise_signal(signal.SIGINT)
+                    if fail == "disk-stop":
+                        raise W._DiskLimit()
+                return report_rows(run)
+
+            old = False
+            server_paths.clear()
+            body_reads.clear()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(_on_replace(replace))
+                stack.enter_context(patch.object(W, "_report_rows", prepare))
+                stack.enter_context(patch.object(W, "_NETWORK_CONTINUATION_REPORT", active))
+                for forbidden in ("save_cache", "save_seeds", "save_cursor", "_prune_site"):
+                    stack.enter_context(patch.object(W, forbidden, side_effect=AssertionError(forbidden)))
+                rc, stdout = _deadline_main(project, origin, "--apply", "--prune", "--force")
+            status = "robots-seed" if target == "/robots.txt" else "error"
+            sigint = interrupt or fail.endswith("-sigint")
+            stop = first_stop or ("interrupted" if sigint else "")
+            assert rc == (130 if sigint else 2 if fail else 1), (i, stdout)
+            assert stdout.count(f"{status} · {W._UNKNOWN_RESPONSE}") == 1 and "request-secret" not in stdout, stdout
+            assert stdout.count("прервано (SIGINT)") == sigint, stdout
+            assert stdout.count("Stop:") == bool(stop) and (not stop or f"Stop: {stop}" in stdout), stdout
+            assert stdout.count("промежуточный отчёт не подтверждён") == bool(fail), stdout
+            assert "курсор сохранён" not in stdout and budget.network_interrupted == interrupt
+            expected = ["/robots.txt", "/seed", "/one.jpg", "/two.jpg"]
+            assert server_paths == body_reads == expected[:expected.index(target) + 1], (i, server_paths, body_reads)
+            confirmed = (0 if target == "/robots.txt" else len(robots) if target == "/seed" else
+                         len(robots) + len(_page_links("/one.jpg", "/two.jpg", "/three.jpg")) + 3)
+            assert budget.bytes == confirmed and budget.requests == len(server_paths), i
+            assert budget.unknown_response and _bundle(folder) == old_bundle and not list(out.rglob("*.part"))
+            assert not (project / W.LOCK_FILE).exists() and not list(project.rglob("*.part")), i
+            assert len(replacements) == int(active and fail not in ("prepare-sigint", "disk-stop")), i
+            if replacements:
+                text = replacements[0].decode()
+                assert f"**Stop:** {first_stop or ('interrupted' if interrupt else '-')}\n" in text and "**Next:**" not in text, text
+                assert f"**Confirmed bytes:** {confirmed}\n" in text and "**Continuation:**" in text, text
+            current = [p.read_bytes() if p.exists() else None for p in paths]
+            assert current[1:] == snapshots[1:], i
+            assert current[0] == (replacements[0] if active and not fail else snapshots[0]), i
+            if fail:
+                target = ""
+                rc, stdout = _deadline_main(project, origin, "--apply", "--force")
+                assert rc == 0 and W._UNKNOWN_RESPONSE not in stdout and not (project / W.LOCK_FILE).exists(), stdout
+
+
+@test
+def test_web_fuses_deadline_redirected_asset_distinguishes_robots_denial_from_failure(tmp):
+    W = _w()
+    mode = "old"
+    first_label, candidate_label = "Прежний комплект", "Новый комплект"
+
+    def target(handler):
+        if handler.path == "/robots.txt":
+            if mode == "unavailable":
+                _deadline_reply(handler, 503)
+            else:
+                rule = b"Disallow: /target.jpg" if mode == "deny" else b"Allow: /"
+                _deadline_reply(handler, 200, b"User-agent: *\n" + rule + b"\n")
+        else:
+            _deadline_reply(handler, 404 if mode == "404" else 200, b"candidate-asset")
+
+    def source(handler):
+        if handler.path == "/robots.txt":
+            _deadline_reply(handler, 404)
+        elif handler.path == "/seed":
+            markup = (_page_links("/old.jpg", text=first_label) if mode == "old" else
+                      _html("Кандидат", f'<p>{candidate_label}</p><img src="/new.jpg?private-query=fixture">'))
+            _deadline_reply(handler, 200, markup)
+        elif handler.path == "/old.jpg":
+            _deadline_reply(handler, 200, b"old-asset")
+        else:
+            _deadline_reply(handler, 302, location=other + "/target.jpg?redirect-secret=fixture")
+
+    with _deadline_server(target) as (other, target_requests), _deadline_server(source) as (origin, requests):
+        for case in ("unavailable", "404", "deny"):
+            project = tmp / case
+            project.mkdir()
+            config = _cfg(0, 0, url=origin + "/seed", domain="any", extra="  allow_private: [127.0.0.1]\n")
+            mode = "old"
+            assert _deadline_main(project, origin, "--apply", config=config)[0] == 0
+            out = project / "Sources/Web"
+            folder = _indexes(out)[0].parent
+            before = _bundle(folder)
+            assert any(v == b"old-asset" for v in before.values())
+            mode = case
+            requests.clear()
+            target_requests.clear()
+            rc, stdout = _deadline_main(project, origin, "--apply", "--force", config=config)
+            assert requests == ["/robots.txt", "/seed", "/new.jpg?private-query=fixture"]
+            expected_tail = ["/target.jpg?redirect-secret=fixture"] if case == "404" else []
+            assert target_requests == ["/robots.txt", *expected_tail]
+            assert not (project / W.LOCK_FILE).exists() and not list(out.rglob("*.part"))
+            if case == "deny":
+                assert rc == 0 and candidate_label in (folder / "index.md").read_text(), stdout
+                assert not json.loads((folder / "_files/manifest.json").read_text())["assets"]
+                report = (out / "update_log.md").read_text()
+                assert "вложение пропущено" in report and origin + "/new.jpg" in report, report
+                assert "private-query" not in report and "redirect-secret" not in report
+            else:
+                assert rc == 1 and _bundle(folder) == before, (case, rc, stdout)
+                assert ("robots-unavailable" if case == "unavailable" else "404") in stdout
+                mode = "allow"
+                rc, stdout = _deadline_main(project, origin, "--apply", "--force", config=config)
+                assert rc == 0 and candidate_label in (folder / "index.md").read_text(), stdout
+                current = json.loads((folder / "_files/manifest.json").read_text())["assets"]
+                name, = current
+                assert (folder / "_files" / name).read_bytes() == b"candidate-asset"
+
+
+@test
+def test_web_fuses_deadline_many_policy_skips_publish_journal_with_bounded_memory(tmp):
+    import tracemalloc
+
+    W = _w()
+    count = 20_000
+    paths = [f"/denied/{i}/{'x' * 100}.jpg" for i in range(count)]
+    original_html = _html("Отказы", '<p>Текст страницы.</p>' + ''.join(
+        f'<img src="{path}?private=fixture" alt="Ссылка {i}"> ' for i, path in enumerate(paths)))
+    html = original_html
+    real_journal = W._write_journal
+    peaks = []
+
+    def journal(*args, **kwargs):
+        already_tracing = tracemalloc.is_tracing()
+        if not already_tracing:
+            tracemalloc.start()
+        tracemalloc.reset_peak()
+        before = tracemalloc.get_traced_memory()[0]
+        try:
+            return real_journal(*args, **kwargs)
+        finally:
+            peaks.append(tracemalloc.get_traced_memory()[1] - before)
+            if not already_tracing:
+                tracemalloc.stop()
+
+    def route(h):
+        if h.path == "/robots.txt":
+            _deadline_reply(h, 200, b"User-agent: *\nDisallow: /denied/\n")
+        else:
+            _deadline_reply(h, 200, html)
+
+    def reject_report(fallback, old, new):
+        if Path(new).name == "update_log.md":
+            raise OSError(errno.ENOSPC, "injected report install failure")
+        return fallback(old, new)
+
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_write_journal", journal):
+        settings = _cfg(0, 0, url=origin + "/seed", extra="  allow_private: [127.0.0.1]\n  max_assets: 1\n")
+        rc, stdout = _deadline_main(tmp, origin, "--apply", config=settings)
+        assert rc == 0 and requests == ["/robots.txt", "/seed"], stdout[-500:]
+        assert max(peaks) < 2**20, peaks
+        report = tmp / "Sources/Web/update_log.md"
+        before = report.read_bytes()
+        lines = before.decode().splitlines()
+        skips = [line for line in lines if line.startswith("- вложение пропущено:")]
+        expected = {f"- вложение пропущено: <{origin}{path}>" for path in paths}
+        assert len(skips) == count and set(skips) == expected, (len(skips), skips[:2], list(expected - set(skips))[:2])
+        assert b"private=fixture" not in before, "query leaked into journal"
+        html = original_html.replace(b"/denied/", b"/denied/new/")
+        attempts = len(peaks)
+        requests.clear()
+        with _on_replace(reject_report):
+            rc, _ = _deadline_main(tmp, origin, "--apply", "--force", config=settings)
+        assert len(peaks) > attempts and rc == 2 and requests == ["/robots.txt", "/seed"], (rc, requests, peaks)
+        assert report.read_bytes() == before and not list(tmp.rglob("*.part")), "partial journal replaced A"
+        requests.clear()
+        rc, _ = _deadline_main(tmp, origin, "--apply", "--force", config=settings)
+        assert rc == 0 and requests == ["/robots.txt", "/seed"] and max(peaks) < 2**20, peaks
+        after = report.read_text()
+        assert set(line for line in after.splitlines() if line.startswith("- вложение пропущено:")) == {
+            line.replace("/denied/", "/denied/new/", 1) for line in expected}
+        assert after.count("- вложение пропущено:") == count and "private=fixture" not in after
+
+
+@test
+def test_web_fuses_deadline_journal_stage_checks_scope_budget_once(tmp):
+    W = _w()
+    limits = {None: 1, **dict.fromkeys(range(256), 1)}
+    usage = W._DiskUsage()
+
+    class Counts(dict):
+        visits = 0
+
+        def get(self, *args):
+            self.visits += 1
+            return super().get(*args)
+
+    usage.bytes = Counts()
+    area = None
+    with _in_project(tmp):
+        try:
+            area = W._PublicationArea(str(tmp / "mirror"))
+            area.admit()
+            with W._PageStage(area, usage, limits) as stage:
+                path = stage.write_blocks("journal", (b"row\n" for _ in range(1000)))
+                assert usage.bytes.visits == len(limits), usage.bytes.visits
+                assert Path(path).stat().st_size == 4000 and set(stage.added.values()) == {4000}
+            usage.bytes[255] = 2**20 - 3
+            with W._PageStage(area, usage, limits) as stage:
+                try:
+                    stage.write_blocks("journal", (b"ab", b"cd"))
+                except W._DiskLimit:
+                    assert not any(stage.added.values()), stage.added
+                else:
+                    raise AssertionError("most constrained scope did not stop the journal")
+        finally:
+            if area is not None:
+                area.close()
+
+
+@test
+def test_web_fuses_deadline_crawl_delay_has_stable_status_without_publishing(tmp):
+    W = _w()
+    clock, waits = [0.0], []
+    case, room, candidate = "", 0.0, False
+    old = _page_links("/old.jpg", text="Прежний комплект с вложением")
+    new = _page_links(text="Новый комплект после паузы")
+    rules = b"User-agent: *\nAllow: /\nCrawl-delay: 4\n"
+
+    def pause(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    def target(h):
+        if h.path == "/robots.txt":
+            _deadline_reply(h, 200, rules)
+        else:
+            _deadline_reply(h, 200, new if h.path == "/candidate" else b"candidate-asset")
+
+    def source(h):
+        if h.path == "/robots.txt":
+            if candidate and case == "page-direct":
+                target(h)
+            else:
+                _deadline_reply(h, 404)
+        elif h.path == "/old.jpg":
+            _deadline_reply(h, 200, b"old-asset")
+        elif h.path == "/new.jpg" or (candidate and case == "page-redirect"):
+            _deadline_reply(h, 302, location=other + ("/candidate" if case == "page-redirect" else "/target.jpg"))
+        elif not candidate or case == "page-direct":
+            _deadline_reply(h, 200, new if candidate else old)
+        else:
+            link = other + "/target.jpg" if case == "asset-direct" else "/new.jpg"
+            _deadline_reply(h, 200, _page_links(link, text="Новый комплект после паузы"))
+
+    robots_check = W.TreeRun._robots_check
+
+    def near_deadline(run, url, *args, **kwargs):
+        if candidate and (url.startswith(other + "/") or case == "page-direct"):
+            clock[0] = 60.0 - room
+        return robots_check(run, url, *args, **kwargs)
+
+    with _deadline_server(target) as (other, targets), _deadline_server(source) as (origin, requests), \
+            patch.object(W.TreeRun, "_robots_check", near_deadline), patch.object(W, "_now", lambda: clock[0]), \
+            patch.object(W.time, "sleep", pause):
+        for case in ("page-direct", "page-redirect", "asset-direct", "asset-redirect"):
+            for room in (3.875, 4.0, 4.125):
+                project = tmp / f"{case}-{room}"
+                project.mkdir()
+                settings = _cfg(0, 0, url=origin + "/seed", domain="any",
+                                extra="  allow_private: [127.0.0.1]\n  max_minutes: 1\n")
+                candidate, clock[0] = False, 0.0
+                assert _deadline_main(project, origin, "--apply", config=settings)[0] == 0
+                out = project / "Sources/Web"
+                previous = _indexes(out)[0].parent
+                before = _bundle(previous)
+                candidate, clock[0] = True, 0.0
+                waits.clear()
+                requests.clear()
+                targets.clear()
+                rc, stdout = _deadline_main(project, origin, "--apply", "--force", config=settings)
+                allowed = room > 4
+                assert waits == ([4] if allowed else []), (case, room, waits, stdout)
+                expected = ["/robots.txt"] if case != "page-direct" else []
+                if expected and allowed:
+                    expected.append("/candidate" if case == "page-redirect" else "/target.jpg")
+                assert targets == expected, (case, room, targets)
+                source_requests = ["/robots.txt"]
+                if case != "page-direct" or allowed:
+                    source_requests.append("/seed")
+                if case == "asset-redirect":
+                    source_requests.append("/new.jpg")
+                assert requests == source_requests, (case, room, requests)
+                if allowed:
+                    assert rc == 0 and any("Новый комплект после паузы" in p.read_text() for p in _indexes(out)), stdout
+                else:
+                    assert "robots-crawl-delay" in stdout and "robots-unavailable" not in stdout, (case, room, stdout)
+                    assert _bundle(previous) == before and len(_indexes(out)) == 1
+                    if case.startswith("page"):
+                        assert "robots-crawl-delay" in stdout and "robots-redirect" not in stdout
+
+
+@test
+def test_web_fuses_deadline_late_attachment_preserves_bundle(tmp):
+    W = _w()
+    clock = [0.0]
+    candidate = False
+    mode = ""
+    budget = None
+    handled = []
+    original_run = W.TreeRun.run
+    staged_flush = W._StagedBody._flush
+    robots, a, b = b"User-agent: *\nAllow: /\n", _page_links("/old.jpg"), _page_links("/one.jpg", "/two.jpg")
+
+    def track(run):
+        nonlocal budget
+        budget = run.budget
+        return original_run(run)
+
+    def route(handler):
+        data = {"/robots.txt": robots, "/seed": b if candidate else a,
+                "/old.jpg": b"old", "/one.jpg": b"one", "/two.jpg": b"two"}
+        _deadline_reply(handler, 200, data[handler.path])
+
+    def flush(body, chunk):
+        staged_flush(body, chunk)
+        if mode and chunk == b"two":
+            assert body.file and not body.file.closed and Path(body.path).stat().st_size == 3
+            handled.append((clock[0], len(chunk)))
+            clock[0] = 60.0
+            if mode.startswith("sigint"):
+                if mode.endswith("first"):
+                    try:
+                        budget._hit("run-bytes")
+                    except W.Stop:
+                        pass
+                signal.raise_signal(signal.SIGINT)
+
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: clock[0]), \
+            patch.object(W.TreeRun, "run", track), patch.object(W._StagedBody, "_flush", flush):
+        project = tmp / "tree"
+        project.mkdir()
+        assert _deadline_main(project, origin, "--apply")[0] == 0
+        folder, = _indexes(project / "Sources/Web")
+        before = _bundle(folder.parent)
+        candidate = True
+        for mode, expected, reason in (("deadline", 0, "run-time"), ("sigint", 130, "interrupted"),
+                                        ("sigint-first", 130, "run-bytes")):
+            clock[0] = 0.0
+            requests.clear()
+            with patch.object(W, "_prune_site", side_effect=AssertionError("unexpected prune")):
+                rc, stdout = _deadline_main(project, origin, "--apply", "--prune", "--force")
+            assert (rc, stdout.count(f"Stop: {reason}")) == (expected, 1), stdout
+            assert budget.bytes == len(robots) + len(b) + 6 and not budget.unknown_response
+            assert requests == ["/robots.txt", "/seed", "/one.jpg", "/two.jpg"]
+            assert _bundle(folder.parent) == before and not list(project.rglob("*.part"))
+            assert not list(project.rglob("asset-1")) and not list(project.rglob("asset-0"))
+        assert handled == [(0.0, 3)] * 3
+        mode = ""
+        clock[0] = 0.0
+        assert _deadline_main(project, origin, "--apply", "--force")[0] == 0
+        assert _bundle(folder.parent) != before
+
+
+@test
+def test_web_robots_deadline_complete_framing_and_caps(_tmp):
+    W = _w()
+    complete = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    raw = {"/fixed": b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntext",
+           "/empty": b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+           "/chunk": complete + b"4\r\ntext\r\n0\r\n\r\n",
+           "/torn-chunk": complete + b"4\r\ntext\r\n0\r\n",
+           "/torn-404": b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n",
+           "/missing": b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"}
+
+    def route(handler):
+        handler.wfile.write(raw[handler.path])
+
+    scenarios = [("/fixed", 4, b"text", "", 4), ("/empty", 4, b"", "", 0),
+                 ("/chunk", 5, b"text", "", 4), ("/chunk", 4, b"", "слишком большой", 4),
+                 ("/torn-chunk", 5, b"", "incomplete", 4), ("/torn-404", 4, b"", "incomplete", 0),
+                 ("/missing", 4, b"", "HTTP 404", 0)]
+    with _deadline_server(route) as (origin, seen), patch.object(W, "RETRIES", 1), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]):
+        for path, cap, body, why, payload in scenarios:
+            budget = W.Budget({}, {})
+            op = W._NetworkOperation(budget, 30, robots=True)
+            data, _, error = W._get_r(origin + path, "", 30, max_bytes=cap, context=op)
+            assert data == body and (why in error if why else not error), (path, data, error)
+            assert budget.requests == 1 and budget.robots_bytes == budget.bytes == payload, path
+            assert not budget.unknown_response, path
+        assert seen == [path for path, *_ in scenarios]
+
+
+@test
+def test_web_fuses_deadline_retry_pause_and_ordering(_tmp):
+    W = _w()
+    now = [0.0]
+    sleeps = []
+    begin = W.http.client.HTTPResponse.begin
+    fail_by = 0.0
+    fail_count = 0
+
+    def transient(response):
+        nonlocal fail_count
+        begin(response)
+        if fail_count:
+            fail_count -= 1
+            now[0] = fail_by
+            raise ConnectionResetError("reset after header read")
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    with _deadline_server(lambda h: _deadline_reply(h, 200, b"ok")) as (origin, requests), \
+            patch.object(W, "_now", lambda: now[0]), patch.object(W.time, "sleep", sleep), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W.http.client.HTTPResponse, "begin", transient):
+        for difference, expected in ((0.125, 2), (0, 1), (-0.125, 1)):
+            now[0], fail_count = 0.0, 1
+            fail_by = 30.0 - W.RETRY_WAIT - difference
+            requests.clear()
+            sleeps.clear()
+            budget = W.Budget({}, {})
+            op = W._NetworkOperation(budget, 30, robots=True)
+            data, _, err = W._get_r(origin + "/robots.txt", "", 30, context=op)
+            assert (data == b"ok" and not err) == (expected == 2), (data, err)
+            assert budget.requests == expected and requests == ["/robots.txt"] * expected
+            assert sleeps == ([W.RETRY_WAIT] if expected == 2 else [])
+            if expected == 1:
+                assert err.endswith("(попыток: 1)"), err
+        for source, run, parent_seconds, expected in ((1, 1, 60, "source-time"),
+                (2, 1, 60, "run-time"), (2, 2, 60, "body-deadline"), (0, 0, 120, "robots-timeout")):
+            now[0] = 0.0
+            budget = W.Budget({"max_minutes": run}, {"max_minutes": source})
+            # Local robots would expire at minute 01:00 as well in the first three cases.
+            parent = W._NetworkOperation(budget, parent_seconds / 2)
+            now[0] = 30.0 if parent_seconds == 60 else 0.0
+            current = W._NetworkOperation(budget, 30, robots=True, parent=parent)
+            now[0] = current.deadline
+            try:
+                current.check()
+            except (W.Stop, W._NetworkDeadline) as exc:
+                assert str(exc) == expected, (source, run, parent_seconds, exc)
+            else:
+                raise AssertionError("admission at deadline")
+
+
+@test
+def test_web_fuses_deadline_framing_timeout_retries_with_known_payload_count(_tmp):
+    from threading import Event
+
+    W = _w()
+    release = Event()
+    first, framing = True, b""
+
+    def route(handler):
+        nonlocal first
+        if not first:
+            _deadline_reply(handler, 200, b"ok")
+            return
+        first = False
+        handler.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + framing)
+        release.wait(1)
+
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: 0.0), \
+            patch.object(W.time, "sleep", return_value=None) as sleep, patch.object(W, "RETRY_WAIT", 0.01), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]):
+        for framing, confirmed in ((b"", 0), (b"3\r\nabc\r", 3), (b"3\r\nabc\r\n", 3),
+                                   (b"3\r\nabc\r\n0\r\nX-Test: prefix", 3)):
+            first = True
+            requests.clear()
+            sleep.reset_mock()
+            budget = W.Budget({}, {})
+            meta = {}
+            op = W._NetworkOperation(budget, 0.075)
+            data, _, err = W._get_r(origin + "/chunk", "", 0.075, meta=meta, context=op)
+            assert not err and data == b"ok" and meta["_attempts"] == 2, (framing, data, err, meta)
+            assert not budget.unknown_response and budget.bytes == confirmed + 2, framing
+            assert requests == ["/chunk"] * 2 and budget.requests == 2 and sleep.call_count == 1
+        release.set()
+
+
+@test
+def test_web_fuses_deadline_trace_rejects_late_304_payload_and_eof(_tmp):
+    from types import SimpleNamespace
+
+    W = _w()
+    clock = [0.0]
+    advance, route_kind = 0.0, ""
+    closed, spans = [], []
+    reader, close, begin = (getattr(W.http.client.HTTPResponse, name) for name in ("read1", "close", "begin"))
+
+    @contextlib.contextmanager
+    def span(*_, **kwargs):
+        record = SimpleNamespace(metrics={}, status="", reason="", attributes=kwargs)
+        spans.append(record)
+        yield record
+
+    def route(handler):
+        if route_kind == "304":
+            _deadline_reply(handler, 304, etag="validator-secret")
+        elif route_kind == "body":
+            _deadline_reply(handler, 200, b"payload-secret", etag="validator-secret")
+        else:
+            handler.wfile.write(b"HTTP/1.0 200 OK\r\nETag: validator-secret\r\n\r\n")
+
+    def headers(response):
+        begin(response)
+        if route_kind == "304":
+            clock[0] = advance
+
+    def read(response, size):
+        data = reader(response, size)
+        clock[0] = advance
+        return data
+
+    def cleanup(response):
+        closed.append(response)
+        close(response)
+
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: clock[0]), \
+            patch.object(W, "_TRACER", SimpleNamespace(span=span)), patch.object(W, "_RUN_STATS", {}), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W.http.client.HTTPResponse, "begin", headers), \
+            patch.object(W.http.client.HTTPResponse, "read1", read), \
+            patch.object(W.http.client.HTTPResponse, "close", cleanup):
+        scenarios = [(kind, "", when) for kind in ("304", "body", "eof") for when in (-0.125, 0, 0.125)]
+        scenarios += [("body", scope, 0) for scope in ("source-time", "run-time")]
+        for route_kind, stop, offset in scenarios:
+            clock[0] = 0.0
+            spans.clear()
+            closed.clear()
+            requests.clear()
+            budget = W.Budget({"max_minutes": int(stop == "run-time")},
+                              {"max_minutes": int(stop == "source-time")})
+            op = W._NetworkOperation(budget, 30)
+            advance = op.deadline + offset
+            meta = {"etag": "old"}
+            try:
+                data, _, err = W._get_r(origin + "/?url-secret", "", 30, {"If-None-Match": "old"},
+                                         meta=meta, context=op)
+            except W.Stop as exc:
+                assert exc.reason == stop == budget.first_stop
+            else:
+                assert not stop
+                if offset >= 0:
+                    assert not data and W.BODY_REFUSED_PREFIXES[1] in err
+                elif route_kind == "304":
+                    assert err == W.NOT_MODIFIED and meta["_http_status"] == 304
+                else:
+                    assert not err and data == (b"payload-secret" if route_kind == "body" else b"")
+            assert len(spans) == 1 and spans[0].metrics["attempt"] == 1
+            assert budget.requests == len(requests) == 1 and closed and all(r.isclosed() for r in closed)
+            assert budget.bytes == (len(b"payload-secret") if route_kind == "body" else 0)
+            if offset >= 0:
+                event = spans[0]
+                assert meta == {"etag": "old"} and "secret" not in repr(event)
+                assert "http_status" not in event.metrics and "bytes" not in event.metrics
+                assert (event.status, event.reason) == (("stopped", stop) if stop else ("timeout", "body_deadline"))
+
+
+@test
+def test_web_fuses_deadline_rechecks_after_real_trace_emit(tmp):
+    W = _w()
+    import timing
+
+    clock = [0.0]
+    advance, cutoff_path = 60.0, None
+    status, candidate = 200, False
+    observed = []
+    trace_name = "http.get"
+    old = _page_links(text="Прежняя статья с достаточным текстом.")
+    new = _page_links(text="Новый кандидат с достаточным текстом.")
+
+    class AdvanceOnEmit(timing.Tracer):
+        def emit(self, span):
+            super().emit(span)
+            if span.name == trace_name and requests[-1:] == [cutoff_path]:
+                observed.append(span.metrics.get("http_status"))
+                clock[0] = advance
+
+    def route(handler):
+        if handler.path == "/robots.txt":
+            _deadline_reply(handler, 404)
+            return
+        headers.append(handler.headers.get("If-None-Match"))
+        _deadline_reply(handler, status, (new if candidate else old) if status == 200 else b"",
+                        etag="candidate-secret" if candidate else "old-etag")
+
+    headers = []
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: clock[0]), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]):
+        for status in (200, 304):
+            for advance in (59.875, 60.0, 60.125):
+                run_dir = tmp / f"get-{status}-{advance}"
+                run_dir.mkdir()
+                cutoff_path = "/test?query-secret=fixture"
+                clock[0] = 0.0
+                requests.clear()
+                observed.clear()
+                trace = AdvanceOnEmit(str(run_dir))
+                budget = W.Budget({}, {})
+                op = W._NetworkOperation(budget, 30)
+                meta = {"etag": "old-etag"}
+                with patch.object(W, "_TRACER", trace), patch.object(W, "_RUN_STATS", {}):
+                    data, _, err = W._get_r(origin + cutoff_path, "", 30, {"If-None-Match": "old-etag"},
+                                             meta=meta, context=op)
+                assert observed == [status] and requests == [cutoff_path] and budget.requests == 1
+                assert budget.bytes == (len(old) if status == 200 else 0)
+                log = (run_dir / "timing.jsonl").read_text()
+                denied = [e for e in map(json.loads, log.splitlines()) if e["name"] == "http.get.acceptance"]
+                assert "query-secret" not in log and "old-etag" not in log
+                if advance < op.deadline:
+                    assert not denied and meta["_http_status"] == status
+                    assert (data, err) == ((old, "") if status == 200 else (b"", W.NOT_MODIFIED))
+                else:
+                    assert not data and W.BODY_REFUSED_PREFIXES[1] in err and meta == {"etag": "old-etag"}
+                    event, = denied
+                    assert event["status"] == "timeout" and event["reason"] == "body_deadline"
+                    assert "http_status" not in event.get("metrics", {})
+        cases = [(name, code, point) for name in ("http.get", "http.fetch")
+                 for code in (200, 304) for point in (59.875, 60.0, 60.125)]
+        for trace_name, status_code, point in cases:
+            project = tmp / f"apply-{trace_name}-{status_code}-{point}"
+            project.mkdir()
+            cutoff_path, status, candidate = None, 200, False
+            clock[0] = 0.0
+            assert _deadline_main(project, origin, "--apply")[0] == 0
+            folder = _indexes(project / "Sources/Web")[0].parent
+            snapshot = _bundle(folder)
+            cache = project / W.PAGE_CACHE
+            former_cache = cache.read_bytes()
+            clock[0], cutoff_path, status, candidate, advance = 0.0, "/seed", status_code, True, point
+            observed.clear()
+            requests.clear()
+            headers.clear()
+            trace = AdvanceOnEmit(str(project))
+            with patch.object(W, "_new_tracer", return_value=trace), \
+                    patch.object(W, "decode_page", wraps=W.decode_page) as decode:
+                rc, stdout = _deadline_main(project, origin, "--apply")
+            assert decode.call_count == int(status_code == 200 and point < 60.0), (trace_name, status_code, point)
+            assert rc == 0 and observed == [status_code], (trace_name, status_code, point, stdout)
+            assert requests == ["/robots.txt", "/seed"] and headers == ["old-etag"]
+            trace_text = (project / "timing.jsonl").read_text()
+            assert "candidate-secret" not in trace_text
+            events = list(map(json.loads, trace_text.splitlines()))
+            attempts = [e for e in events if e["name"] == "http.get"]
+            assert len(attempts) == 2
+            assert sum(e.get("metrics", {}).get("bytes", 0) for e in attempts) == (len(new) if status_code == 200 else 0)
+            denied = [e for e in events if e["name"].endswith(".acceptance")]
+            if point < 60.0:
+                assert not denied and "Stop: run-time" not in stdout
+                assert ("304)" in stdout) == (status_code == 304)
+                assert (snapshot == _bundle(folder)) == (status_code == 304)
+                assert (b"candidate-secret" in cache.read_bytes()) == (status_code == 200)
+            else:
+                assert stdout.count("Stop: run-time") == 1 and "304)" not in stdout, stdout
+                assert snapshot == _bundle(folder) and former_cache == cache.read_bytes()
+                event, = denied
+                assert event["name"] == trace_name + ".acceptance"
+                assert (event["status"], event["reason"]) == ("stopped", "run-time")
+
+
+@test
+def test_web_fuses_deadline_retry_backoff_sigint_is_prompt_and_releases_writer(tmp):
+    from threading import Event, Thread
+    from time import monotonic
+
+    W = _w()
+    normal = False
+    def route(handler):
+        if normal or handler.path == "/robots.txt":
+            _deadline_reply(handler, 200, b"User-agent: *\nAllow: /\n" if handler.path == "/robots.txt" else _page_links())
+        # Otherwise close before status, causing a retryable disconnect.
+
+    real_sleep = W.time.sleep
+    sleep_started = Event()
+    send, first_stop = None, ""
+    run_method = W.TreeRun.run
+    budget = None
+
+    def track(run):
+        nonlocal budget
+        budget = run.budget
+        return run_method(run)
+
+    def backoff(seconds):
+        assert seconds == 5
+        if first_stop:
+            with contextlib.suppress(W.Stop):
+                budget._hit(first_stop)
+        sleep_started.set()
+        real_sleep(seconds)
+
+    def interrupt():
+        nonlocal send
+        if sleep_started.wait(2):
+            real_sleep(0.05)
+            send = monotonic()
+            os.kill(os.getpid(), signal.SIGINT)
+
+    with _deadline_server(route) as (origin, requests), patch.object(W.TreeRun, "run", track):
+        for first_stop in ("", "run-bytes"):
+            project = tmp / (first_stop or "no-stop")
+            project.mkdir()
+            normal = False
+            requests.clear()
+            sleep_started.clear()
+            send = None
+            thread = Thread(target=interrupt, daemon=True)
+            thread.start()
+            with patch.object(W.time, "sleep", backoff), patch.object(W, "RETRY_WAIT", 5):
+                rc, stdout = _deadline_main(project, origin, "--apply")
+            after = monotonic()
+            thread.join()
+            assert rc == 130 and send is not None and after - send < 2, (rc, send, after, stdout)
+            assert stdout.count("Stop:") == 1 and f"Stop: {first_stop or 'interrupted'}" in stdout
+            assert requests == ["/robots.txt", "/seed"] and not (project / W.LOCK_FILE).exists()
+            normal = True
+            rc, stdout = _deadline_main(project, origin, "--apply", "--force")
+            assert rc == 0 and _indexes(project / "Sources/Web") and not (project / W.LOCK_FILE).exists(), stdout
+
+
+@test
+def test_web_robots_deadline_applicable_hit_and_crawl_boundary(_tmp):
+    W = _w()
+    clock = [0.0]
+    sleeps = []
+    data = b"User-agent: *\nDisallow: /search?q=\nDisallow: /private%2F\nCrawl-delay: 4\n"
+    policy = lambda host, port: True
+    robots = W.Robots()
+
+    with _deadline_server(lambda h: _deadline_reply(h, 200, data)) as (origin, seen), \
+            patch.object(W, "_now", lambda: clock[0]), patch.object(W.time, "sleep", sleeps.append), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]):
+        budget = W.Budget({}, {})
+
+        def fetch(url):
+            op = W._NetworkOperation(budget, 30, robots=True)
+            meta = {}
+            body, _, err = W._get_r(url, "", 30, meta=meta, context=op)
+            return body, err, op, meta
+
+        assert robots.check(origin + "/search?q=", fetch, policy, "direct") == (False, 4)
+        with patch.object(W.socket, "getaddrinfo", side_effect=AssertionError("DNS on applicable hit")):
+            assert robots.check(origin + "/private%2f", fetch, policy, "direct") == (False, 4)
+            assert robots.check(origin + "/private/", fetch, policy, "direct") == (True, 4)
+        assert budget.requests == 1 and seen == ["/robots.txt"]
+        assert robots.check(origin + "/allowed", fetch, policy, "changed-policy") == (True, 4)
+        assert budget.requests == 2 and seen == ["/robots.txt"] * 2
+        for left, delay, ok in ((3.875, 4, False), (4.0, 4, False), (4.125, 4, True), (10, 6, False)):
+            clock[0] = 0.0
+            op = W._NetworkOperation(budget, 30, robots=True)
+            clock[0] = 30 - left
+            assert W.TreeRun._crawl_allowed(op, delay) is ok
+        assert sleeps == [4]

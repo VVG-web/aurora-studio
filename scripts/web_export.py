@@ -32,19 +32,25 @@ import gzip
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 import re
 import secrets
+import signal
 import socket
 import ssl
 import stat
 import subprocess
 import sys
+import threading
 import time
-from contextlib import contextmanager, nullcontext
+import zlib
+from collections import OrderedDict
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date, timedelta
 from functools import lru_cache
+from itertools import chain
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -249,36 +255,72 @@ def _timed_info(info: dict, started: float) -> dict:
     return info
 
 
+@contextmanager
+def _closing_response(response):
+    try:
+        yield response
+    finally:
+        failing = sys.exc_info()[0] is not None
+        try:
+            response.close()
+        except OSError:
+            if not failing:
+                raise
+
+
 def _attempt(req, timeout: int, limit: int, meta: dict | None,
-             conditional: bool, resolve=None) -> tuple:
+             conditional: bool, resolve=None, context=None) -> tuple:
     """Одна физическая попытка. → (байты, кодировка, ошибка, приватный замер)."""
     started = _now()
     info = {"http_status": 0, "bytes": None, "status": "unknown",
             "reason": "unknown", "retry": False, "latency_ms": 0.0}
     try:
         extra = {"resolve": resolve} if resolve is not None else {}
-        with guarded_urlopen(req, timeout=timeout, allow_private=ALLOW_PRIVATE, **extra) as r:
+        if context is not None:
+            extra["context"] = context
+        response = guarded_urlopen(req, timeout=timeout, allow_private=ALLOW_PRIVATE, **extra)
+        with (_closing_response(response) if context is not None else response) as r:
+            if context is not None:
+                context.check()
             code = getattr(r, "status", None)
             if not code and hasattr(r, "getcode"):
                 code = r.getcode()
             info["http_status"] = int(code or 0)
+            ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if context is not None:
+                staged = context.staged_body
+                rejected = staged is not None and bool(_asset_format(staged.ext, ctype)[1])
+                data, received = _read_network_body(r, limit, context, rejected=rejected)
+                context.check()
             if meta is not None:
                 meta["etag"] = r.headers.get("ETag") or ""
                 meta["modified"] = r.headers.get("Last-Modified") or ""
                 meta["final_url"] = r.geturl() or req.full_url
-                meta["content_type"] = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            data = _read_body(r, limit, started + TOTAL_TIMEOUT_FACTOR * timeout)
-            info.update(bytes=len(data), bytes_basis="response",
+                meta["content_type"] = ctype
+            if context is None:
+                data = _read_body(r, limit, started + TOTAL_TIMEOUT_FACTOR * timeout)
+                received = len(data)
+            info.update(bytes=received, bytes_basis="response",
                         status=_http_mapping(info["http_status"])[0],
                         reason=_http_mapping(info["http_status"])[1])
             return data, (r.headers.get_content_charset() or ""), "", _timed_info(info, started)
     except urllib.error.HTTPError as e:
+        if context is not None:
+            with _closing_response(e):
+                context.check()
         info["http_status"] = int(e.code)
         if e.code == 304 and conditional:
+            if context is not None and meta is not None:
+                meta["final_url"] = e.geturl() or req.full_url
             info.update(bytes=0, bytes_basis="response", status="ok", reason="")
             return b"", "", NOT_MODIFIED, _timed_info(info, started)
         info["status"], info["reason"] = _http_mapping(int(e.code))
         return b"", "", f"HTTP {e.code}", _timed_info(info, started)
+    except (Stop, _UnknownResponse, _NetworkDeadline, _AssetStageIO):
+        raise
+    except _RobotsDeferred as exc:
+        info.update(status="unavailable", reason=exc.code.replace("-", "_"))
+        return b"", "", exc.code, _timed_info(info, started)
     except _common.EgressRefused as e:
         info.update(status="error", reason="egress_refused")
         return b"", "", f"запрещено границами коннектора: {e}", _timed_info(info, started)
@@ -291,8 +333,13 @@ def _attempt(req, timeout: int, limit: int, meta: dict | None,
         return b"", "", text, _timed_info(info, started)
     except Exception as e:  # noqa: BLE001 — причина уходит в отчёт словами
         info["status"], info["reason"] = _transport_mapping(e)
-        info["retry"] = True
-        return b"", "", f"{type(e).__name__}: {e}", _timed_info(info, started)
+        if context is None:
+            info["retry"] = True
+            error = f"{type(e).__name__}: {e}"
+        else:
+            info["retry"] = info["reason"] in ("timeout", "reset", "dns", "incomplete")
+            error = f"ошибка сетевого ответа ({info['reason']})"
+        return b"", "", error, _timed_info(info, started)
 
 
 def settings_from_config(text: str) -> dict:
@@ -607,6 +654,20 @@ def unique_slug(base: str, page: str, taken: set) -> str:
     return cand
 
 
+_MAX_NETWORK_MINUTES = int(sys.float_info.max) // 60
+
+
+def _network_minutes(value):
+    match = re.fullmatch(r"([+-]?)(\d+)", value)
+    if match is None:
+        return int(value)
+    sign, digits = match.groups()
+    digits = digits.lstrip("0") or "0"
+    if len(digits) > len(str(_MAX_NETWORK_MINUTES)):
+        return -1 if sign == "-" else _MAX_NETWORK_MINUTES + 1
+    return int(sign + digits)
+
+
 def web_config(text: str) -> dict:
     """Разобранный блок `web:`: глобальные лимиты, схема и записи страниц.
 
@@ -625,7 +686,7 @@ def web_config(text: str) -> dict:
         if not m:
             return default
         try:
-            return int(m.group(1))
+            return (_network_minutes if key == "max_minutes" else int)(m.group(1))
         except ValueError:
             return default
 
@@ -662,7 +723,7 @@ def web_config(text: str) -> dict:
         if not m:
             continue
         k, v = m.group(1), m.group(2).strip().strip("\"'")
-        if k == "max_disk_mb" and len(line) - len(line.lstrip()) <= 2:
+        if k in ("max_disk_mb", "max_minutes", "max_total_mb") and len(line) - len(line.lstrip()) <= 2:
             continue
         if k == "trusted":
             cur["trusted"] = v.lower() in ("true", "yes", "да", "1")
@@ -671,7 +732,7 @@ def web_config(text: str) -> dict:
         elif k in ("depth", "width", "max_pages", "max_assets", "max_total_mb",
                    "max_disk_mb", "max_minutes"):
             try:
-                cur[k] = max(0, int(v))
+                cur[k] = max(0, (_network_minutes if k == "max_minutes" else int)(v))
             except ValueError:
                 pass
         elif k == "domain":
@@ -731,6 +792,16 @@ ROBOTS_TTL = 3600
 MAX_CRAWL_DELAY = 5.0
 
 
+def _robots_octets(text):
+    """Normalize UTF-8 and unreserved escapes; %2F stays distinct from '/'."""
+    def normalize(match):
+        char = chr(int(match[1], 16))
+        return char if char.isascii() and (char.isalnum() or char in "-._~") else match[0].upper()
+
+    escaped = urllib.parse.quote(text, safe="/%:?#[]@!$&'()*+,;=")
+    return re.sub(r"%([0-9A-Fa-f]{2})", normalize, escaped)
+
+
 def _robots_regex(pattern: str):
     """Шаблон robots (`*`, `$`) → регулярное выражение по пути с query."""
     anchored = pattern.endswith("$")
@@ -770,7 +841,7 @@ def parse_robots(text: str) -> dict:
             if not agents:
                 continue
             if value:
-                rules.append((key == "allow", value))
+                rules.append((key == "allow", _robots_octets(value)))
         elif key == "crawl-delay":
             try:
                 delay = max(0.0, float(value.replace(",", ".")))
@@ -783,9 +854,10 @@ def parse_robots(text: str) -> dict:
 
 def robots_allows(groups: dict, path: str):
     """(allow, delay). Longest match; Allow побеждает на равной длине."""
-    chosen = groups.get("aurorastudio") or groups.get(ROBOTS_UA.lower()) or groups.get("*")
+    chosen = groups.get(ROBOTS_UA.lower()) or groups.get("aurorastudio") or groups.get("*")
     if not chosen:
         return True, 0.0
+    path = _robots_octets(path)
     best = None
     for allow, pattern in chosen["rules"]:
         if _robots_regex(pattern).match(path):
@@ -795,44 +867,70 @@ def robots_allows(groups: dict, path: str):
     return (True if best is None else best[1]), float(chosen.get("delay") or 0)
 
 
+class _RobotsDeferred(Exception):
+    """A retryable policy decision, never permission to omit an asset."""
+
+    def __init__(self, code="robots-unavailable"):
+        super().__init__(code)
+        self.code = code
+
+
 class Robots:
     """Кэш robots на прогон: origin → (правила, загружено по `_now`)."""
 
     def __init__(self):
-        self.cache: dict = {}
+        self.cache = OrderedDict()
+        self.rules = 0
 
-    def fetch(self, origin: str, fetch_fn) -> dict:
+    def fetch(self, origin, fetch_fn, policy, profile) -> dict | None:
+        deny = {"*": {"rules": [(False, "/")], "delay": 0.0}}
         hit = self.cache.get(origin)
-        if hit and _now() - hit[1] < ROBOTS_TTL:
+        if (hit and _now() - hit[1] < ROBOTS_TTL and hit[3] == profile
+                and all(policy(*o[1:]) for o in hit[2])):
+            self.cache.move_to_end(origin)
             return hit[0]
         groups: dict = {}
-        try:
-            data, _enc, err = fetch_fn(origin.rstrip("/") + "/robots.txt")
-        except Exception:
-            data, err = b"", "network"
-        if err.startswith("HTTP 404") or err.startswith("HTTP 410"):
-            groups = {}
-        elif err.startswith("HTTP 401") or err.startswith("HTTP 403"):
-            groups = {"*": {"rules": [(False, "/")], "delay": 0.0}}
-        elif err:
-            groups = {"*": {"rules": [(False, "/")], "delay": 0.0}}
-        else:
-            body = data.decode("utf-8", errors="replace")
-            low = body.lstrip().lower()
-            if low.startswith("<!doctype html") or low.startswith("<html"):
-                groups = {"*": {"rules": [(False, "/")], "delay": 0.0}}
-            else:
-                groups = parse_robots(body)
-        self.cache[origin] = (groups, _now())
+        data, err, operation, meta = fetch_fn(origin.rstrip("/") + "/robots.txt")
+        if err in ("HTTP 401", "HTTP 403"):
+            groups = deny
+        elif err not in ("HTTP 404", "HTTP 410"):
+            if err:
+                print(f"     ! robots {origin} — {err}")
+                return None
+            try:
+                body = data.decode("utf-8-sig")
+            except UnicodeError:
+                body = "\x00"
+            ctype = meta.get("content_type", "").split(";")[0].strip().lower()
+            if (meta.get("_http_status") != 200 or ctype == "text/html"
+                    or (ctype and not ctype.startswith("text/")) or "\x00" in body
+                    or body.lstrip().startswith("<")):
+                print(f"     ! robots {origin} — ошибка сетевого ответа (не текст robots)")
+                return None
+            groups = parse_robots(body)
+        count = sum(len(g["rules"]) for g in groups.values())
+        if count > 1000:
+            print(f"     ! robots {origin} — превышен предел правил")
+            return None
+        operation.check()
+        old = self.cache.pop(origin, None)
+        self.rules += count - (old[4] if old else 0)
+        self.cache[origin] = (groups, _now(), operation.origins, profile, count)
+        while len(self.cache) > 10_000 or self.rules > 100_000:
+            self.rules -= self.cache.popitem(last=False)[1][4]
         return groups
 
-    def check(self, url: str, fetch_fn) -> tuple:
+    def check(self, url, fetch_fn, policy, profile, *, require_rules=False) -> tuple:
         """(allow, delay) для URL; origin берётся из него."""
         o = url_origin(url)
         if not o:
             return False, 0.0
         origin = origin_text(o)
-        groups = self.fetch(origin, fetch_fn)
+        groups = self.fetch(origin, fetch_fn, policy, profile)
+        if groups is None:
+            if require_rules:
+                raise _RobotsDeferred
+            return False, 0.0
         sp = urllib.parse.urlsplit(url)
         path = (sp.path or "/") + (("?" + sp.query) if sp.query else "")
         return robots_allows(groups, path)
@@ -846,6 +944,10 @@ class Stop(Exception):
         self.reason = reason
 
 
+class _AssetCountStop(Stop):
+    """This isolated limit stops attachments, not the rest of the crawl."""
+
+
 class Budget:
     """Счётчики прогона и источника. Один Stop на прогон; побеждает первый исчерпанный."""
 
@@ -854,15 +956,25 @@ class Budget:
         self.source = dict(source)
         self.pages = self.assets = self.requests = 0
         self.bytes = 0
+        self.robots_bytes = 0
+        self.unknown_response = False
+        self.network_interrupted = False
+        self.cancelled = False
+        self.response_error_status = "error"
         self.src_pages = self.src_assets = 0
         self.src_bytes = 0
         self.t0 = start if start is not None else _now()
+        self.src_t0 = self.t0
         self.allow_private = list(allow_private)
         self.stop = ""
+        self.first_stop = ""
+
+    def defer_sigint(self, *_):
+        self.cancelled = True
 
     def _hit(self, reason: str):
-        if not self.stop:
-            self.stop = reason
+        self.first_stop = self.first_stop or self.stop or reason
+        self.stop = self.first_stop
         raise Stop(self.stop)
 
     def page(self, source: bool = True):
@@ -880,45 +992,133 @@ class Budget:
         self.src_assets += 1
         lim = self.source.get("max_assets", 0)
         if source and lim and self.src_assets > lim:
-            self.stop = self.stop or "source-assets"
-            raise Stop(self.stop)
+            self.first_stop = self.first_stop or "source-assets"
+            raise _AssetCountStop(self.first_stop)
         lim = self.run.get("max_assets", 0)
         if lim and self.assets > lim:
-            self.stop = self.stop or "run-assets"
-            raise Stop(self.stop)
+            self.first_stop = self.first_stop or "run-assets"
+            raise _AssetCountStop(self.first_stop)
 
-    def request(self):
-        self.requests += 1
+    def request_check(self):
         lim = self.run.get("max_requests", 0)
-        if lim and self.requests > lim:
+        if lim and self.requests >= lim:
             self._hit("run-requests")
 
-    def add_bytes(self, n: int):
-        self.bytes += max(0, int(n or 0))
-        self.src_bytes += max(0, int(n or 0))
-        lim = self.source.get("max_total_mb", 0)
-        if lim and self.src_bytes > lim * 1024 * 1024:
-            self._hit("source-bytes")
-        lim = self.run.get("max_total_mb", 0)
-        if lim and self.bytes > lim * 1024 * 1024:
-            self._hit("run-bytes")
+    def deadlines(self):
+        return [(start + limits["max_minutes"] * 60, reason) for start, limits, reason in
+                ((self.src_t0, self.source, "source-time"), (self.t0, self.run, "run-time"))
+                if limits.get("max_minutes")]
 
     def time_check(self):
-        lim = self.source.get("max_minutes", 0)
-        if lim and _now() - self.t0 > lim * 60:
-            self._hit("source-time")
-        lim = self.run.get("max_minutes", 0)
-        if lim and _now() - self.t0 > lim * 60:
-            self._hit("run-time")
+        if self.stop:
+            raise Stop(self.stop)
+        first = min(self.deadlines(), key=lambda item: item[0], default=None)
+        if first and _now() >= first[0]:
+            self._hit(first[1])
 
-    def remaining_bytes(self) -> int:
-        caps = [x * 1024 * 1024 for x in
-                (self.source.get("max_total_mb", 0), self.run.get("max_total_mb", 0)) if x]
-        return max(0, min(caps) - self.bytes) if caps else PAGE_MAX_BYTES
+    def byte_room(self):
+        caps = [(limits["max_total_mb"] * 1024**2 - used, reason) for limits, used, reason in
+                ((self.source, self.src_bytes, "source-bytes"), (self.run, self.bytes, "run-bytes"))
+                if limits.get("max_total_mb")]
+        return min(caps, key=lambda item: item[0], default=(float("inf"), ""))
 
     def new_source(self, limits: dict):
         self.source = dict(limits)
         self.src_pages = self.src_assets = self.src_bytes = 0
+        self.src_t0 = _now()
+
+
+class _NetworkDeadline(Exception):
+    pass
+
+
+class _UnknownResponse(Exception):
+    """No demonstrable payload count for one admitted read; the run cannot continue."""
+
+
+_UNKNOWN_RESPONSE = "ошибка сетевого ответа: расход байтов неизвестен"
+# The accepted QA-02 report form is enabled for this integration. Without it,
+# unknown response consumption must leave the previous report untouched.
+_NETWORK_CONTINUATION_REPORT = True
+
+
+class _NetworkOperation:
+    def __init__(self, budget, timeout, *, robots=False, parent=None, policy=None, redirect=None):
+        self.budget = budget
+        self.robots = robots
+        self.policy = policy
+        self.redirect = redirect
+        self.staged_body = None
+        self.relative = timeout
+        self.origins = set()
+        reasons = budget.deadlines()
+        if parent is not None:
+            reasons.append((parent.deadline, parent.reason))
+        reasons.append((_now() + (timeout if robots else TOTAL_TIMEOUT_FACTOR * timeout),
+                        "robots-timeout" if robots else "body-deadline"))
+        self.deadline, self.reason = min(reasons, key=lambda item: item[0])
+
+    def check(self):
+        if self.budget.cancelled:
+            raise KeyboardInterrupt
+        if self.budget.unknown_response:
+            raise _UnknownResponse(_UNKNOWN_RESPONSE)
+        if self.budget.stop:
+            raise Stop(self.budget.stop)
+        left = self.deadline - _now()
+        if left <= 0:
+            if self.reason in ("source-time", "run-time"):
+                self.budget._hit(self.reason)
+            raise _NetworkDeadline(self.reason)
+        return left
+
+    def timeout(self, relative):
+        return min(self.check(), self.relative if relative is None else relative)
+
+    def room(self):
+        left, reason = self.budget.byte_room()
+        if left <= 0:
+            self.budget._hit(reason)
+        return left
+
+    def preflight(self):
+        self.check()
+        self.room()
+        self.budget.request_check()
+
+    def admit_send(self):
+        self.preflight()
+        self.budget.requests += 1
+
+    def count(self, size, room, reason):
+        self.budget.bytes += size
+        self.budget.src_bytes += size
+        if self.robots:
+            self.budget.robots_bytes += size
+        room -= size
+        if room < 0:
+            self.budget._hit(reason)
+        return room
+
+    def check_url(self, url):
+        self.check()
+        origin = url_origin(url)
+        if not origin or (self.policy and not self.policy(*origin[1:])):
+            raise _common.EgressRefused("forbidden-domain")
+        self.origins.add(origin)
+
+    def before_redirect(self, url):
+        if self.redirect:
+            self.redirect(url, self)
+
+    def pause(self, seconds):
+        if self.check() <= seconds:
+            return False
+        if seconds:
+            with _interruptible_network_pause(self.budget):
+                time.sleep(seconds)
+            self.check()
+        return True
 
 
 class Lock:
@@ -1025,6 +1225,11 @@ class _MovedPublicationDirectory(_UnsafePublicationPath):
 
 class _AssetDownloadError(OSError):
     pass
+
+
+class _AssetStageIO(Exception):
+    def __init__(self, error):
+        self.error = error
 
 
 class _DiskLimit(Stop):
@@ -2409,10 +2614,15 @@ class _PageStage:
         self.keep = False
 
     def _charge(self, n, scopes):
-        for scope in scopes:
-            limit = self.limits[scope]
-            if limit and self.usage.bytes.get(scope, 0) + self.added[scope] + n > limit * 1024**2:
-                raise _DiskLimit()
+        if n > self._disk_room(scopes):
+            raise _DiskLimit()
+        self._add(n, scopes)
+
+    def _disk_room(self, scopes):
+        return min((self.limits[scope] * 1024**2 - self.usage.bytes.get(scope, 0) - self.added[scope]
+                    for scope in scopes if self.limits[scope]), default=float("inf"))
+
+    def _add(self, n, scopes):
         for scope in scopes:
             self.added[scope] += n
 
@@ -2423,18 +2633,33 @@ class _PageStage:
         return self.area.check(os.path.join(self.temp, name))
 
     def _write(self, name, blocks, scopes):
+        # A single synchronous writer owns this stage throughout the stream.
+        room, written = self._disk_room(scopes), 0
         target = self._path(name)
-        fd = self.area.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb", buffering=0) as f:
+        with self._create(target) as f:
             for block in blocks:
-                self._charge(len(block), scopes)
+                written += len(block)
+                if written > room:
+                    raise _DiskLimit()
                 if f.write(block) != len(block):
                     raise OSError(errno.ENOSPC, "short write in web staging")
+        self._add(written, scopes)
         return target
 
+    def _create(self, target):
+        return os.fdopen(self.area.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                         "wb", buffering=0)
+
     def write(self, name, data, scopes=None):
-        view = memoryview(data)
-        blocks = (view[i:i + _CHUNK] for i in range(0, len(view), _CHUNK))
+        def sliced(view):
+            for i in range(0, len(view), _CHUNK):
+                with view[i:i + _CHUNK] as block:
+                    yield block
+
+        with memoryview(data) as view, closing(sliced(view)) as blocks:
+            return self.write_blocks(name, blocks, scopes)
+
+    def write_blocks(self, name, blocks, scopes=None):
         return self._write(name, blocks, self.added if scopes is None else {None, *scopes})
 
     def reuse(self, src, name, scopes=None):
@@ -2757,6 +2982,10 @@ def tree_usage(root: str) -> int:
 
 
 def _status_for_error(err: str) -> str:
+    if err in ("robots-unavailable", "robots-crawl-delay"):
+        return err
+    if err.endswith((": robots-redirect", ": robots-crawl-delay")):
+        return err.rsplit(": ", 1)[1]
     if err.startswith("HTTP 401") or err.startswith("HTTP 403"):
         return "auth"
     if err.startswith("HTTP 404") or err.startswith("HTTP 410"):
@@ -2843,6 +3072,7 @@ class TreeRun:
         self.old_cache = load_cache()
         self.robots = Robots()
         self.rows = []
+        self.skipped_assets = []
         self.tree = {}
         self.asset_seen = {}
         self.asset_index = {}
@@ -2871,14 +3101,52 @@ class TreeRun:
         self.policy = lambda host, port=0: True
         self._resolve = None
 
-    def _robots_fetch(self, url):
-        self.budget.request()
-        self.budget.time_check()
-        data, enc, err = _call_get(url, "", TIMEOUT, max_bytes=ROBOTS_MAX_BYTES,
-                                   resolve=self._resolve)
-        if not err:
-            self.budget.add_bytes(len(data or b""))
-        return data, enc, err
+    def _network(self, timeout, *, robots=False, parent=None):
+        return _NetworkOperation(self.budget, timeout, robots=robots, parent=parent,
+                                 policy=self.policy, redirect=None if robots else self._redirect_robots)
+
+    def _robots_fetch(self, url, parent):
+        operation = self._network(TIMEOUT, robots=True, parent=parent)
+        operation.check_url(url)
+        meta = {}
+        data, _, error = _call_get(url, "", TIMEOUT, max_bytes=ROBOTS_MAX_BYTES,
+                                   meta=meta, resolve=self._resolve, context=operation)
+        return data, error, operation, meta
+
+    def _robots_check(self, url, parent=None, *, require_rules=False):
+        if parent is not None:
+            parent.check()
+        else:
+            self.budget.time_check()
+        profile = (tuple(self.opt["allow_private"]), self.opt["allow_proxy"])
+        try:
+            return self.robots.check(url, lambda target: self._robots_fetch(target, parent),
+                                     self.policy, profile, require_rules=require_rules)
+        except _NetworkDeadline as exc:
+            if str(exc) != "robots-timeout":
+                raise
+            print(f"     ! robots {origin_text(url_origin(url))} — robots-timeout")
+            if require_rules:
+                raise _RobotsDeferred from None
+            return False, 0
+
+    @staticmethod
+    def _crawl_allowed(operation, delay):
+        operation.check()
+        return delay <= MAX_CRAWL_DELAY and operation.pause(delay)
+
+    def _redirect_robots(self, url, operation):
+        try:
+            allow, delay = self._robots_check(url, operation, require_rules=True)
+        except (_UnknownResponse, KeyboardInterrupt) as exc:
+            exc.redirect = True
+            raise
+        if not allow:
+            raise _common.EgressRefused("robots-redirect")
+        if delay > MAX_CRAWL_DELAY:
+            raise _common.EgressRefused("robots-crawl-delay")
+        if not operation.pause(delay):
+            raise _RobotsDeferred("robots-crawl-delay")
 
     def _status(self, rec):
         self.rows.append(rec)
@@ -2935,7 +3203,8 @@ class TreeRun:
         scope = self.disk.scopes(origin) or (self.disk_limits.keys() - {None})
         with self.stage(scope) as stage:
             dst = stage.target(rel)
-            src = stage.write("artifact", text.encode("utf-8"))
+            src = (stage.write("artifact", text.encode("utf-8")) if isinstance(text, str) else
+                   stage.write_blocks("artifact", text))
             stage.install(src, dst)
             self.disk.record(dst, scope)
 
@@ -2944,7 +3213,7 @@ class TreeRun:
         try:
             if self.area:
                 self.area.ensure_dir(out)
-            else:
+            elif self.a.apply:
                 os.makedirs(out, exist_ok=True)
         except OSError as e:
             print(f"web_export: зеркало {out} не создаётся: {e}")
@@ -2994,8 +3263,14 @@ class TreeRun:
                     break
         except Stop as e:
             self.stop = e.reason
+        except _UnknownResponse:
+            pass  # No cursor, cache, post-processing or prune on this path.
         except KeyboardInterrupt:
+            self.stop = self.stop or self.budget.stop or self.asset_stop or "interrupted"
             return 130
+        if self.budget.unknown_response:
+            self.stop = self.stop or self.budget.stop or self.asset_stop
+            return 1
         self.seed_cycle_complete = cycle and not self.stop and not self.publication_failed
         if cycle:
             self.next_seed = ""
@@ -3107,42 +3382,48 @@ class TreeRun:
             self._status(self._row(url, "", entry, depth, parent_id, "forbidden-domain"))
             return None
         try:
-            allow, delay = self.robots.check(url, self._robots_fetch)
-        except Stop:
+            allow, delay = self._robots_check(url)
+        except (_UnknownResponse, KeyboardInterrupt):
+            if not self.budget.unknown_response:
+                raise
+            self.budget.response_error_status = "robots-seed" if depth == 0 else "robots"
+            self._status(self._row(url, "", entry, depth, parent_id, "robots-seed" if depth == 0 else "robots"))
             raise
-        except Exception:
-            allow, delay = False, 0
         if not allow:
             st = "robots-seed" if depth == 0 else "robots"
             self._status(self._row(url, "", entry, depth, parent_id, st))
             print(f"  ⛔ {red} — {st}")
             return None
-        if delay > MAX_CRAWL_DELAY:
+        operation = self._network(TIMEOUT)
+        if not self._crawl_allowed(operation, delay):
             self._status(self._row(url, "", entry, depth, parent_id, "robots-crawl-delay"))
             print(f"  ⛔ {red} — robots-crawl-delay {delay:g} с")
             return None
-        if delay:
-            time.sleep(delay)
         known = None
         if not getattr(self.a, "force", False):
             known = self.old_cache["pages"].get(url)
             if known and not self._cache_ok(known, entry, depth, parent_id):
                 known = None
-        self.budget.request()
-        self.budget.time_check()
+        operation.preflight()
         meta = {}
         sent = token_for(url, entry["url"], self.token, self.hosts, self.env) if self.token else ""
         if self.learn and sent:
             o = url_origin(url)
             if o and not is_loopback_host(o[1]):
                 self.tried.add(origin_text(o))
-        html, err = _fetch_page(url, sent, known, meta, max_bytes=min(
-            PAGE_MAX_BYTES, max(1, self.budget.remaining_bytes())), resolve=self._resolve)
+        try:
+            html, err = _fetch_page(url, sent, known, meta, max_bytes=PAGE_MAX_BYTES,
+                                    resolve=self._resolve, context=operation)
+        except (_UnknownResponse, KeyboardInterrupt) as exc:
+            if not self.budget.unknown_response:
+                raise
+            status = "robots-redirect" if getattr(exc, "redirect", False) else "error"
+            self.budget.response_error_status = status
+            self._status(self._row(url, "", entry, depth, parent_id, status))
+            raise
         charset_unknown = bool(meta.get("charset_unknown"))
         if charset_unknown:
             print(f"     ⚠️  {red} — кодировка не определена, текст прочитан с заменой")
-        if meta.get("_bytes"):
-            self.budget.add_bytes(meta["_bytes"])
         final = normalize_url(meta.get("final_url") or url)
         if final and not self.policy(urllib.parse.urlsplit(final).hostname or "",
                                      urllib.parse.urlsplit(final).port or 0):
@@ -3279,8 +3560,14 @@ class TreeRun:
         try:
             with stage:
                 rec2, saved_entries = self._prepare_page(stage, rec, body, assets, idx_rel)
-        except KeyboardInterrupt:
-            self.publication_failed = stage.keep
+        except (_UnknownResponse, KeyboardInterrupt) as exc:
+            if not self.budget.unknown_response:
+                if isinstance(exc, KeyboardInterrupt):
+                    self.publication_failed = stage.keep
+                raise
+            status = getattr(exc, "asset_status", "error")
+            self.budget.response_error_status = status
+            self._status(self._row(rec["url"], "", entry, rec["depth"], rec["parent_id"], status))
             raise
         except OSError as exc:
             if _disk_full(exc) or exc.errno == errno.EXDEV or isinstance(exc, (_UnsafePublicationPath, WinFSError)):
@@ -3302,6 +3589,9 @@ class TreeRun:
             print(f"  ✗ {rec['url']} — {why}")
             return False
         self.page_seeds[page_dir] = seed
+        skipped = rec2.pop("_skipped_assets", b"")
+        if skipped:
+            self.skipped_assets.append(skipped)
         rec.update(rec2)
         rec["_assets"] = sorted(saved_entries)
         self.tree[rec["id"]] = {"id": rec["id"], "dir": page_dir, "rel": idx_rel,
@@ -3356,22 +3646,25 @@ class TreeRun:
         manifest = load_manifest(stage.root, folder)
         previous = manifest["assets"]
         manifest.update(assets={}, version=2, shared=False)
-        saved_urls, saved_entries = {}, {}
+        saved_urls, saved_entries, skipped = {}, {}, None
         asset_rec = dict(rec, _stage=stage, _previous=previous)
         for src, label in assets if self.opt["assets"] else ():
             try:
                 name, ent, error = self._asset(src, label, asset_rec, manifest)
             except _DiskLimit:
                 raise
-            except Stop as exc:
-                if exc.reason not in ("source-assets", "run-assets"):
-                    raise
+            except _AssetCountStop as exc:
                 self.asset_stop = self.asset_stop or exc.reason
                 break
             if name:
                 saved_urls[src], saved_entries[name] = name, ent
             elif error:
-                print(f"     ! вложение {redact_url(src)} — {error[:70]}")
+                red = redact_url(src)
+                print(f"     ! вложение {red} — {error[:70]}")
+                if red:
+                    if skipped is None:
+                        skipped = _SkippedAssetLines()
+                    skipped.add(red)
         body2 = redact_markdown(local_links(body, rec["url"], saved_urls))
         rec2 = dict(rec, status="complete", content_sha256=content_hash(body2, saved_entries))
         final = page_text(rec2, body2, sorted(saved_entries))
@@ -3386,6 +3679,8 @@ class TreeRun:
         for name, ent in saved_entries.items():
             self.asset_seen[ent["url"]] = {"name": name, "dir": folder,
                                            "page": rec["id"], "entry": dict(ent)}
+        if skipped is not None:
+            rec2["_skipped_assets"] = skipped.finish()
         return rec2, saved_entries
 
     @staticmethod
@@ -3424,11 +3719,13 @@ class TreeRun:
                 return name, ent, ""
             raise _AssetDownloadError("прежняя копия вложения недоступна")
         try:
-            allow, _delay = self.robots.check(url, self._robots_fetch)
-        except Stop:
+            allow, delay = self._robots_check(url, require_rules=True)
+        except _RobotsDeferred as exc:
+            raise _AssetDownloadError(f"вложение {red} — {exc.code}") from None
+        except (_UnknownResponse, KeyboardInterrupt) as exc:
+            if self.budget.unknown_response:
+                exc.asset_status = "robots"
             raise
-        except Exception:
-            allow = False
         if not allow:
             return "", {}, "robots"
         old = self.asset_index.get(red)
@@ -3439,37 +3736,46 @@ class TreeRun:
                 manifest["assets"][name] = ent
                 return name, ent, ""
         self.budget.asset()
-        self.budget.request()
-        self.budget.time_check()
+        operation = self._network(ASSET_TIMEOUT)
+        if delay > MAX_CRAWL_DELAY:
+            return "", {}, "robots-crawl-delay"
+        if not operation.pause(delay):
+            raise _AssetDownloadError(f"вложение {red} — robots-crawl-delay")
+        operation.preflight()
+        with _StagedBody(stage, f"asset-{len(stage.pending)}", ext, operation.check) as operation.staged_body:
+            return self._download_asset(url, red, label, ext, rec, manifest, operation)
+
+    def _download_asset(self, url, red, label, ext, rec, manifest, operation):
         meta = {}
-        data, _enc, err = _call_get(url, "", ASSET_TIMEOUT,
-                                    max_bytes=min(ASSET_MAX_BYTES,
-                                                  max(1, self.budget.remaining_bytes())),
-                                    meta=meta, resolve=self._resolve)
-        if meta.get("_bytes"):
-            self.budget.add_bytes(meta["_bytes"])
+        try:
+            data, _enc, err = _call_get(url, "", ASSET_TIMEOUT, max_bytes=ASSET_MAX_BYTES,
+                                        meta=meta, resolve=self._resolve, context=operation)
+        except (_UnknownResponse, KeyboardInterrupt) as exc:
+            if getattr(exc, "redirect", False):
+                exc.asset_status = "robots-redirect"
+            raise
         if err:
-            # Отказ политики (граница коннектора на редиректе вложения) — известный запрет
-            # навсегда: строка отчёта, страница публикуется без вложения, её дочерние
-            # ссылки обходятся. Всё остальное (404, обрыв, предел размера) — недокачанный
-            # комплект: прежняя публикация страницы должна уцелеть (`_AssetDownloadError`).
+            # Подтверждённый отказ политики разрешает пропуск. Ошибка загрузки
+            # robots, 404 вложения или обрыв не разрешают заменять прежний комплект.
             if meta.get("_reason") == "egress_refused":
                 return "", {}, err
             raise _AssetDownloadError(f"вложение {red} — {err}")
         ctype = (meta.get("content_type") or "").lower()
-        if ctype in DENIED_TYPES:
-            return "", {}, "запрещённый Content-Type"
-        if not ext:
-            ext = _ext_for_type(ctype)
-            if not ext or ctype in ("", "application/octet-stream"):
-                return "", {}, "тип не определён"
-        sha = _sha256_bytes(data)
+        ext, error = _asset_format(ext, ctype)
+        if error:
+            return "", {}, error
         name = asset_name(red, label)
         base, e = os.path.splitext(name)
         if e.lower() != ext:
             name = f"{base}{ext}"
         rel, _ = self._asset_target(rec, name)
-        stage.pending[rel] = stage.write(f"asset-{len(stage.pending)}", data)
+        stage = rec["_stage"]
+        if data is operation.staged_body:
+            sha = data.hash.hexdigest()
+            stage.pending[rel] = data.take()
+        else:
+            sha = _sha256_bytes(data)
+            stage.pending[rel] = stage.write(f"asset-{len(stage.pending)}", data)
         ent = {"url": red, "query_sha256": query_sha256(url, self.key) or None,
                "sha256": sha, "bytes": len(data), "content_type": ctype,
                "etag": meta.get("etag") or "", "modified": meta.get("modified") or "",
@@ -3557,32 +3863,301 @@ def _read_body(r, limit: int, deadline: float) -> bytes:
         parts.append(chunk)
 
 
+def _deadline_error(exc):
+    return "robots-timeout" if str(exc) == "robots-timeout" else BODY_REFUSED_PREFIXES[1]
+
+
+def _asset_format(ext, ctype):
+    if ctype in DENIED_TYPES:
+        return "", "запрещённый Content-Type"
+    ext = ext or _ext_for_type(ctype)
+    return ext, "" if ext else "тип не определён"
+
+
+class _StagedBody:
+    """A disposable attempt; transfer the inode to page staging only on acceptance."""
+
+    def __init__(self, stage, name, ext, check):
+        self.stage, self.name, self.ext = stage, name, ext
+        self.check = check
+        self.file = self.path = None
+        self.room = None
+        self.buffer = bytearray()
+        self.used = 0
+        self.hash = hashlib.sha256()
+
+    def __len__(self):
+        return self.used
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.discard()
+
+    def _open(self):
+        target = self.stage._path(self.name)
+        self.file = self.stage._create(target)
+        self.path = target
+
+    def write(self, block):
+        size = len(block)
+        if self.room is None:
+            self.room = self.stage._disk_room(self.stage.added)
+        self.used += size
+        if self.used > self.room:
+            raise _DiskLimit()
+        buffer = self.buffer
+        if not buffer and size == _CHUNK:
+            self._flush(block)
+            return
+        room = _CHUNK - len(buffer)
+        if size < room:
+            buffer.extend(block)
+            return
+        buffer.extend(block[:room])
+        self._flush(buffer)
+        buffer[:] = block[room:]
+
+    def _flush(self, block):
+        check = self.check
+        check()
+        try:
+            if self.file is None:
+                self._open()
+                check()
+            if self.file.write(block) != len(block):
+                raise OSError(errno.ENOSPC, "short write in web staging")
+            check()
+            self.hash.update(block)
+        except OSError as exc:
+            self._io_failure(exc)
+
+    def finish(self):
+        check = self.check
+        check()
+        if self.buffer:
+            self._flush(self.buffer)
+            self.buffer.clear()
+        try:
+            if self.file is None:  # A complete zero-byte response is a valid file.
+                self.room = self.stage._disk_room(self.stage.added)
+                self._open()
+            check()
+            self.file.close()
+            self.file = None
+        except OSError as exc:
+            self._io_failure(exc)
+        check()
+        return self
+
+    def _io_failure(self, error):
+        # Record the cutoff at the failed boundary, before any cleanup.
+        # Neither expiry nor a previous Stop converts a disk failure into a retry.
+        try:
+            self.check()
+        except (Stop, _NetworkDeadline, KeyboardInterrupt):
+            pass
+        raise _AssetStageIO(error) from None
+
+    def take(self):
+        self.stage._add(self.used, self.stage.added)
+        path, self.path = self.path, None
+        return path
+
+    def discard(self):
+        if self.path is not None:
+            failing = sys.exc_info()[0] is not None
+            try:
+                try:
+                    if self.file is not None:
+                        self.file.close()
+                finally:
+                    self.file = None
+                    self.stage.area.unlink(self.path)
+                    self.path = None
+            except (OSError, KeyboardInterrupt):
+                if not failing:
+                    raise
+                print("web_export: временное вложение не очищено, исходная ошибка сохранена")
+        self.buffer.clear()
+        self.room = None
+        self.used = 0
+        self.hash = hashlib.sha256()
+
+
+def _read_network_body(response, cap, operation, *, rejected=False):
+    headers = response.headers
+    lengths = headers.get_all("Content-Length", [])
+    framing = headers.get_all("Transfer-Encoding", [])
+    if framing and ([v.strip().lower() for v in framing] != ["chunked"] or lengths):
+        raise http.client.HTTPException("invalid framing")
+    # http.client deliberately overrides Content-Length for bodyless responses.
+    declared = response.length
+    if lengths:
+        field = lengths[0].strip()
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", field):
+            raise http.client.HTTPException("invalid length")
+        try:
+            value = int(field)
+        except ValueError:
+            raise http.client.HTTPException("invalid length") from None
+        status = getattr(response, "status", 0)
+        bodyless = status in (204, 304) or 100 <= status < 200 or getattr(response, "_method", "") == "HEAD"
+        if declared != (0 if bodyless else value):
+            raise http.client.HTTPException("inconsistent length")
+    read = getattr(response, "read1", None) or response.read
+    sock = getattr(response, "_aurora_socket", None)
+    applied = sock.gettimeout() if sock is not None else None
+    budget, check = operation.budget, operation.check
+    room, reason = budget.byte_room()
+    count, relative = operation.count, operation.relative
+    # One synchronous owner: nothing else can spend this byte room during the body.
+    staged = operation.staged_body
+    buf = None if rejected else io.BytesIO() if staged is None else staged
+    write = None if buf is None else buf.write
+    got = 0
+    check()
+    while declared != got and not (declared is None and response.isclosed()):
+        if room <= 0:
+            budget._hit(reason)
+        space = cap - got
+        if not space or (declared is not None and declared > cap and space < room):
+            raise _BodyRefused(f"{BODY_REFUSED_PREFIXES[0]} (> {cap / 1048576:g} МБ)")
+        size = min(_CHUNK, space, room)
+        left = check()
+        if sock is not None:
+            # Stay inside both ceilings, reusing a timeout across fast small reads.
+            # Near expiry use the exact positive remainder, never a zero timeout.
+            bound = (int(left * 4) - 1) / 4 if 0.5 <= left < relative + 0.5 else left
+            effective = min(relative, bound)
+            if applied != effective:
+                sock.settimeout(effective)
+                applied = effective
+                check()
+        try:
+            block = read(size)
+        except _common._WebFramingError as exc:
+            check()
+            raise exc.args[0] from None
+        except http.client.IncompleteRead as exc:
+            # Guarded framing never contributes to partial payload.
+            count(len(exc.partial), room, reason)
+            check()
+            raise
+        except (Exception, KeyboardInterrupt) as exc:
+            budget.unknown_response = True
+            if isinstance(exc, KeyboardInterrupt) or budget.cancelled:
+                raise KeyboardInterrupt from None
+            raise _UnknownResponse(_UNKNOWN_RESPONSE) from None
+        received = len(block)
+        room = count(received, room, reason)
+        check()
+        if not received:
+            if declared is not None:
+                raise http.client.IncompleteRead(b"", declared - got)
+            break
+        if write is not None:
+            write(block)
+        got += received
+    if buf is staged and staged is not None:
+        return staged.finish(), got
+    return (b"" if buf is None else buf.getvalue()), got
+
+
 _EGRESS_RESOLVE = None
+
+
+@contextmanager
+def _interruptible_network_pause(budget):
+    deferred = budget.defer_sigint
+    if (threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGINT) != deferred):
+        yield
+        return
+    # Only re-enable our own deferred handler's original behavior.
+    try:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        if budget.cancelled:
+            raise KeyboardInterrupt
+        yield
+    finally:
+        signal.signal(signal.SIGINT, deferred)
+
+
+@contextmanager
+def _network_sigint(operation):
+    # Defer the default interruption only while the synchronous network path owns
+    # the call, so a returned block is accounted before cancellation is raised.
+    if (operation is None or threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGINT) != signal.default_int_handler):
+        yield
+        return
+    old = signal.signal(signal.SIGINT, operation.budget.defer_sigint)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, old)
+        # Let the CLI report both the disk failure and cancellation (RC130).
+        if operation.budget.cancelled and not isinstance(sys.exc_info()[1], _AssetStageIO):
+            raise KeyboardInterrupt
 
 
 def _get(url: str, token: str, timeout: int, headers: dict | None = None,
          meta: dict | None = None, max_bytes: int | None = None,
-         resolve=None) -> tuple:
+         resolve=None, *, context=None) -> tuple:
     """Публичная сигнатура транспорта: адрес, токен, срок, заголовки, мета, предел тела."""
     return _get_r(url, token, timeout, headers, meta, max_bytes,
-                  resolve if resolve is not None else _EGRESS_RESOLVE)
+                  resolve if resolve is not None else _EGRESS_RESOLVE, context=context)
 
 
 def _call_get(url: str, token: str, timeout: int, headers: dict | None = None,
               meta: dict | None = None, max_bytes: int | None = None,
-              resolve=None) -> tuple:
+              resolve=None, *, context=None) -> tuple:
     """`_get` с проверкой адреса при соединении; подменный `_get` в тестах тоже виден."""
     global _EGRESS_RESOLVE
     old = _EGRESS_RESOLVE
     _EGRESS_RESOLVE = resolve
     try:
-        return _get(url, token, timeout, headers, meta, max_bytes=max_bytes)
+        extra = {"context": context} if context is not None else {}
+        with _network_sigint(context):
+            return _get(url, token, timeout, headers, meta, max_bytes=max_bytes, **extra)
+    except KeyboardInterrupt:
+        if context is not None:
+            context.budget.network_interrupted = True
+        raise
     finally:
         _EGRESS_RESOLVE = old
 
 
+def _trace_get_attempt(tracer, attempt, info, planned=0):
+    if tracer is None:
+        return
+    with _Span(tracer, "attempt", "http.get", service="web",
+               operation="get", attempt=attempt) as span:
+        span.note(http_status=info.get("http_status"), attempt=attempt,
+                  retry_wait_ms=planned, latency_ms=info.get("latency_ms"))
+        if info.get("bytes") is not None:
+            span.note(bytes=info["bytes"], bytes_basis=info.get("bytes_basis"))
+            _RUN_STATS["bytes_total"] = int(_RUN_STATS.get("bytes_total") or 0) + int(info["bytes"])
+        span.finish(info["status"], info["reason"], info.get("latency_ms"))
+
+
+def _trace_network_cutoff(tracer, attempt, exc, *, after_emit=False, operation="get"):
+    status, reason = ("stopped", exc.reason) if isinstance(exc, Stop) else (
+        "timeout", "robots-timeout" if str(exc) == "robots-timeout" else "body_deadline")
+    if not after_emit:
+        _trace_get_attempt(tracer, attempt, {"status": status, "reason": reason})
+    else:
+        # The first record describes the transfer, not acceptance. Do not count
+        # this later rejection as another attempt or copy the response metrics.
+        with _Span(tracer, "phase", f"http.{operation}.acceptance", service="web",
+                   operation=operation, attempt=attempt) as span:
+            span.finish(status, reason)
+
+
 def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
-           meta: dict | None = None, max_bytes: int | None = None, resolve=None) -> tuple:
+           meta: dict | None = None, max_bytes: int | None = None, resolve=None, *, context=None) -> tuple:
     """(байты, кодировка, ошибка) с повтором при обрыве связи.
 
     Повторяем ровно то, что лечится ожиданием: таймаут и сброс соединения. Ответ «404»
@@ -3591,19 +4166,41 @@ def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
     (`max_bytes`, по умолчанию `PAGE_MAX_BYTES`) и по общему сроку (`2 × timeout` на запрос).
     """
     limit = PAGE_MAX_BYTES if max_bytes is None else max_bytes
-    req = urllib.request.Request(url, headers={"User-Agent": AGENT, **(headers or {})})
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
     last = ""
     tracer = _TRACER
     if tracer is not None:
         _RUN_STATS["calls_total"] = int(_RUN_STATS.get("calls_total") or 0) + 1
     for attempt in range(1, RETRIES + 1):
-        data, enc, err, info = _attempt(req, timeout, limit, meta, bool(headers), resolve)
-        planned = RETRY_WAIT * attempt * 1000 if info.get("retry") and attempt < RETRIES else 0
-        info["attempt"] = attempt
-        info["retry_wait_ms"] = planned
+        agent = ROBOTS_UA if context is not None else AGENT
+        req = urllib.request.Request(url, headers={"User-Agent": agent, **(headers or {})})
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        attempt_meta = {} if context is not None and meta is not None else meta
+        staged = context.staged_body if context is not None else None
+        emitted = False
+        accepted = False
+        try:
+            data, enc, err, info = _attempt(req, timeout, limit, attempt_meta, bool(headers), resolve, context)
+            left = context.check() if context is not None else float("inf")
+            planned = RETRY_WAIT * attempt * 1000 if info.get("retry") and attempt < RETRIES else 0
+            if left <= planned / 1000:
+                planned = 0
+            _trace_get_attempt(tracer, attempt, info, planned)
+            emitted = tracer is not None
+            if context is not None and emitted:
+                context.check()
+            accepted = not err
+        except (_NetworkDeadline, Stop) as exc:
+            _trace_network_cutoff(tracer, attempt, exc, after_emit=emitted)
+            if isinstance(exc, Stop):
+                raise
+            return b"", "", _deadline_error(exc)
+        finally:
+            if staged is not None and not accepted:
+                staged.discard()
         if meta is not None:
+            if context is not None and err in ("", NOT_MODIFIED):
+                meta.update(attempt_meta)
             meta["_http_status"] = info.get("http_status", 0)
             meta["_bytes"] = info.get("bytes") or 0
             meta["_status"] = info.get("status", "unknown")
@@ -3611,24 +4208,23 @@ def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
             meta["_attempt"] = attempt
             meta["_attempts"] = attempt
             meta["_retry_wait_ms"] = planned
-        with _Span(tracer, "attempt", "http.get", service="web",
-                   operation="get", attempt=attempt) as span:
-            span.note(http_status=info.get("http_status"), attempt=attempt,
-                      retry_wait_ms=planned, latency_ms=info.get("latency_ms"))
-            if info.get("bytes") is not None:
-                span.note(bytes=info.get("bytes"), bytes_basis=info.get("bytes_basis"))
-            span.finish(info.get("status", "unknown"), info.get("reason", "unknown"),
-                        info.get("latency_ms"))
-        if tracer is not None and info.get("bytes") is not None:
-            _RUN_STATS["bytes_total"] = int(_RUN_STATS.get("bytes_total") or 0) + int(info["bytes"])
         if not err:
             return data, enc, err
         last = err
         if not info.get("retry"):
             return b"", "", err
-        if attempt < RETRIES:
-            time.sleep(RETRY_WAIT * attempt)
-    return b"", "", f"{last} (попыток: {RETRIES})"
+        if not planned:
+            break
+        try:
+            if context is None:
+                time.sleep(planned / 1000)
+            else:
+                context.preflight()
+                if not context.pause(planned / 1000):
+                    break
+        except _NetworkDeadline as exc:
+            return b"", "", _deadline_error(exc)
+    return b"", "", f"{last} (попыток: {attempt})"
 
 
 def token_hosts(env=None) -> list:
@@ -3841,7 +4437,7 @@ def fetch(url: str, token: str = "", known: dict | None = None,
 
 def _fetch_page(url: str, token: str = "", known: dict | None = None,
                 meta: dict | None = None, max_bytes: int | None = None,
-                resolve=None) -> tuple:
+                resolve=None, *, context=None) -> tuple:
     """(html, ошибка). Страницу читаем как есть: разбор — ниже и детерминированный.
 
     `known` — запомненные ETag и Last-Modified: сервер, у которого страница не менялась,
@@ -3853,23 +4449,35 @@ def _fetch_page(url: str, token: str = "", known: dict | None = None,
         cond["If-None-Match"] = known["etag"]
     if known and known.get("modified"):
         cond["If-Modified-Since"] = known["modified"]
-    probe = meta if meta is not None else {}
+    probe = meta if context is None and meta is not None else {}
     started = _now()
     with _Span(_TRACER, "call", "http.fetch", service="web",
                operation="fetch") as span:
         raw, enc, err = _call_get(url, token, TIMEOUT, cond or None, probe,
-                                  max_bytes=max_bytes, resolve=resolve)
+                                  max_bytes=max_bytes, resolve=resolve, context=context)
         latency = round(max(0.0, (_now() - started) * 1000.0), 3)
         status = probe.get("_status") or ("unknown" if err else "ok")
         reason = (probe.get("_reason") or "unknown") if err and err != NOT_MODIFIED \
             else (probe.get("_reason") or "")
         span.note(http_status=probe.get("_http_status", 0), latency_ms=latency)
         span.finish(status, reason, latency)
-    if err:
-        return "", err
-    text, known_enc = decode_page(raw, enc)
-    if not known_enc and meta is not None:
-        meta["charset_unknown"] = True
+    text = ""
+    try:
+        if context is not None and err in ("", NOT_MODIFIED):
+            context.check()
+        if not err:
+            text, known_enc = decode_page(raw, enc)
+            if context is not None:
+                context.check()
+            if not known_enc:
+                probe["charset_unknown"] = True
+    except (_NetworkDeadline, Stop) as exc:
+        _trace_network_cutoff(_TRACER, None, exc, after_emit=True, operation="fetch")
+        if isinstance(exc, Stop):
+            raise
+        return "", _deadline_error(exc)
+    if context is not None and meta is not None:
+        meta.update(probe)
     return text, err
 
 
@@ -4416,7 +5024,11 @@ def run(a) -> int:
 
 
 def _validate_opt(opt):
+    if not 0 <= opt["run"]["max_minutes"] <= _MAX_NETWORK_MINUTES:
+        return "limit-invalid"
     for e in opt["pages"]:
+        if e["limits"]["max_minutes"] > _MAX_NETWORK_MINUTES:
+            return "limit-invalid"
         if not (0 <= e["depth"] <= 999):
             return "depth-invalid"
         if not (0 <= e["width"] <= 999):
@@ -4431,14 +5043,83 @@ def _validate_opt(opt):
     return ""
 
 
-def _write_journal(mirror, run, stop="", next_seed="", attachments=0):
+class _SkippedAssetLines:
+    """Compact per-page journal fragment; discard it if the page is not published."""
+
+    def __init__(self):
+        self.data = io.BytesIO()
+        self.compressor = zlib.compressobj(wbits=31)  # gzip member, read in bounded blocks
+
+    def add(self, redacted_url):
+        url = urllib.parse.quote(redacted_url, safe=":/%@!$&'()*+,;=-._~[]")
+        self.data.write(self.compressor.compress(f"- вложение пропущено: <{url}>\n".encode("utf-8")))
+
+    def finish(self):
+        self.data.write(self.compressor.flush())
+        return self.data.getvalue()
+
+
+def _skip_blocks(members):
+    for member in members:
+        with gzip.GzipFile(fileobj=io.BytesIO(member), mode="rb") as stream:
+            yield from iter(lambda: stream.read(_CHUNK), b"")
+
+
+def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False):
     extra = []
     if attachments:
         extra.append(f"**Attachments:** {attachments}")
     extra.append(f"**Stop:** {stop or '-'}")
-    if next_seed:
-        extra.append(f"**Next:** {next_seed}")
-    run.write_artifact(mirror.state_name, mirror.state_text(extra))
+    tail = []
+    if continuation:
+        tail.extend(("**Continuation:** не подтверждено этим отчётом",
+                      f"**Requests:** {run.budget.requests}",
+                      f"**Confirmed bytes:** {run.budget.bytes}",
+                      f"**Robots bytes:** {run.budget.robots_bytes}",
+                      f"**Network response:** {run.budget.response_error_status} · {_UNKNOWN_RESPONSE}"))
+    elif next_seed:
+        tail.append(f"**Next:** {next_seed}")
+    head, table = mirror.state_parts()
+    prefix = (f"{line}\n".encode("utf-8") for line in chain(head, extra))
+    suffix = (f"{line}\n".encode("utf-8") for line in chain(tail, table))
+    with closing(_skip_blocks(run.skipped_assets)) as skips:
+        run.write_artifact(mirror.state_name, chain(prefix, skips, suffix))
+
+
+def _finish_unknown_response(run, rc):
+    print(f"web_export: {run.budget.response_error_status} · {_UNKNOWN_RESPONSE}")
+    if run.stop:
+        print(f"⏹ Stop: {run.stop}")
+    if rc == 130:
+        print("web_export: прервано (SIGINT)")
+    if run.a.apply and not _VERIFY and _NETWORK_CONTINUATION_REPORT:
+        try:
+            _report_rows(run)
+            _write_journal(run.mirror, run, run.stop, attachments=run.files_total, continuation=True)
+        except KeyboardInterrupt:
+            print("web_export: промежуточный отчёт не подтверждён")
+            if rc != 130:
+                if not run.stop:
+                    print("⏹ Stop: interrupted")
+                print("web_export: прервано (SIGINT)")
+            return 130
+        except Stop:
+            print("web_export: промежуточный отчёт не подтверждён")
+            return 130 if rc == 130 else 2
+        except OSError as exc:
+            print("web_export: промежуточный отчёт не подтверждён"
+                  + (" (ENOSPC)" if _disk_full(exc) else ""))
+            return 130 if rc == 130 else 2
+    return 130 if rc == 130 else 1
+
+
+def _report_rows(run):
+    run.mirror.rows = []
+    for row in run.rows:
+        rec = dict(row)
+        t = (run.tree or {}).get(rec.get("id") or "")
+        rec["rel"] = t.get("rel", "—") if t else "—"
+        run.mirror.rows.append(rec)
 
 
 def _manifest_bytes(manifest):
@@ -4844,8 +5525,13 @@ def _run_impl(a) -> int:
             opt["run"]["max_pages"] = 25
             opt["run"]["max_assets"] = min(opt["run"]["max_assets"] or 5000, 5000)
         rc = run.run()
+        if run.budget.unknown_response:
+            primary_rc = _finish_unknown_response(run, rc)
+            return primary_rc
         if rc == 130:
             primary_rc = 130
+            if run.budget.network_interrupted:
+                print(f"⏹ Stop: {run.stop}")
             if a.apply and not _VERIFY and not run.publication_failed:
                 try:
                     saved = save_cursor((load_cursor() + run.attempted) % len(opt["pages"]),
@@ -4865,12 +5551,7 @@ def _run_impl(a) -> int:
             stored = remember_hosts("WEB", run.answered, write=write) if run.answered else None
             print(bind_report(run.tried, run.answered, stored,
                               trusted_hosts("WEB") if stored is False else ()))
-        mirror.rows = []
-        for row in run.rows:
-            rec = dict(row)
-            t = (run.tree or {}).get(rec.get("id") or "")
-            rec["rel"] = t.get("rel", "—") if t else "—"
-            mirror.rows.append(rec)
+        _report_rows(run)
         if postprocess:
             try:
                 shared = share_assets(mirror.out, run)
@@ -4903,6 +5584,8 @@ def _run_impl(a) -> int:
             merged.update(run.cache.get("pages") or {})
             run.cache["pages"] = merged
             run.cache["seeds"] = dict(seeds)
+            if "robots" in run.old_cache:
+                run.cache["robots"] = run.old_cache["robots"]
             save_cache(run.cache, area=area)
             save_seeds(seeds, area=area)
             save_cursor(0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
@@ -4933,14 +5616,23 @@ def _run_impl(a) -> int:
         print("web_export: прервано (SIGINT)")
         primary_rc = 130
         return primary_rc
-    except OSError as exc:
+    except (OSError, _AssetStageIO) as exc:
+        interrupted = False
+        if isinstance(exc, _AssetStageIO):
+            interrupted = run.budget.cancelled
+            reason = run.budget.first_stop or run.budget.stop or ("interrupted" if interrupted else "")
+            if reason:
+                print(f"⏹ Stop: {reason}")
+            exc = exc.error
         if _disk_full(exc):
             print("web_export: ENOSPC — недостаточно места на диске")
         elif exc.errno == errno.EXDEV or isinstance(exc, (_UnsafePublicationPath, WinFSError)):
             print(f"web_export: staging и цель не поддерживают атомарную замену: {exc}")
         else:
             print(f"web_export: публикация не завершена: {exc}")
-        primary_rc = 2
+        if interrupted:
+            print("web_export: прервано (SIGINT)")
+        primary_rc = 130 if interrupted else 2
         return primary_rc
     finally:
         active_error = sys.exc_info()[0] is not None
