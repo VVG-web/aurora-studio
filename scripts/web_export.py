@@ -34,7 +34,6 @@ import hmac
 import http.client
 import io
 import json
-import mmap
 import os
 import re
 import secrets
@@ -315,6 +314,8 @@ def _attempt(req, timeout: int, limit: int, meta: dict | None,
         return b"", "", f"HTTP {e.code}", _timed_info(info, started)
     except (Stop, _UnknownResponse, _NetworkDeadline):
         raise
+    except _AssetStageIO as exc:
+        raise exc.error from None
     except _RobotsDeferred as exc:
         info.update(status="unavailable", reason=exc.code.replace("-", "_"))
         return b"", "", exc.code, _timed_info(info, started)
@@ -1045,7 +1046,7 @@ class _NetworkOperation:
         self.robots = robots
         self.policy = policy
         self.redirect = redirect
-        self.mapped_body = None
+        self.staged_body = None
         self.relative = timeout
         self.origins = set()
         reasons = budget.deadlines()
@@ -1222,6 +1223,11 @@ class _MovedPublicationDirectory(_UnsafePublicationPath):
 
 class _AssetDownloadError(OSError):
     pass
+
+
+class _AssetStageIO(Exception):
+    def __init__(self, error):
+        self.error = error
 
 
 class _DiskLimit(Stop):
@@ -2621,13 +2627,16 @@ class _PageStage:
 
     def _write(self, name, blocks, scopes):
         target = self._path(name)
-        fd = self.area.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb", buffering=0) as f:
+        with self._create(target) as f:
             for block in blocks:
                 self._charge(len(block), scopes)
                 if f.write(block) != len(block):
                     raise OSError(errno.ENOSPC, "short write in web staging")
         return target
+
+    def _create(self, target):
+        return os.fdopen(self.area.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                         "wb", buffering=0)
 
     def write(self, name, data, scopes=None):
         def sliced(view):
@@ -3721,7 +3730,7 @@ class TreeRun:
         if not operation.pause(delay):
             raise _AssetDownloadError(f"вложение {red} — robots-crawl-delay")
         operation.preflight()
-        with closing(_MappedBody()) as operation.mapped_body:
+        with _StagedBody(stage, f"asset-{len(stage.pending)}") as operation.staged_body:
             return self._download_asset(url, red, label, ext, rec, manifest, operation)
 
     def _download_asset(self, url, red, label, ext, rec, manifest, operation):
@@ -3746,14 +3755,18 @@ class TreeRun:
             ext = _ext_for_type(ctype)
             if not ext or ctype in ("", "application/octet-stream"):
                 return "", {}, "тип не определён"
-        sha = _sha256_bytes(data)
         name = asset_name(red, label)
         base, e = os.path.splitext(name)
         if e.lower() != ext:
             name = f"{base}{ext}"
         rel, _ = self._asset_target(rec, name)
         stage = rec["_stage"]
-        stage.pending[rel] = stage.write(f"asset-{len(stage.pending)}", data)
+        if data is operation.staged_body:
+            sha = data.hash.hexdigest()
+            stage.pending[rel] = data.take()
+        else:
+            sha = _sha256_bytes(data)
+            stage.pending[rel] = stage.write(f"asset-{len(stage.pending)}", data)
         ent = {"url": red, "query_sha256": query_sha256(url, self.key) or None,
                "sha256": sha, "bytes": len(data), "content_type": ctype,
                "etag": meta.get("etag") or "", "modified": meta.get("modified") or "",
@@ -3845,37 +3858,77 @@ def _deadline_error(exc):
     return "robots-timeout" if str(exc) == "robots-timeout" else BODY_REFUSED_PREFIXES[1]
 
 
-class _MappedBody:
-    """One asset attempt, with only its confirmed prefix exposed to staging."""
+class _StagedBody:
+    """A disposable attempt; transfer the inode to page staging only on acceptance."""
 
-    def __init__(self):
-        self.mapping = self.view = None
-        self.capacity = self.used = 0
+    def __init__(self, stage, name):
+        self.stage, self.name = stage, name
+        self.file = self.path = None
+        self.used = 0
+        self.hash = hashlib.sha256()
+
+    def __len__(self):
+        return self.used
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.discard()
+
+    def _open(self):
+        target = self.stage._path(self.name)
+        self.file = self.stage._create(target)
+        self.path = target
 
     def write(self, block):
-        if self.mapping is None:
-            # On POSIX use private anonymous pages, not a shared-memory file.
-            # Windows has no flags/prot arguments for the anonymous mapping.
-            options = ({} if os.name == "nt" else {"flags": mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS})
-            self.mapping = mmap.mmap(-1, self.capacity, **options)
-        end = self.used + len(block)
-        self.mapping[self.used:end] = block
-        self.used = end
+        try:
+            if self.file is None:
+                self._open()
+            self.stage._charge(len(block), self.stage.added)
+            self.used += len(block)
+            if self.file.write(block) != len(block):
+                raise OSError(errno.ENOSPC, "short write in web staging")
+            self.hash.update(block)
+        except OSError as exc:
+            raise _AssetStageIO(exc) from None
 
     def getvalue(self):
-        if self.mapping is None:
-            return b""
-        self.view = memoryview(self.mapping)[:self.used].toreadonly()
-        return self.view
+        try:
+            if self.file is not None:
+                self.file.close()
+                self.file = None
+        except OSError as exc:
+            raise _AssetStageIO(exc) from None
+        return self
 
-    def close(self):
-        if self.view is not None:
-            self.view.release()
-            self.view = None
-        if self.mapping is not None:
-            self.mapping.close()
-            self.mapping = None
-        self.used = 0
+    def take(self):
+        if self.path is None:  # A successful, empty response still publishes a file.
+            self._open()
+            self.file.close()
+            self.file = None
+        path, self.path = self.path, None
+        return path
+
+    def discard(self):
+        if self.path is None:
+            return
+        failing = sys.exc_info()[0] is not None
+        try:
+            if self.file is not None:
+                self.file.close()
+                self.file = None
+            self.stage.area.unlink(self.path)
+        except (OSError, KeyboardInterrupt):
+            if not failing:
+                raise
+            print("web_export: временное вложение не очищено, исходная ошибка сохранена")
+        else:
+            self.path = None
+            for scope in self.stage.added:
+                self.stage.added[scope] -= self.used
+            self.used = 0
+            self.hash = hashlib.sha256()
 
 
 def _read_network_body(response, cap, operation):
@@ -3905,10 +3958,8 @@ def _read_network_body(response, cap, operation):
     room, reason = budget.byte_room()
     count, relative = operation.count, operation.relative
     # One synchronous owner: nothing else can spend this byte room during the body.
-    mapped = operation.mapped_body
-    if mapped is not None:
-        mapped.capacity = min(cap, room, cap if declared is None else declared)
-    buf, got = (io.BytesIO() if mapped is None else mapped), 0
+    staged = operation.staged_body
+    buf, got = (io.BytesIO() if staged is None else staged), 0
     write = buf.write
     check()
     while declared != got and not (declared is None and response.isclosed()):
@@ -4065,7 +4116,7 @@ def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
         if token:
             req.add_header("Authorization", f"Bearer {token}")
         attempt_meta = {} if context is not None and meta is not None else meta
-        mapped = context.mapped_body if context is not None else None
+        staged = context.staged_body if context is not None else None
         emitted = False
         accepted = False
         try:
@@ -4085,8 +4136,8 @@ def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
                 raise
             return b"", "", _deadline_error(exc)
         finally:
-            if mapped is not None and not accepted:
-                mapped.close()
+            if staged is not None and not accepted:
+                staged.discard()
         if meta is not None:
             if context is not None and err in ("", NOT_MODIFIED):
                 meta.update(attempt_meta)
