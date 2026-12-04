@@ -32,6 +32,7 @@ import gzip
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 import re
@@ -982,16 +983,6 @@ class Budget:
         if lim and self.requests >= lim:
             self._hit("run-requests")
 
-    def add_bytes(self, n: int):
-        self.bytes += max(0, int(n or 0))
-        self.src_bytes += max(0, int(n or 0))
-        lim = self.source.get("max_total_mb", 0)
-        if lim and self.src_bytes > lim * 1024 * 1024:
-            self._hit("source-bytes")
-        lim = self.run.get("max_total_mb", 0)
-        if lim and self.bytes > lim * 1024 * 1024:
-            self._hit("run-bytes")
-
     def deadlines(self):
         return [(start + limits["max_minutes"] * 60, reason) for start, limits, reason in
                 ((self.src_t0, self.source, "source-time"), (self.t0, self.run, "run-time"))
@@ -1076,11 +1067,6 @@ class _NetworkOperation:
     def admit_send(self):
         self.preflight()
         self.budget.requests += 1
-
-    def count(self, size):
-        if self.robots:
-            self.budget.robots_bytes += size
-        self.budget.add_bytes(size)
 
     def check_url(self, url):
         self.check()
@@ -3792,32 +3778,6 @@ def _deadline_error(exc):
     return "robots-timeout" if str(exc) == "robots-timeout" else BODY_REFUSED_PREFIXES[1]
 
 
-def _read_payload(response, read, size, operation):
-    settimeout = getattr(response, "_aurora_settimeout", None)
-    if settimeout is not None:
-        settimeout(operation.timeout(operation.relative))
-    operation.check()
-    size = min(size, operation.room())
-    try:
-        block = read(size)
-    except _common._WebFramingError as exc:
-        operation.check()
-        raise exc.args[0] from None
-    except http.client.IncompleteRead as exc:
-        # The guarded response excludes partial chunk framing from `partial`.
-        operation.count(len(exc.partial))
-        operation.check()
-        raise
-    except (Exception, KeyboardInterrupt) as exc:
-        operation.budget.unknown_response = True
-        if isinstance(exc, KeyboardInterrupt) or operation.budget.cancelled:
-            raise KeyboardInterrupt from None
-        raise _UnknownResponse(_UNKNOWN_RESPONSE) from None
-    operation.count(len(block))
-    operation.check()
-    return block
-
-
 def _read_network_body(response, cap, operation):
     headers = response.headers
     lengths = headers.get_all("Content-Length", [])
@@ -3829,21 +3789,64 @@ def _read_network_body(response, cap, operation):
     # http.client knows bodyless statuses and the applicable length after header parsing.
     declared = response.length
     read = getattr(response, "read1", None) or response.read
-    parts, got = [], 0
-    while True:
-        operation.check()
-        if declared == got or (declared is None and response.isclosed()):
-            return b"".join(parts)
-        room = operation.room()
-        if got == cap or (declared is not None and declared > cap and cap - got < room):
+    sock = getattr(response, "_aurora_socket", None)
+    applied = sock.gettimeout() if sock is not None else None
+    budget, check = operation.budget, operation.check
+    room, reason = budget.byte_room()
+    robots, relative = operation.robots, operation.relative
+    # One synchronous owner: nothing else can spend this byte room during the body.
+    buf, got = io.BytesIO(), 0
+    write = buf.write
+    check()
+    while declared != got and not (declared is None and response.isclosed()):
+        if room <= 0:
+            budget._hit(reason)
+        space = cap - got
+        if not space or (declared is not None and declared > cap and space < room):
             raise _BodyRefused(f"{BODY_REFUSED_PREFIXES[0]} (> {cap / 1048576:g} МБ)")
-        block = _read_payload(response, read, min(_CHUNK, cap - got, room), operation)
-        if not block:
+        size = min(_CHUNK, space, room)
+        left = check()
+        if sock is not None:
+            # Stay inside both ceilings, reusing a timeout across fast small reads.
+            # Near expiry use the exact positive remainder, never a zero timeout.
+            bound = (int(left * 4) - 1) / 4 if 0.5 <= left < relative + 0.5 else left
+            effective = min(relative, bound)
+            if applied != effective:
+                sock.settimeout(effective)
+                applied = effective
+                check()
+        incomplete = None
+        try:
+            block = read(size)
+        except _common._WebFramingError as exc:
+            check()
+            raise exc.args[0] from None
+        except http.client.IncompleteRead as exc:
+            # Guarded framing never contributes to partial payload.
+            block, incomplete = exc.partial, exc
+        except (Exception, KeyboardInterrupt) as exc:
+            budget.unknown_response = True
+            if isinstance(exc, KeyboardInterrupt) or budget.cancelled:
+                raise KeyboardInterrupt from None
+            raise _UnknownResponse(_UNKNOWN_RESPONSE) from None
+        received = len(block)
+        budget.bytes += received
+        budget.src_bytes += received
+        if robots:
+            budget.robots_bytes += received
+        room -= received
+        if room < 0:
+            budget._hit(reason)
+        check()
+        if incomplete:
+            raise incomplete
+        if not received:
             if declared is not None:
                 raise http.client.IncompleteRead(b"", declared - got)
-            return b"".join(parts)
-        parts.append(block)
-        got += len(block)
+            break
+        write(block)
+        got += received
+    return buf.getvalue()
 
 
 _EGRESS_RESOLVE = None
