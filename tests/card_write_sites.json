@@ -1693,11 +1693,11 @@
    "calls": 1,
    "git": "none"
   },
-  "scripts/web_export.py:_PublicationArea._write_prune_receipt": {
+  "scripts/web_export.py:_PublicationArea._install_prune_receipt": {
    "kind": "other",
-   "reason": "атомарное подтверждение сохранности файла в приватном карантине prune внутри пользовательского зеркала, не карточка",
+   "reason": "атомарное подтверждение сохранности в приватном .aurora/state/web-preserved, не карточка",
    "calls": 1,
-   "git": "shared"
+   "git": "none"
   },
   "scripts/web_export.py:_PublicationArea.link": {
    "kind": "other",
