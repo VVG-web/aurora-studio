@@ -309,11 +309,8 @@ def _attempt(req, timeout: int, limit: int, meta: dict | None,
             return b"", "", NOT_MODIFIED, _timed_info(info, started)
         info["status"], info["reason"] = _http_mapping(int(e.code))
         return b"", "", f"HTTP {e.code}", _timed_info(info, started)
-    except (Stop, _UnknownResponse):
+    except (Stop, _UnknownResponse, _NetworkDeadline):
         raise
-    except _NetworkDeadline as e:
-        info.update(status="timeout", reason="body_deadline")
-        return b"", "", _deadline_error(e), _timed_info(info, started)
     except _common.EgressRefused as e:
         info.update(status="error", reason="egress_refused")
         return b"", "", f"запрещено границами коннектора: {e}", _timed_info(info, started)
@@ -950,6 +947,9 @@ class Budget:
         self.stop = ""
         self.first_stop = ""
 
+    def defer_sigint(self, *_):
+        self.cancelled = True
+
     def _hit(self, reason: str):
         self.first_stop = self.first_stop or self.stop or reason
         self.stop = self.first_stop
@@ -1097,7 +1097,8 @@ class _NetworkOperation:
         if self.check() <= seconds:
             return False
         if seconds:
-            time.sleep(seconds)
+            with _interruptible_network_pause(self.budget):
+                time.sleep(seconds)
             self.check()
         return True
 
@@ -3799,6 +3800,9 @@ def _read_payload(response, read, size, operation):
     size = min(size, operation.room())
     try:
         block = read(size)
+    except _common._WebFramingError as exc:
+        operation.check()
+        raise exc.args[0] from None
     except http.client.IncompleteRead as exc:
         # The guarded response excludes partial chunk framing from `partial`.
         operation.count(len(exc.partial))
@@ -3846,6 +3850,23 @@ _EGRESS_RESOLVE = None
 
 
 @contextmanager
+def _interruptible_network_pause(budget):
+    deferred = budget.defer_sigint
+    if (threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGINT) != deferred):
+        yield
+        return
+    # Only re-enable our own deferred handler's original behavior.
+    try:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        if budget.cancelled:
+            raise KeyboardInterrupt
+        yield
+    finally:
+        signal.signal(signal.SIGINT, deferred)
+
+
+@contextmanager
 def _network_sigint(operation):
     # Defer the default interruption only while the synchronous network path owns
     # the call, so a returned block is accounted before cancellation is raised.
@@ -3853,7 +3874,7 @@ def _network_sigint(operation):
             or signal.getsignal(signal.SIGINT) != signal.default_int_handler):
         yield
         return
-    old = signal.signal(signal.SIGINT, lambda *_: setattr(operation.budget, "cancelled", True))
+    old = signal.signal(signal.SIGINT, operation.budget.defer_sigint)
     try:
         yield
     finally:
@@ -3889,6 +3910,19 @@ def _call_get(url: str, token: str, timeout: int, headers: dict | None = None,
         _EGRESS_RESOLVE = old
 
 
+def _trace_get_attempt(tracer, attempt, info, planned=0):
+    if tracer is None:
+        return
+    with _Span(tracer, "attempt", "http.get", service="web",
+               operation="get", attempt=attempt) as span:
+        span.note(http_status=info.get("http_status"), attempt=attempt,
+                  retry_wait_ms=planned, latency_ms=info.get("latency_ms"))
+        if info.get("bytes") is not None:
+            span.note(bytes=info["bytes"], bytes_basis=info.get("bytes_basis"))
+            _RUN_STATS["bytes_total"] = int(_RUN_STATS.get("bytes_total") or 0) + int(info["bytes"])
+        span.finish(info["status"], info["reason"], info.get("latency_ms"))
+
+
 def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
            meta: dict | None = None, max_bytes: int | None = None, resolve=None, *, context=None) -> tuple:
     """(байты, кодировка, ошибка) с повтором при обрыве связи.
@@ -3911,36 +3945,18 @@ def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
         attempt_meta = {} if context is not None and meta is not None else meta
         try:
             data, enc, err, info = _attempt(req, timeout, limit, attempt_meta, bool(headers), resolve, context)
-            if context is not None:
-                context.check()
+            left = context.check() if context is not None else float("inf")
         except _NetworkDeadline as exc:
+            reason = "robots-timeout" if str(exc) == "robots-timeout" else "body_deadline"
+            _trace_get_attempt(tracer, attempt, {"status": "timeout", "reason": reason})
             return b"", "", _deadline_error(exc)
+        except Stop as exc:
+            _trace_get_attempt(tracer, attempt, {"status": "stopped", "reason": exc.reason})
+            raise
         planned = RETRY_WAIT * attempt * 1000 if info.get("retry") and attempt < RETRIES else 0
-        if context is not None and planned:
-            try:
-                if context.check() <= planned / 1000:
-                    planned = 0
-                else:
-                    context.preflight()
-            except _NetworkDeadline as exc:
-                return b"", "", _deadline_error(exc)
-        info["attempt"] = attempt
-        info["retry_wait_ms"] = planned
-        with _Span(tracer, "attempt", "http.get", service="web",
-                   operation="get", attempt=attempt) as span:
-            span.note(http_status=info.get("http_status"), attempt=attempt,
-                      retry_wait_ms=planned, latency_ms=info.get("latency_ms"))
-            if info.get("bytes") is not None:
-                span.note(bytes=info.get("bytes"), bytes_basis=info.get("bytes_basis"))
-            span.finish(info.get("status", "unknown"), info.get("reason", "unknown"),
-                        info.get("latency_ms"))
-        if tracer is not None and info.get("bytes") is not None:
-            _RUN_STATS["bytes_total"] = int(_RUN_STATS.get("bytes_total") or 0) + int(info["bytes"])
-        if context is not None:
-            try:
-                context.check()
-            except _NetworkDeadline as exc:
-                return b"", "", _deadline_error(exc)
+        if left <= planned / 1000:
+            planned = 0
+        _trace_get_attempt(tracer, attempt, info, planned)
         if meta is not None:
             if context is not None and err in ("", NOT_MODIFIED):
                 meta.update(attempt_meta)
@@ -3961,11 +3977,13 @@ def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
         try:
             if context is None:
                 time.sleep(planned / 1000)
-            elif not context.pause(planned / 1000):
-                break
+            else:
+                context.preflight()
+                if not context.pause(planned / 1000):
+                    break
         except _NetworkDeadline as exc:
             return b"", "", _deadline_error(exc)
-    return b"", "", f"{last} (попыток: {RETRIES})"
+    return b"", "", f"{last} (попыток: {attempt})"
 
 
 def token_hosts(env=None) -> list:
