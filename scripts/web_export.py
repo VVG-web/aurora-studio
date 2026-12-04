@@ -3970,6 +3970,19 @@ def _trace_get_attempt(tracer, attempt, info, planned=0):
         span.finish(info["status"], info["reason"], info.get("latency_ms"))
 
 
+def _trace_network_cutoff(tracer, attempt, exc, *, after_emit=False):
+    status, reason = ("stopped", exc.reason) if isinstance(exc, Stop) else (
+        "timeout", "robots-timeout" if str(exc) == "robots-timeout" else "body_deadline")
+    if not after_emit:
+        _trace_get_attempt(tracer, attempt, {"status": status, "reason": reason})
+    else:
+        # The first record describes the transfer, not acceptance. Do not count
+        # this later rejection as another attempt or copy the response metrics.
+        with _Span(tracer, "phase", "http.get.acceptance", service="web",
+                   operation="get", attempt=attempt) as span:
+            span.finish(status, reason)
+
+
 def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
            meta: dict | None = None, max_bytes: int | None = None, resolve=None, *, context=None) -> tuple:
     """(байты, кодировка, ошибка) с повтором при обрыве связи.
@@ -3990,20 +4003,22 @@ def _get_r(url: str, token: str, timeout: int, headers: dict | None = None,
         if token:
             req.add_header("Authorization", f"Bearer {token}")
         attempt_meta = {} if context is not None and meta is not None else meta
+        emitted = False
         try:
             data, enc, err, info = _attempt(req, timeout, limit, attempt_meta, bool(headers), resolve, context)
             left = context.check() if context is not None else float("inf")
-        except _NetworkDeadline as exc:
-            reason = "robots-timeout" if str(exc) == "robots-timeout" else "body_deadline"
-            _trace_get_attempt(tracer, attempt, {"status": "timeout", "reason": reason})
+            planned = RETRY_WAIT * attempt * 1000 if info.get("retry") and attempt < RETRIES else 0
+            if left <= planned / 1000:
+                planned = 0
+            _trace_get_attempt(tracer, attempt, info, planned)
+            emitted = tracer is not None
+            if context is not None and emitted:
+                context.check()
+        except (_NetworkDeadline, Stop) as exc:
+            _trace_network_cutoff(tracer, attempt, exc, after_emit=emitted)
+            if isinstance(exc, Stop):
+                raise
             return b"", "", _deadline_error(exc)
-        except Stop as exc:
-            _trace_get_attempt(tracer, attempt, {"status": "stopped", "reason": exc.reason})
-            raise
-        planned = RETRY_WAIT * attempt * 1000 if info.get("retry") and attempt < RETRIES else 0
-        if left <= planned / 1000:
-            planned = 0
-        _trace_get_attempt(tracer, attempt, info, planned)
         if meta is not None:
             if context is not None and err in ("", NOT_MODIFIED):
                 meta.update(attempt_meta)
