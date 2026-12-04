@@ -3458,6 +3458,8 @@ def test_web_fuses_deadline_retry_pause_and_ordering(_tmp):
             assert (data == b"ok" and not err) == (expected == 2), (data, err)
             assert budget.requests == expected and requests == ["/robots.txt"] * expected
             assert sleeps == ([W.RETRY_WAIT] if expected == 2 else [])
+            if expected == 1:
+                assert err.endswith("(попыток: 1)"), err
         for source, run, parent_seconds, expected in ((1, 1, 60, "source-time"),
                 (2, 1, 60, "run-time"), (2, 2, 60, "body-deadline"), (0, 0, 120, "robots-timeout")):
             now[0] = 0.0
@@ -3473,6 +3475,180 @@ def test_web_fuses_deadline_retry_pause_and_ordering(_tmp):
                 assert str(exc) == expected, (source, run, parent_seconds, exc)
             else:
                 raise AssertionError("admission at deadline")
+
+
+@test
+def test_web_fuses_deadline_framing_timeout_retries_with_known_payload_count(_tmp):
+    from threading import Event
+
+    W = _w()
+    release = Event()
+    first, framing = True, b""
+
+    def route(handler):
+        nonlocal first
+        if not first:
+            _deadline_reply(handler, 200, b"ok")
+            return
+        first = False
+        handler.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + framing)
+        release.wait(1)
+
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: 0.0), \
+            patch.object(W.time, "sleep", return_value=None) as sleep, patch.object(W, "RETRY_WAIT", 0.01), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]):
+        for framing, confirmed in ((b"", 0), (b"3\r\nabc\r", 3), (b"3\r\nabc\r\n", 3),
+                                   (b"3\r\nabc\r\n0\r\nX-Test: prefix", 3)):
+            first = True
+            requests.clear()
+            sleep.reset_mock()
+            budget = W.Budget({}, {})
+            meta = {}
+            op = W._NetworkOperation(budget, 0.075)
+            data, _, err = W._get_r(origin + "/chunk", "", 0.075, meta=meta, context=op)
+            assert not err and data == b"ok" and meta["_attempts"] == 2, (framing, data, err, meta)
+            assert not budget.unknown_response and budget.bytes == confirmed + 2, framing
+            assert requests == ["/chunk"] * 2 and budget.requests == 2 and sleep.call_count == 1
+        release.set()
+
+
+@test
+def test_web_fuses_deadline_trace_rejects_late_304_payload_and_eof(_tmp):
+    from types import SimpleNamespace
+
+    W = _w()
+    clock = [0.0]
+    advance, route_kind = 0.0, ""
+    closed, spans = [], []
+    reader, close, begin = (getattr(W.http.client.HTTPResponse, name) for name in ("read1", "close", "begin"))
+
+    @contextlib.contextmanager
+    def span(*_, **kwargs):
+        record = SimpleNamespace(metrics={}, status="", reason="", attributes=kwargs)
+        spans.append(record)
+        yield record
+
+    def route(handler):
+        if route_kind == "304":
+            _deadline_reply(handler, 304, etag="validator-secret")
+        elif route_kind == "body":
+            _deadline_reply(handler, 200, b"payload-secret", etag="validator-secret")
+        else:
+            handler.wfile.write(b"HTTP/1.0 200 OK\r\nETag: validator-secret\r\n\r\n")
+
+    def headers(response):
+        begin(response)
+        if route_kind == "304":
+            clock[0] = advance
+
+    def read(response, size):
+        data = reader(response, size)
+        clock[0] = advance
+        return data
+
+    def cleanup(response):
+        closed.append(response)
+        close(response)
+
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: clock[0]), \
+            patch.object(W, "_TRACER", SimpleNamespace(span=span)), patch.object(W, "_RUN_STATS", {}), \
+            patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "ALLOW_PRIVATE", ["127.0.0.1"]), \
+            patch.object(W.http.client.HTTPResponse, "begin", headers), \
+            patch.object(W.http.client.HTTPResponse, "read1", read), \
+            patch.object(W.http.client.HTTPResponse, "close", cleanup):
+        scenarios = [(kind, "", when) for kind in ("304", "body", "eof") for when in (-0.125, 0, 0.125)]
+        scenarios += [("body", scope, 0) for scope in ("source-time", "run-time")]
+        for route_kind, stop, offset in scenarios:
+            clock[0] = 0.0
+            spans.clear()
+            closed.clear()
+            requests.clear()
+            budget = W.Budget({"max_minutes": int(stop == "run-time")},
+                              {"max_minutes": int(stop == "source-time")})
+            op = W._NetworkOperation(budget, 30)
+            advance = op.deadline + offset
+            meta = {"etag": "old"}
+            try:
+                data, _, err = W._get_r(origin + "/?url-secret", "", 30, {"If-None-Match": "old"},
+                                         meta=meta, context=op)
+            except W.Stop as exc:
+                assert exc.reason == stop == budget.first_stop
+            else:
+                assert not stop
+                if offset >= 0:
+                    assert not data and W.BODY_REFUSED_PREFIXES[1] in err
+                elif route_kind == "304":
+                    assert err == W.NOT_MODIFIED and meta["_http_status"] == 304
+                else:
+                    assert not err and data == (b"payload-secret" if route_kind == "body" else b"")
+            assert len(spans) == 1 and spans[0].metrics["attempt"] == 1
+            assert budget.requests == len(requests) == 1 and closed and all(r.isclosed() for r in closed)
+            assert budget.bytes == (len(b"payload-secret") if route_kind == "body" else 0)
+            if offset >= 0:
+                event = spans[0]
+                assert meta == {"etag": "old"} and "secret" not in repr(event)
+                assert "http_status" not in event.metrics and "bytes" not in event.metrics
+                assert (event.status, event.reason) == (("stopped", stop) if stop else ("timeout", "body_deadline"))
+
+
+@test
+def test_web_fuses_deadline_retry_backoff_sigint_is_prompt_and_releases_writer(tmp):
+    from threading import Event, Thread
+    from time import monotonic
+
+    W = _w()
+    normal = False
+    def route(handler):
+        if normal or handler.path == "/robots.txt":
+            _deadline_reply(handler, 200, b"User-agent: *\nAllow: /\n" if handler.path == "/robots.txt" else _page_links())
+        # Otherwise close before status, causing a retryable disconnect.
+
+    real_sleep = W.time.sleep
+    sleep_started = Event()
+    send, first_stop = None, ""
+    run_method = W.TreeRun.run
+    budget = None
+
+    def track(run):
+        nonlocal budget
+        budget = run.budget
+        return run_method(run)
+
+    def backoff(seconds):
+        assert seconds == 5
+        if first_stop:
+            with contextlib.suppress(W.Stop):
+                budget._hit(first_stop)
+        sleep_started.set()
+        real_sleep(seconds)
+
+    def interrupt():
+        nonlocal send
+        if sleep_started.wait(2):
+            real_sleep(0.05)
+            send = monotonic()
+            os.kill(os.getpid(), signal.SIGINT)
+
+    with _deadline_server(route) as (origin, requests), patch.object(W.TreeRun, "run", track):
+        for first_stop in ("", "run-bytes"):
+            project = tmp / (first_stop or "no-stop")
+            project.mkdir()
+            normal = False
+            requests.clear()
+            sleep_started.clear()
+            send = None
+            thread = Thread(target=interrupt, daemon=True)
+            thread.start()
+            with patch.object(W.time, "sleep", backoff), patch.object(W, "RETRY_WAIT", 5):
+                rc, stdout = _deadline_main(project, origin, "--apply")
+            after = monotonic()
+            thread.join()
+            assert rc == 130 and send is not None and after - send < 2, (rc, send, after, stdout)
+            assert stdout.count("Stop:") == 1 and f"Stop: {first_stop or 'interrupted'}" in stdout
+            assert requests == ["/robots.txt", "/seed"] and not (project / W.LOCK_FILE).exists()
+            normal = True
+            rc, stdout = _deadline_main(project, origin, "--apply", "--force")
+            assert rc == 0 and _indexes(project / "Sources/Web") and not (project / W.LOCK_FILE).exists(), stdout
 
 
 @test

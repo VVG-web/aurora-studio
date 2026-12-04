@@ -5505,6 +5505,10 @@ def _guarded_create_connection(allow, resolve, context=None):
     return create
 
 
+class _WebFramingError(Exception):
+    """Transport failure in a read that cannot consume payload."""
+
+
 def _guarded_handlers():
     """(HTTPHandler, HTTPSHandler) с проверкой адреса в момент соединения; запрос через прокси
     идёт обычным соединением: к самому прокси ходит человек-администратор сети."""
@@ -5520,6 +5524,8 @@ def _guarded_handlers():
                     if guard is not None:
                         self._create_connection = _guarded_create_connection(*guard)
             return Conn
+
+        chunk_size = re.compile(br"[0-9A-Fa-f]+(?:;[^\r\n]*)?\r\n")
 
         class DeadlineResponse(_hc.HTTPResponse):
             def begin(self):
@@ -5558,21 +5564,29 @@ def _guarded_handlers():
                     separator = super()._safe_read(size)
                 except _hc.IncompleteRead:
                     raise _hc.IncompleteRead(b"") from None
+                except OSError as exc:
+                    raise _WebFramingError(exc) from exc
                 if separator != b"\r\n":
                     raise _hc.IncompleteRead(b"")
                 return separator
 
+            def _framing_line(self):
+                try:
+                    return self.fp.readline(65_537)
+                except OSError as exc:
+                    raise _WebFramingError(exc) from exc
+
             def _read_next_chunk_size(self):
-                line = self.fp.readline(65_537)
+                line = self._framing_line()
                 if len(line) > 65_536:
                     raise _hc.LineTooLong("chunk size")
-                if not re.fullmatch(br"[0-9A-Fa-f]+(?:;[^\r\n]*)?\r\n", line):
+                if not chunk_size.fullmatch(line):
                     raise _hc.IncompleteRead(b"")
-                return int(line.split(b";", 1)[0], 16)
+                return int(line if b";" not in line else line.split(b";", 1)[0], 16)
 
             def _read_and_discard_trailer(self):
                 while True:
-                    line = self.fp.readline(65_537)
+                    line = self._framing_line()
                     if len(line) > 65_536:
                         raise _hc.LineTooLong("trailer")
                     if line == b"\r\n":
