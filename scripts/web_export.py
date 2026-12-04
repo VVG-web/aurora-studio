@@ -3794,6 +3794,7 @@ def _read_network_body(response, cap, operation):
     budget, check = operation.budget, operation.check
     room, reason = budget.byte_room()
     robots, relative = operation.robots, operation.relative
+    reserve = declared if declared is not None and 0 < declared <= min(cap, room) else 0
     # One synchronous owner: nothing else can spend this byte room during the body.
     buf, got = io.BytesIO(), 0
     write = buf.write
@@ -3844,6 +3845,12 @@ def _read_network_body(response, cap, operation):
             if declared is not None:
                 raise http.client.IncompleteRead(b"", declared - got)
             break
+        if not got and received < reserve:
+            # Reserve the validated, bounded fixed length once instead of growing and
+            # shrinking a large buffer repeatedly across sequential downloads.
+            buf.seek(reserve - 1)
+            write(b"\0")
+            buf.seek(0)
         write(block)
         got += received
     return buf.getvalue()
