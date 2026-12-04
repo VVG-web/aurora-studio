@@ -4155,8 +4155,10 @@ def test_web_fuses_deadline_rechecks_after_real_trace_emit(tmp):
             requests.clear()
             headers.clear()
             trace = AdvanceOnEmit(str(project))
-            with patch.object(W, "_new_tracer", return_value=trace):
+            with patch.object(W, "_new_tracer", return_value=trace), \
+                    patch.object(W, "decode_page", wraps=W.decode_page) as decode:
                 rc, stdout = _deadline_main(project, origin, "--apply")
+            assert decode.call_count == int(status_code == 200 and point < 60.0), (trace_name, status_code, point)
             assert rc == 0 and observed == [status_code], (trace_name, status_code, point, stdout)
             assert requests == ["/robots.txt", "/seed"] and headers == ["old-etag"]
             trace_text = (project / "timing.jsonl").read_text()
