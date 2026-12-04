@@ -1106,7 +1106,7 @@ class SiteMirror(Mirror):
                          "rel": cells[7], "status": cells[8]}
         return prev
 
-    def state_text(self, extra=()) -> str:
+    def state_parts(self):
         merged = self.previous()
         for rec in self.rows:
             key = rec.get("id") or f"path:{rec.get('rel', '')}"
@@ -1117,10 +1117,13 @@ class SiteMirror(Mirror):
         self.rows = list(self.merged.values())
         rows = self.state_rows()
         head = [f"<!-- {self.banner} -->", f"**Sync Date:** {TODAY}",
-                f"**{self.count_label}:** {len(rows)}", *extra, "",
-                "| " + " | ".join(self.columns) + " |",
-                "|" + "---|" * len(self.columns)]
-        return "\n".join(head + rows) + "\n"
+                f"**{self.count_label}:** {len(rows)}"]
+        table = ["", "| " + " | ".join(self.columns) + " |", "|" + "---|" * len(self.columns), *rows]
+        return head, table
+
+    def state_text(self, extra=()) -> str:
+        head, table = self.state_parts()
+        return "\n".join([*head, *extra, *table]) + "\n"
 
     def write_state(self, extra=()) -> dict:
         import tempfile

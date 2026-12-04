@@ -3682,6 +3682,62 @@ def test_web_fuses_deadline_redirected_asset_distinguishes_robots_denial_from_fa
 
 
 @test
+def test_web_fuses_deadline_many_policy_skips_publish_journal_with_bounded_memory(tmp):
+    import tracemalloc
+
+    W = _w()
+    count = 4000
+    paths = [f"/denied/{i}/{'x' * 100}.jpg" for i in range(count)]
+    html = _html("Отказы", '<p>Текст страницы.</p>' + ''.join(
+        f'<img src="{path}?private=fixture" alt="Ссылка {i}"> ' for i, path in enumerate(paths)))
+    real_journal = W._write_journal
+    peaks = []
+
+    def journal(*args, **kwargs):
+        already_tracing = tracemalloc.is_tracing()
+        if not already_tracing:
+            tracemalloc.start()
+        tracemalloc.reset_peak()
+        before = tracemalloc.get_traced_memory()[0]
+        try:
+            return real_journal(*args, **kwargs)
+        finally:
+            peaks.append(tracemalloc.get_traced_memory()[1] - before)
+            if not already_tracing:
+                tracemalloc.stop()
+
+    def route(h):
+        if h.path == "/robots.txt":
+            _deadline_reply(h, 200, b"User-agent: *\nDisallow: /denied/\n")
+        else:
+            _deadline_reply(h, 200, html)
+
+    def reject_report(fallback, old, new):
+        if Path(new).name == "update_log.md":
+            raise OSError(errno.ENOSPC, "injected report install failure")
+        return fallback(old, new)
+
+    with _deadline_server(route) as (origin, requests), patch.object(W, "_write_journal", journal):
+        settings = _cfg(0, 0, url=origin + "/seed", extra="  allow_private: [127.0.0.1]\n  max_assets: 1\n")
+        rc, stdout = _deadline_main(tmp, origin, "--apply", config=settings)
+        assert rc == 0 and requests == ["/robots.txt", "/seed"], stdout[-500:]
+        assert max(peaks) < 2**20, peaks
+        report = tmp / "Sources/Web/update_log.md"
+        before = report.read_bytes()
+        lines = before.decode().splitlines()
+        skips = [line for line in lines if line.startswith("- вложение пропущено:")]
+        expected = {f"- вложение пропущено: <{origin}{path}>" for path in paths}
+        assert len(skips) == count and set(skips) == expected, (len(skips), skips[:2], list(expected - set(skips))[:2])
+        assert b"private=fixture" not in before, "query leaked into journal"
+        attempts = len(peaks)
+        requests.clear()
+        with _on_replace(reject_report):
+            rc, _ = _deadline_main(tmp, origin, "--apply", "--force", config=settings)
+        assert len(peaks) > attempts and rc == 2 and requests == ["/robots.txt", "/seed"], (rc, requests, peaks)
+        assert report.read_bytes() == before and not list(tmp.rglob("*.part")), "partial journal replaced A"
+
+
+@test
 def test_web_fuses_deadline_crawl_delay_has_stable_status_without_publishing(tmp):
     W = _w()
     clock, waits = [0.0], []
