@@ -3900,13 +3900,14 @@ def test_web_fuses_deadline_rechecks_after_real_trace_emit(tmp):
     advance, cutoff_path = 60.0, None
     status, candidate = 200, False
     observed = []
+    trace_name = "http.get"
     old = _page_links(text="Прежняя статья с достаточным текстом.")
     new = _page_links(text="Новый кандидат с достаточным текстом.")
 
     class AdvanceOnEmit(timing.Tracer):
         def emit(self, span):
             super().emit(span)
-            if span.name == "http.get" and requests[-1:] == [cutoff_path]:
+            if span.name == trace_name and requests[-1:] == [cutoff_path]:
                 observed.append(span.metrics.get("http_status"))
                 clock[0] = advance
 
@@ -3949,8 +3950,10 @@ def test_web_fuses_deadline_rechecks_after_real_trace_emit(tmp):
                     event, = denied
                     assert event["status"] == "timeout" and event["reason"] == "body_deadline"
                     assert "http_status" not in event.get("metrics", {})
-        for status_code in (200, 304):
-            project = tmp / f"apply-{status_code}"
+        cases = [(name, code, point) for name in ("http.get", "http.fetch")
+                 for code in (200, 304) for point in (59.875, 60.0, 60.125)]
+        for trace_name, status_code, point in cases:
+            project = tmp / f"apply-{trace_name}-{status_code}-{point}"
             project.mkdir()
             cutoff_path, status, candidate = None, 200, False
             clock[0] = 0.0
@@ -3959,20 +3962,33 @@ def test_web_fuses_deadline_rechecks_after_real_trace_emit(tmp):
             snapshot = _bundle(folder)
             cache = project / W.PAGE_CACHE
             former_cache = cache.read_bytes()
-            clock[0], cutoff_path, status, candidate, advance = 0.0, "/seed", status_code, True, 60.0
+            clock[0], cutoff_path, status, candidate, advance = 0.0, "/seed", status_code, True, point
             observed.clear()
             requests.clear()
             headers.clear()
             trace = AdvanceOnEmit(str(project))
             with patch.object(W, "_new_tracer", return_value=trace):
                 rc, stdout = _deadline_main(project, origin, "--apply")
-            assert rc == 0 and stdout.count("Stop: run-time") == 1, stdout
-            assert observed == [status_code] and requests == ["/robots.txt", "/seed"] and headers == ["old-etag"]
-            assert snapshot == _bundle(folder) and former_cache == cache.read_bytes()
+            assert rc == 0 and observed == [status_code], (trace_name, status_code, point, stdout)
+            assert requests == ["/robots.txt", "/seed"] and headers == ["old-etag"]
             trace_text = (project / "timing.jsonl").read_text()
-            assert "candidate-secret" not in trace_text and "304)" not in stdout
-            event, = (e for e in map(json.loads, trace_text.splitlines()) if e["name"] == "http.get.acceptance")
-            assert (event["status"], event["reason"]) == ("stopped", "run-time")
+            assert "candidate-secret" not in trace_text
+            events = list(map(json.loads, trace_text.splitlines()))
+            attempts = [e for e in events if e["name"] == "http.get"]
+            assert len(attempts) == 2
+            assert sum(e.get("metrics", {}).get("bytes", 0) for e in attempts) == (len(new) if status_code == 200 else 0)
+            denied = [e for e in events if e["name"].endswith(".acceptance")]
+            if point < 60.0:
+                assert not denied and "Stop: run-time" not in stdout
+                assert ("304)" in stdout) == (status_code == 304)
+                assert (snapshot == _bundle(folder)) == (status_code == 304)
+                assert (b"candidate-secret" in cache.read_bytes()) == (status_code == 200)
+            else:
+                assert stdout.count("Stop: run-time") == 1 and "304)" not in stdout, stdout
+                assert snapshot == _bundle(folder) and former_cache == cache.read_bytes()
+                event, = denied
+                assert event["name"] == trace_name + ".acceptance"
+                assert (event["status"], event["reason"]) == ("stopped", "run-time")
 
 
 @test

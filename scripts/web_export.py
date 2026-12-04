@@ -3970,7 +3970,7 @@ def _trace_get_attempt(tracer, attempt, info, planned=0):
         span.finish(info["status"], info["reason"], info.get("latency_ms"))
 
 
-def _trace_network_cutoff(tracer, attempt, exc, *, after_emit=False):
+def _trace_network_cutoff(tracer, attempt, exc, *, after_emit=False, operation="get"):
     status, reason = ("stopped", exc.reason) if isinstance(exc, Stop) else (
         "timeout", "robots-timeout" if str(exc) == "robots-timeout" else "body_deadline")
     if not after_emit:
@@ -3978,8 +3978,8 @@ def _trace_network_cutoff(tracer, attempt, exc, *, after_emit=False):
     else:
         # The first record describes the transfer, not acceptance. Do not count
         # this later rejection as another attempt or copy the response metrics.
-        with _Span(tracer, "phase", "http.get.acceptance", service="web",
-                   operation="get", attempt=attempt) as span:
+        with _Span(tracer, "phase", f"http.{operation}.acceptance", service="web",
+                   operation=operation, attempt=attempt) as span:
             span.finish(status, reason)
 
 
@@ -4270,7 +4270,7 @@ def _fetch_page(url: str, token: str = "", known: dict | None = None,
         cond["If-None-Match"] = known["etag"]
     if known and known.get("modified"):
         cond["If-Modified-Since"] = known["modified"]
-    probe = meta if meta is not None else {}
+    probe = meta if context is None and meta is not None else {}
     started = _now()
     with _Span(_TRACER, "call", "http.fetch", service="web",
                operation="fetch") as span:
@@ -4282,11 +4282,22 @@ def _fetch_page(url: str, token: str = "", known: dict | None = None,
             else (probe.get("_reason") or "")
         span.note(http_status=probe.get("_http_status", 0), latency_ms=latency)
         span.finish(status, reason, latency)
-    if err:
-        return "", err
-    text, known_enc = decode_page(raw, enc)
-    if not known_enc and meta is not None:
-        meta["charset_unknown"] = True
+    text = ""
+    if not err:
+        text, known_enc = decode_page(raw, enc)
+        if not known_enc:
+            probe["charset_unknown"] = True
+    if context is not None:
+        if err in ("", NOT_MODIFIED):
+            try:
+                context.check()
+            except (_NetworkDeadline, Stop) as exc:
+                _trace_network_cutoff(_TRACER, None, exc, after_emit=True, operation="fetch")
+                if isinstance(exc, Stop):
+                    raise
+                return "", _deadline_error(exc)
+        if meta is not None:
+            meta.update(probe)
     return text, err
 
 
