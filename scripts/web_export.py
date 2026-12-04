@@ -55,7 +55,7 @@ from web_winfs import (DELETE, DIRECTORY_LIST, FILE_GENERIC_READ, FILE_GENERIC_W
                        local_volume as _windows_local_volume, user_sid as _windows_user_sid)
 from aurora_common import http_mapping as _http_mapping
 from aurora_common import body as body_of
-from aurora_common import (WEB_PUBLICATION_PENDING, WEB_RECOVERY_REQUIRED,
+from aurora_common import (WEB_PRUNE_QUARANTINE, WEB_PUBLICATION_PENDING, WEB_RECOVERY_REQUIRED,
                            allow_cleartext, cleartext_secret_problem, config_hosts,
                            file_head, guarded_urlopen, head_scalar, head_trust, head_value,
                            is_loopback_host, is_public_suffix, portable_name,
@@ -1185,7 +1185,7 @@ def _finish_prune_cleanup(action, location):
             interrupted = exc
             continue
         except OSError as exc:
-            message = f"prune: не завершена очистка; проверьте {location}: {exc}"
+            message = f"prune: {WEB_RECOVERY_REQUIRED}; не завершена очистка: {location}: {exc}"
             if primary is None and interrupted is None:
                 raise _UnsafePublicationPath(message) from exc
             print(f"web_export: {message}")
@@ -1243,6 +1243,8 @@ class _PublicationArea:
                 self.win_volume = self.win_pins[os.path.normcase(near)][0]
             self.preflight(self.out)
         self.inventory = []
+        self.prune_recovery_required = False
+        self.prune_recovered = False
         if os.path.lexists(self.base):
             self._require_private(self.base)
 
@@ -1331,11 +1333,15 @@ class _PublicationArea:
         if os.path.lexists(self.out) and not os.path.isdir(self.out):
             raise _UnsafePublicationPath("зеркало не каталог")
         stack = [self.out] if os.path.isdir(self.out) else []
+        quarantines = []
         while stack:
             folder = stack.pop()
             with os.scandir(self.check(folder)) as entries:
                 for entry in entries:
                     path = entry.path
+                    if not self.win and self._is_prune_quarantine(entry.name):
+                        quarantines.append((folder, path))
+                        continue
                     if entry.name.startswith(".web-stage-") or entry.name == WEB_PUBLICATION_PENDING:
                         raise _UnsafePublicationPath("требуется восстановление резерва")
                     info = _physical_lstat(path)
@@ -1354,6 +1360,10 @@ class _PublicationArea:
                         yield path, info
                     else:
                         raise _UnsafePublicationPath(f"необычный файл в зеркале: {path}")
+        # All ordinary paths are admitted before any recovery mutation. Admission
+        # runs under the Apply lock, and the returned paths describe the live bytes.
+        for parent, path in quarantines:
+            yield from self._recover_prune_quarantine(parent, path)
 
     def _win_verify(self, path, handle, *, bind=False):
         identity = self.win.identity(handle)
@@ -1594,7 +1604,7 @@ class _PublicationArea:
     def _prune_quarantine(self, parent, fd):
         # The random name alone is not a security boundary: a writer of the mirror
         # can list it. Keep the isolated entry inside a verified private directory.
-        name = '.web-stage-prune-' + secrets.token_hex(12)
+        name = WEB_PRUNE_QUARANTINE + secrets.token_hex(12)
         path = os.path.join(parent, name)
         self._posix_verify(parent, fd)
         created = False
@@ -1620,9 +1630,81 @@ class _PublicationArea:
                 # SIGINT can land after mkdir but before the initial pin.
                 with self.directory(path) as isolated:
                     _require_private_stage(path, fd=isolated)
-            self._posix_rmdir(path, parent, fd, allow_nonempty=False)
+            self._posix_verify(parent, fd)
+            name = os.path.basename(path)
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            expected = self.pins[os.path.normcase(path)]
+            if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != expected:
+                raise _UnsafePublicationPath(f"изменился каталог карантина prune: {path}")
+            os.rmdir(name, dir_fd=fd)  # Never removes a nonempty directory.
         except FileNotFoundError:
             pass  # Interrupted before creation, or no directory remains.
+
+    def _recover_prune_quarantine(self, parent, path):
+        try:
+            with self.directory(parent) as fd, self.directory(path) as isolated:
+                _require_private_stage(path, fd=isolated)
+                yield from self._recover_prune_entry(parent, path, fd, isolated)
+        except OSError as exc:
+            self._report_prune_recovery(path, exc)
+            yield from self._prune_reserve_inventory(path)
+
+    @staticmethod
+    def _is_prune_quarantine(name):
+        return (name.startswith(WEB_PRUNE_QUARANTINE)
+                and re.fullmatch(r'[0-9a-f]{24}', name[len(WEB_PRUNE_QUARANTINE):]) is not None)
+
+    def _prune_reserve_inventory(self, path):
+        """Charge retained bytes without opening bodies or following links."""
+        pending = [path]
+        while pending:
+            current = pending.pop()
+            try:
+                info = os.lstat(current)
+            except FileNotFoundError:
+                continue
+            if info.st_dev != self.device or _local_volume(current) != self.volume:
+                raise _UnsafePublicationPath(f"другой том карантина prune: {current}")
+            if stat.S_ISDIR(info.st_mode):
+                with self.directory(current) as fd:
+                    self._posix_verify(current, fd)
+                    pending.extend(os.path.join(current, name) for name in os.listdir(fd))
+            elif stat.S_ISREG(info.st_mode):
+                yield current, info
+
+    def _recover_prune_entry(self, parent, path, fd, isolated):
+        names = os.listdir(isolated)
+        if not names:
+            _finish_prune_cleanup(lambda: self._clean_prune_quarantine(path, parent, fd), path)
+            return
+        name = names[0]
+        if len(names) != 1 or not name.endswith('.md') or name.startswith('.') or name == 'index.md':
+            raise _UnsafePublicationPath(f"неподтверждённое содержимое карантина: {path}")
+        stored = os.path.join(path, name)
+        info = _physical_lstat(self.check(stored))
+        if not stat.S_ISREG(info.st_mode):
+            raise _UnsafePublicationPath(f"неподтверждённый файл карантина: {stored}")
+        rename = _posix_rename_exclusive()
+        target = stored
+
+        def clean_if_empty():
+            if not os.listdir(isolated):
+                self._clean_prune_quarantine(path, parent, fd)
+
+        try:
+            self._restore_prune_entry(parent, fd, name, path, isolated, rename)
+        except OSError as exc:
+            self._report_prune_recovery(stored, exc)
+        else:
+            self.prune_recovered = True
+            target = os.path.join(parent, name)
+        finally:
+            _finish_prune_cleanup(clean_if_empty, path)
+        yield target, info
+
+    def _report_prune_recovery(self, path, exc):
+        self.prune_recovery_required = True
+        print(f"web_export: prune: {WEB_RECOVERY_REQUIRED}: {path}: {exc}")
 
     def _prune_isolated(self, parent, fd, name, private, isolated, expected, rename):
         self._posix_verify(private, isolated)
@@ -1643,7 +1725,8 @@ class _PublicationArea:
                     os.close(opened)
         finally:
             _finish_prune_cleanup(
-                lambda: self._restore_prune_entry(parent, fd, name, private, isolated, rename), private)
+                lambda: self._restore_prune_entry(parent, fd, name, private, isolated, rename),
+                os.path.join(private, name))
 
     def _restore_prune_entry(self, parent, fd, name, private, isolated, rename):
         try:
@@ -4335,7 +4418,10 @@ def _run_impl(a) -> int:
             save_cursor(0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
                                                            % max(1, len(opt["pages"]))), area=area)
         if a.prune and not _VERIFY:
-            if PATH_LOST:
+            # A recovery run never reclassifies the just-restored entry for deletion.
+            if area and (area.prune_recovered or area.prune_recovery_required):
+                print("\n--prune не выполняется в прогоне восстановления карантина")
+            elif PATH_LOST:
                 print(f"\nНе убираю: страниц не записано из-за длины пути ({len(PATH_LOST)})")
             elif not run.seed_cycle_complete and run.stop:
                 print("\n--prune не выполняется: цикл seed не завершён (Stop)")
@@ -4352,6 +4438,9 @@ def _run_impl(a) -> int:
             print("Записать: `--apply`")
         _RUN_STATS["pages"] = run.rows and len(run.rows)
         _RUN_STATS["attachments"] = run.files_total
+        if area and area.prune_recovery_required:
+            primary_rc = 2
+            return primary_rc
         return 0 if rc == 0 or run.stop else rc
     except KeyboardInterrupt:
         print("web_export: прервано (SIGINT)")
