@@ -1055,8 +1055,9 @@ def test_audit_reads_the_web_mirror_and_its_lifted_documents(tmp: Path):
         "расшифровки документов или вложения названы сиротами:\n" + "\n".join(out)
 
     code = (KIT / "scripts/web_export.py").read_text(encoding="utf-8")
-    assert "and not is_promoted_document(os.path.join(mirror.out, r))" in code \
-        and "is_promoted_document," in code, \
+    assert "is_promoted_document," in code \
+        and "elif is_promoted_document(os.path.join(mirror.out, rel)):" in code \
+        and "if not is_promoted_document(path, stream=stream):" in code, \
         "веб-модуль снова считает поднятые документы лишними файлами"
 
 
