@@ -3744,7 +3744,7 @@ class TreeRun:
         if not operation.pause(delay):
             raise _AssetDownloadError(f"вложение {red} — robots-crawl-delay")
         operation.preflight()
-        with _StagedBody(stage, f"asset-{len(stage.pending)}", ext) as operation.staged_body:
+        with _StagedBody(stage, f"asset-{len(stage.pending)}", ext, operation.check) as operation.staged_body:
             return self._download_asset(url, red, label, ext, rec, manifest, operation)
 
     def _download_asset(self, url, red, label, ext, rec, manifest, operation):
@@ -3879,9 +3879,12 @@ def _asset_format(ext, ctype):
 class _StagedBody:
     """A disposable attempt; transfer the inode to page staging only on acceptance."""
 
-    def __init__(self, stage, name, ext):
+    def __init__(self, stage, name, ext, check):
         self.stage, self.name, self.ext = stage, name, ext
+        self.check = check
         self.file = self.path = None
+        self.room = None
+        self.buffer = bytearray()
         self.used = 0
         self.hash = hashlib.sha256()
 
@@ -3900,53 +3903,80 @@ class _StagedBody:
         self.path = target
 
     def write(self, block):
+        size = len(block)
+        if self.room is None:
+            self.room = self.stage._disk_room(self.stage.added)
+        self.used += size
+        if self.used > self.room:
+            raise _DiskLimit()
+        buffer = self.buffer
+        if not buffer and size == _CHUNK:
+            self._flush(block)
+            return
+        room = _CHUNK - len(buffer)
+        if size < room:
+            buffer.extend(block)
+            return
+        buffer.extend(block[:room])
+        self._flush(buffer)
+        buffer[:] = block[room:]
+
+    def _flush(self, block):
+        check = self.check
+        check()
         try:
             if self.file is None:
                 self._open()
-            self.stage._charge(len(block), self.stage.added)
-            self.used += len(block)
+                check()
             if self.file.write(block) != len(block):
                 raise OSError(errno.ENOSPC, "short write in web staging")
+            check()
             self.hash.update(block)
         except OSError as exc:
             raise _AssetStageIO(exc) from None
 
-    def getvalue(self):
+    def finish(self):
+        check = self.check
+        check()
+        if self.buffer:
+            self._flush(self.buffer)
+            self.buffer.clear()
         try:
-            if self.file is not None:
-                self.file.close()
-                self.file = None
+            if self.file is None:  # A complete zero-byte response is a valid file.
+                self.room = self.stage._disk_room(self.stage.added)
+                self._open()
+            check()
+            self.file.close()
+            self.file = None
         except OSError as exc:
             raise _AssetStageIO(exc) from None
+        check()
         return self
 
     def take(self):
-        if self.path is None:  # A successful, empty response still publishes a file.
-            self._open()
-            self.file.close()
-            self.file = None
+        self.stage._add(self.used, self.stage.added)
         path, self.path = self.path, None
         return path
 
     def discard(self):
-        if self.path is None:
-            return
-        failing = sys.exc_info()[0] is not None
-        try:
-            if self.file is not None:
-                self.file.close()
-                self.file = None
-            self.stage.area.unlink(self.path)
-        except (OSError, KeyboardInterrupt):
-            if not failing:
-                raise
-            print("web_export: временное вложение не очищено, исходная ошибка сохранена")
-        else:
-            self.path = None
-            for scope in self.stage.added:
-                self.stage.added[scope] -= self.used
-            self.used = 0
-            self.hash = hashlib.sha256()
+        if self.path is not None:
+            failing = sys.exc_info()[0] is not None
+            try:
+                try:
+                    if self.file is not None:
+                        self.file.close()
+                finally:
+                    self.file = None
+                    self.stage.area.unlink(self.path)
+                    self.path = None
+            except (OSError, KeyboardInterrupt):
+                if not failing:
+                    raise
+                print("web_export: временное вложение не очищено, исходная ошибка сохранена")
+        self.buffer.clear()
+        self.room = None
+        self.used = 0
+        self.hash = hashlib.sha256()
 
 
 def _read_network_body(response, cap, operation, *, rejected=False):
@@ -4023,6 +4053,8 @@ def _read_network_body(response, cap, operation, *, rejected=False):
         if write is not None:
             write(block)
         got += received
+    if buf is staged and staged is not None:
+        return staged.finish(), got
     return (b"" if buf is None else buf.getvalue()), got
 
 
