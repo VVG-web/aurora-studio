@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import errno
 import gzip
 import hashlib
 import hmac
@@ -35,24 +36,32 @@ import json
 import os
 import re
 import secrets
-import shutil
 import socket
 import ssl
+import stat
+import subprocess
 import sys
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import date, timedelta
+from functools import lru_cache
 import urllib.parse
 import urllib.error
 import urllib.request
 
 import aurora_common as _common
+from web_winfs import (DELETE, DIRECTORY_LIST, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+                       READ_CONTROL, TRAVERSE, WinFS, WinFSError,
+                       local_volume as _windows_local_volume, user_sid as _windows_user_sid)
 from aurora_common import http_mapping as _http_mapping
 from aurora_common import body as body_of
-from aurora_common import (allow_cleartext, cleartext_secret_problem, config_hosts,
+from aurora_common import (WEB_PRUNE_QUARANTINE, WEB_PUBLICATION_PENDING, WEB_RECOVERY_REQUIRED,
+                           allow_cleartext, cleartext_secret_problem, config_hosts,
                            file_head, guarded_urlopen, head_scalar, head_trust, head_value,
                            is_loopback_host, is_public_suffix, portable_name,
                            psl_warning, public_suffix, real_inside, registrable_domain,
-                           same_origin, url_origin, utc_today)
+                           same_origin, url_origin, utc_today, web_page_blocked,
+                           web_recovery_path)
 from sources_core import (SiteMirror, block, config_text, loss_summary, lose_path,
                           path_overflow, path_probe, read_env, is_promoted_document,
                           origin_text, remember_hosts, trusted_hosts, verify)
@@ -452,22 +461,52 @@ def query_sha256(url: str, key: bytes) -> str:
     return hmac.new(key, q.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def _state_dir() -> str:
-    for d in (STATE_DIR, CACHE_DIR):
+@contextmanager
+def _local_state_write(path, *, area, binary=False):
+    path = os.path.abspath(path)
+    tmp = f"{path}.{secrets.token_hex(8)}.tmp"
+    if area:
+        area.check(path)
+        area.check(tmp)
+        area.ensure_dir(os.path.dirname(path))
+        area.check(tmp)
+    else:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = (area.open if area else os.open)(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+    failed = False
+    try:
+        mode = "wb" if binary else "w"
+        with os.fdopen(fd, mode, encoding=None if binary else "utf-8") as f:
+            yield f
+        (area.replace if area else os.replace)(tmp, path)
+    except BaseException:
+        failed = True
+        raise
+    finally:
         try:
-            os.makedirs(d, mode=0o700, exist_ok=True)
-        except OSError:
+            (area.unlink if area else os.unlink)(tmp)
+        except FileNotFoundError:
             pass
-    return STATE_DIR
+        except (OSError, KeyboardInterrupt):
+            if not failed:
+                raise
+            print("web_export: временное состояние не очищено, исходная ошибка сохранена")
 
 
-def load_query_key(create: bool = True) -> bytes:
+def _local_state_error(exc, area):
+    if area and (_disk_full(exc) or exc.errno == errno.EXDEV or isinstance(exc, (_UnsafePublicationPath, WinFSError))):
+        raise exc
+
+
+def load_query_key(create: bool = True, *, area=None) -> bytes:
     """32 случайных байта из `.aurora/state/web_query.key`; POSIX 0600, каталог 0700.
 
     Ошибка доступа/создания — пустой ключ: вызывающий выдаёт `seed-secret-missing`.
     Ключ не попадает в git, API, UI и отчёты.
     """
     path = QUERY_KEY
+    if area:
+        area.check(os.path.abspath(path))
     try:
         with open(path, "rb") as f:
             data = f.read()
@@ -478,19 +517,12 @@ def load_query_key(create: bool = True) -> bytes:
     if not create:
         return b""
     try:
-        _state_dir()
-        tmp = path + f".{os.getpid()}.tmp"
-        with open(tmp, "wb") as f:
-            f.write(secrets.token_bytes(32))
-        if os.name == "posix":
-            os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-        if os.name == "posix":
-            os.chmod(path, 0o600)
-        with open(path, "rb") as f:
-            data = f.read()
-        return data if len(data) == 32 else b""
-    except OSError:
+        data = secrets.token_bytes(32)
+        with _local_state_write(path, area=area, binary=True) as f:
+            f.write(data)
+        return data
+    except OSError as exc:
+        _local_state_error(exc, area)
         return b""
 
 
@@ -504,15 +536,12 @@ def load_seeds() -> dict:
         return {}
 
 
-def save_seeds(data: dict) -> None:
+def save_seeds(data: dict, *, area=None) -> None:
     try:
-        os.makedirs(os.path.dirname(SEEDS_CACHE), exist_ok=True)
-        tmp = SEEDS_CACHE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        with _local_state_write(SEEDS_CACHE, area=area) as f:
             json.dump(data, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, SEEDS_CACHE)
-    except OSError:
-        pass
+    except OSError as exc:
+        _local_state_error(exc, area)
 
 
 def seed_key(url: str, key: bytes) -> str:
@@ -633,6 +662,8 @@ def web_config(text: str) -> dict:
         if not m:
             continue
         k, v = m.group(1), m.group(2).strip().strip("\"'")
+        if k == "max_disk_mb" and len(line) - len(line.lstrip()) <= 2:
+            continue
         if k == "trusted":
             cur["trusted"] = v.lower() in ("true", "yes", "да", "1")
         elif k == "feed":
@@ -896,36 +927,44 @@ class Lock:
     def __init__(self, path: str = LOCK_FILE):
         self.path = path
         self.held = False
+        self.area = None
+        self.identity = None
 
     def acquire(self) -> bool:
+        path = os.path.abspath(self.path)
         try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        except OSError:
-            return False
-        try:
-            if os.path.exists(self.path):
-                age = time.time() - os.path.getmtime(self.path)
-                if age < 6 * 3600:
-                    return False
-                os.remove(self.path)
-        except OSError:
+            before = _physical_lstat(path)
+        except FileNotFoundError:
             pass
+        else:
+            if time.time() - before.st_mtime < 6 * 3600:
+                return False
+            if not self.area.unlink(path, expected=_file_identity(before)):
+                return False
+        self.area.ensure_dir(os.path.dirname(path))
         try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"pid": os.getpid(), "host": socket.gethostname(),
-                           "at": int(time.time())}, f)
-            self.held = True
-            return True
-        except OSError:
+            fd = self.area.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
             return False
+        self._write_lock(fd)
+        return True
+
+    def _write_lock(self, fd):
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            self.identity = (self.area.win.fd_identity(f.fileno()) if self.area.win
+                             else _file_identity(os.fstat(f.fileno()))[:2])
+            self.held = True
+            json.dump({"pid": os.getpid(), "host": socket.gethostname(),
+                       "at": int(time.time())}, f)
+        self.held = True
 
     def release(self) -> None:
         if self.held:
-            try:
-                os.remove(self.path)
-            except OSError:
-                pass
+            path = os.path.abspath(self.path)
+            removed = (self.area._win_unlink(path, None, None, native_id=self.identity) if self.area.win
+                       else self.area.unlink(path, expected=self.identity))
+            if not removed:
+                raise _UnsafePublicationPath("изменился ID файла lock")
             self.held = False
 
 
@@ -946,7 +985,9 @@ def _atomic_write(root: str, rel: str, data, binary: bool = False) -> bool:
         return False
     try:
         os.makedirs(os.path.dirname(full), exist_ok=True)
-    except OSError:
+    except OSError as exc:
+        if _disk_full(exc):
+            raise
         return False
     if not real_inside(root, rel):
         return False
@@ -960,12 +1001,1445 @@ def _atomic_write(root: str, rel: str, data, binary: bool = False) -> bool:
                 f.write(data)
         os.replace(tmp, full)
         return True
-    except OSError:
+    except OSError as exc:
         try:
             os.remove(tmp)
         except OSError:
             pass
+        if _disk_full(exc):
+            raise
         return False
+
+
+def _disk_full(exc):
+    return exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112)
+
+
+class _UnsafePublicationPath(OSError):
+    pass
+
+
+class _MovedPublicationDirectory(_UnsafePublicationPath):
+    pass
+
+
+class _AssetDownloadError(OSError):
+    pass
+
+
+class _DiskLimit(Stop):
+    def __init__(self):
+        super().__init__("disk-budget")
+
+
+@lru_cache(maxsize=1)
+def _posix_mount_call():
+    import ctypes as C
+
+    libc = C.CDLL(None, use_errno=True)
+    if sys.platform == "linux":
+        return getattr(libc, "statx", None)
+    return getattr(libc, "statfs$INODE64", libc.statfs)
+
+
+def _local_volume(path):
+    """Физическая область rename. st_dev одного недостаточно для Linux bind mount."""
+    import ctypes as C
+    import struct
+
+    if sys.platform == "linux":
+        buf = C.create_string_buffer(256)  # Linux struct statx ABI
+        statx = _posix_mount_call()
+        if (statx is None or statx(-100, os.fsencode(path), 0x100, 0x1000, C.byref(buf))
+                or not struct.unpack_from("=I", buf)[0] & 0x1000):
+            raise _UnsafePublicationPath("не подтверждён Linux mount ID")
+        return struct.unpack_from("=Q", buf, 144)[0]
+    if sys.platform == "darwin":
+        buf = C.create_string_buffer(4096)  # Darwin struct statfs (64-bit inode ABI)
+        call = _posix_mount_call()
+        if call(os.fsencode(path), C.byref(buf)) or not struct.unpack_from("=I", buf, 64)[0] & 0x1000:
+            raise _UnsafePublicationPath("не подтверждён локальный том macOS")
+        return buf.raw[88:1112].split(b"\0", 1)[0]
+    if os.name == "nt":
+        try:
+            return _windows_local_volume(path)
+        except AttributeError as exc:
+            raise WinFSError(errno.ENOTSUP, f"Windows volume API: {exc}") from exc
+    raise _UnsafePublicationPath("не поддержана проверка локального тома")
+
+
+def _require_local_linux(volume):
+    if sys.platform == "linux":
+        local = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "bcachefs", "tmpfs", "overlay"}
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+            if any(line.split(" ", 1)[0] == str(volume)
+                   and line.partition(" - ")[2].split(" ", 1)[0] in local for line in f):
+                return
+        raise _UnsafePublicationPath("не подтверждена локальная файловая система Linux")
+
+
+def _private_windows_sddl(text, sid):
+    # ConvertSecurityDescriptorToStringSecurityDescriptor can abbreviate these principals.
+    aliases = {"S-1-5-18": "SY", "S-1-5-19": "LS", "S-1-5-20": "NS"}
+    principals = {sid, aliases.get(sid, sid)}
+    return any(text == f"O:{owner}D:{flags}(A;OICI;FA;;;{ace})"
+               for owner in principals for ace in principals for flags in ("P", "PAI"))
+
+
+def _darwin_has_acl(path, *, fd=None):
+    import ctypes as C
+
+    libc = C.CDLL(None, use_errno=True)
+    get_acl = libc.acl_get_file if fd is None else libc.acl_get_fd_np
+    get_acl.restype = C.c_void_p
+    acl = get_acl(os.fsencode(path) if fd is None else fd, 0x100)  # ACL_TYPE_EXTENDED
+    if not acl:
+        err = C.get_errno()
+        if err == errno.ENOENT:  # Darwin reports no extended ACL as ENOENT.
+            return False
+        raise OSError(err, os.strerror(err), path)
+    try:
+        entry = C.c_void_p()
+        result = libc.acl_get_entry(C.c_void_p(acl), 0, C.byref(entry))  # ACL_FIRST_ENTRY
+        if result < 0:
+            err = C.get_errno()
+            if err != errno.EINVAL:  # Empty Darwin ACL.
+                raise OSError(err, os.strerror(err), path)
+        return result == 0  # Darwin returns 0 on success (entry found).
+    finally:
+        libc.acl_free(C.c_void_p(acl))
+
+
+def _require_private_stage(path, *, fd=None):
+    info = _physical_lstat(path) if fd is None else os.fstat(fd)
+    if stat.S_ISDIR(info.st_mode):
+        if (info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700
+                and not (sys.platform == "darwin" and _darwin_has_acl(path, fd=fd))):
+            return
+    raise _UnsafePublicationPath(f"каталог staging не приватный: {path}")
+
+
+def _physical_lstat(path):
+    info = os.lstat(path)
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise _UnsafePublicationPath(f"symlink/junction/reparse: {path}")
+    return info
+
+
+def _posix_fd_path(fd):
+    if sys.platform == "darwin":
+        import fcntl
+
+        raw = fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), bytes(1024))
+        return os.fsdecode(raw.split(b"\0", 1)[0])
+    if sys.platform == "linux":
+        return os.readlink(f"/proc/self/fd/{fd}")
+    raise OSError(errno.ENOTSUP, "путь закреплённого каталога не поддерживается")
+
+
+def _posix_case_alias(expected, actual):
+    """A different spelling is allowed only if the filesystem resolves both names."""
+    if expected.casefold() != actual.casefold():
+        return False
+    while expected != actual:
+        expected, left = os.path.split(expected)
+        actual, right = os.path.split(actual)
+        if left != right:
+            a, b = os.path.join(expected, left), os.path.join(actual, right)
+            if (not os.path.samestat(_physical_lstat(a), _physical_lstat(b))
+                    or _local_volume(a) != _local_volume(b)):
+                return False
+    return True
+
+
+@lru_cache(maxsize=1)
+def _posix_rename_exclusive():
+    """renameat with no-clobber semantics, including when restoring a FOREIGN entry."""
+    import ctypes as C
+
+    libc = C.CDLL(None, use_errno=True)
+    name, flag = ('renameatx_np', 4) if sys.platform == 'darwin' else ('renameat2', 1)
+    call = getattr(libc, name, None)
+    if call is None:
+        raise _UnsafePublicationPath(f"prune: {name} недоступен")
+    call.argtypes = (C.c_int, C.c_char_p, C.c_int, C.c_char_p, C.c_uint)
+    call.restype = C.c_int
+
+    def rename(src_fd, src, dst_fd, dst):
+        if call(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), flag):
+            error = C.get_errno()
+            raise OSError(error, os.strerror(error), src, None, dst)
+
+    return rename
+
+
+def _finish_prune_cleanup(action, location):
+    """Retry idempotent cleanup on SIGINT and preserve the primary failure."""
+    primary = sys.exc_info()[0]
+    interrupted = None
+    result = None
+    while True:
+        try:
+            result = action()
+        except KeyboardInterrupt as exc:
+            interrupted = exc
+            continue
+        except OSError as exc:
+            message = f"prune: {WEB_RECOVERY_REQUIRED}; не завершена очистка: {location}: {exc}"
+            if primary is None and interrupted is None:
+                raise _UnsafePublicationPath(message) from exc
+            print(f"web_export: {message}")
+        break
+    if interrupted is not None and primary is None:
+        raise interrupted
+    return result
+
+
+_LEGACY_PRUNE_RECEIPT = '.preserved.json'
+_PRUNE_ORIGIN = '.origin.json'
+
+
+def _prune_receipt_key(physical_directory):
+    return hashlib.sha256(os.fsencode(physical_directory)).hexdigest() + '.json'
+
+
+@lru_cache(maxsize=1)
+def _darwin_fd_mount_call():
+    import ctypes as C
+
+    libc = C.CDLL(None, use_errno=True)
+    return getattr(libc, 'fstatfs$INODE64', libc.fstatfs)
+
+
+def _darwin_ignores_ownership(path, fd):
+    import ctypes as C
+    import struct
+
+    buf = C.create_string_buffer(4096)
+    if _darwin_fd_mount_call()(fd, C.byref(buf)):
+        err = C.get_errno()
+        raise OSError(err, os.strerror(err), path)
+    return bool(struct.unpack_from('=I', buf, 64)[0] & 0x00200000)  # MNT_IGNORE_OWNERSHIP
+
+
+def _require_prune_parent_control(path, fd):
+    info = os.fstat(fd)
+    # On Linux the POSIX ACL write mask is reflected in the group mode bits.
+    # Darwin extended ACLs and ownership-disabled mounts need separate checks.
+    if (info.st_uid != os.geteuid() or info.st_mode & 0o022
+            or (sys.platform == 'darwin' and (_darwin_ignores_ownership(path, fd)
+                                              or _darwin_has_acl(path, fd=fd)))):
+        raise _UnsafePublicationPath(f'не подтверждён исключительный контроль родителя карантина: {path}')
+
+
+def _prune_receipt_snapshot(path, isolated, name):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags, dir_fd=isolated), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or not info.st_ino:
+            raise _UnsafePublicationPath(f"неподтверждённый файл карантина: {path}")
+        digest = _hash_open_asset(stream)
+        current = os.stat(name, dir_fd=isolated, follow_symlinks=False)
+        if (_file_identity(current) != _file_identity(info)
+                or current.st_ctime_ns != info.st_ctime_ns):
+            raise _UnsafePublicationPath(f"изменился файл карантина: {path}")
+    return {'path': os.path.join(_posix_fd_path(isolated), name), 'dev': info.st_dev, 'inode': info.st_ino,
+            'size': info.st_size, 'sha256': digest}, info
+
+
+def _read_prune_receipt(directory, name):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags, dir_fd=directory), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise _UnsafePublicationPath("неподтверждённая запись карантина prune")
+        try:
+            data = stream.read(32769)
+            if len(data) > 32768:
+                raise ValueError("oversized prune receipt")
+            proof = json.loads(data)
+            if not isinstance(proof, dict):
+                raise ValueError("invalid prune receipt")
+            return proof, info
+        except (ValueError, RecursionError) as exc:
+            raise _UnsafePublicationPath("нечитаемая запись карантина prune") from exc
+
+
+def _windows_publication_api():
+    if os.name != "nt":
+        return None
+    try:
+        return WinFS(sid=_windows_user_sid)
+    except (AttributeError, ImportError, OSError) as exc:
+        raise WinFSError(errno.ENOTSUP, f"Windows publication API: {exc}") from exc
+
+
+@contextmanager
+def _win_mutation():
+    try:
+        yield
+    except FileNotFoundError as exc:
+        raise WinFSError(errno.ENOENT, str(exc)) from exc
+
+
+class _PublicationArea:
+    """Read-only допуск и повторная проверка закреплённых родителей перед rename."""
+
+    _dir_fd_supported = {os.open, os.stat, os.mkdir, os.rmdir, os.rename, os.link, os.unlink} <= os.supports_dir_fd
+
+    def __init__(self, out):
+        self.win = _windows_publication_api()
+        if not self.win and (not self._dir_fd_supported or not hasattr(os, "O_NOFOLLOW")):
+            raise _UnsafePublicationPath("платформа не подтверждает мутации через закреплённые каталоги")
+        self.out = os.path.realpath(out) if _VERIFY else os.path.abspath(out)
+        state = os.path.join(os.path.dirname(self.out), STATE_DIR) if _VERIFY else STATE_DIR
+        self.base = os.path.abspath(os.path.join(state, "web-stage"))
+        self.prune_receipts = os.path.abspath(os.path.join(state, 'web-preserved'))
+        self.quarantine = os.path.abspath(os.path.join(state, 'web-quarantine'))
+        self.prune_target = None
+        self.work = None
+        self.pins = {}
+        self.win_pins = {}
+        self.checked_ancestors = None
+        near, info = self._nearest(self.base)
+        self.device = info.st_dev
+        self.volume = _local_volume(near)
+        _require_local_linux(self.volume)
+        self.check(self.out)
+        # An alias must never make the private area part of the exported tree.
+        for private, label in ((self.base, 'приватный staging'), (self.prune_receipts, 'приватное состояние'),
+                               (self.quarantine, 'приватный карантин')):
+            roots = tuple(os.path.normcase(p).casefold() for p in (self.out, private))
+            if os.path.commonpath(roots) in roots:
+                raise _UnsafePublicationPath(f'зеркало и {label} пересекаются')
+        self.check(self.base)
+        if not self.win:
+            self.check(self.quarantine)
+        if self.win:
+            with self.directory(near, mutate=near != os.path.dirname(near)) as handle:
+                self.win.require_volume(handle)
+                self.win_volume = self.win_pins[os.path.normcase(near)][0]
+            self.preflight(self.out)
+        self.inventory = []
+        self.prune_recovered = False
+        self.prune_preserved = set()
+        if os.path.lexists(self.base):
+            self._require_private(self.base)
+
+    def preflight(self, path):
+        near, info = self._checked_nearest(path)
+        if self.win:
+            parent = near if stat.S_ISDIR(info.st_mode) else os.path.dirname(near)
+            with self.directory(parent, mutate=parent != os.path.dirname(parent)):
+                pass
+
+    def admit(self):
+        self.inventory = self._scan()
+
+    @contextmanager
+    def transaction(self):
+        previous = self.checked_ancestors
+        self.checked_ancestors = None if self.win else set()
+        try:
+            yield
+        finally:
+            self.checked_ancestors = previous
+
+    def _nearest(self, path):
+        nearest = None
+        cur = path
+        checked = self.checked_ancestors
+        visited = []
+        while True:
+            try:
+                info = _physical_lstat(cur)
+            except FileNotFoundError:
+                if os.path.normcase(cur) in self.pins or nearest is not None:
+                    raise _UnsafePublicationPath(f"закреплённый путь исчез: {cur}") from None
+            else:
+                if nearest is None:
+                    nearest = cur, info
+                if cur != path and not stat.S_ISDIR(info.st_mode):
+                    raise _UnsafePublicationPath(f"родитель не каталог: {cur}")
+                if stat.S_ISDIR(info.st_mode):
+                    self._pin(cur, info)
+                    if checked is not None:
+                        # Re-stat the nearest directory even on a cache hit; the leaf fd
+                        # is independently verified immediately before each mutation.
+                        if cur in checked:
+                            break
+                        visited.append(cur)
+            upper = os.path.dirname(cur)
+            if cur == upper:
+                break
+            cur = upper
+        if checked is not None:
+            checked.update(visited)
+        return nearest
+
+    def _pin(self, path, info):
+        identity = info.st_dev, info.st_ino
+        if not info.st_ino or self.pins.setdefault(os.path.normcase(path), identity) != identity:
+            raise _UnsafePublicationPath(f"не подтверждена идентичность каталога: {path}")
+
+    def _checked_nearest(self, path):
+        near, info = self._nearest(path)
+        if info.st_dev != self.device or _local_volume(near) != self.volume:
+            raise _UnsafePublicationPath(f"другой том или область rename: {path}")
+        return near, info
+
+    def check(self, path):
+        self._checked_nearest(path)
+        return path
+
+    def check_target(self, path):
+        near, info = self._checked_nearest(path)
+        parent = near if stat.S_ISDIR(info.st_mode) else os.path.dirname(near)
+        with self.directory(parent) as fd:
+            self._posix_verify(parent, fd)
+        return path
+
+    def _scan(self):
+        self.check(self.base)
+        if os.path.lexists(self.base):
+            self._require_private(self.base)
+            if os.listdir(self.base):
+                raise _UnsafePublicationPath("требуется восстановление резерва")
+        inventory = list(self._mirror_files())
+        if not self.win and os.path.lexists(self.quarantine):
+            try:
+                inventory.extend(self._quarantined_files())
+            except OSError as exc:
+                if WEB_RECOVERY_REQUIRED in str(exc):
+                    raise
+                raise _UnsafePublicationPath(f'prune: {WEB_RECOVERY_REQUIRED}: {self.quarantine}: {exc}') from exc
+        return inventory
+
+    def _mirror_files(self):
+        if os.path.lexists(self.out) and not os.path.isdir(self.out):
+            raise _UnsafePublicationPath("зеркало не каталог")
+        stack = [self.out] if os.path.isdir(self.out) else []
+        quarantines = []
+        while stack:
+            folder = stack.pop()
+            with os.scandir(self.check(folder)) as entries:
+                for entry in entries:
+                    path = entry.path
+                    if not self.win and self._is_prune_quarantine(entry.name):
+                        quarantines.append((folder, path))
+                        continue
+                    if entry.name.startswith(".web-stage-") or entry.name == WEB_PUBLICATION_PENDING:
+                        raise _UnsafePublicationPath("требуется восстановление резерва")
+                    info = _physical_lstat(path)
+                    if info.st_dev != self.device or _local_volume(path) != self.volume:
+                        raise _UnsafePublicationPath(f"другой том или область rename: {path}")
+                    is_dir = stat.S_ISDIR(info.st_mode)
+                    if ((entry.name == ASSET_DIR and not is_dir) or
+                            (is_dir and (entry.name == "index.md" or
+                                         folder == self.out and entry.name == "update_log.md" or
+                                         os.path.basename(folder) == ASSET_DIR and entry.name == "manifest.json"))):
+                        raise _UnsafePublicationPath(f"ненадёжный тип пути зеркала: {path}")
+                    if is_dir:
+                        self._pin(path, info)
+                        stack.append(path)
+                    elif stat.S_ISREG(info.st_mode):
+                        yield path, info
+                    else:
+                        raise _UnsafePublicationPath(f"необычный файл в зеркале: {path}")
+        # All ordinary paths are admitted before any recovery mutation. Admission
+        # runs under the Apply lock, and the returned paths describe the live bytes.
+        for parent, path in quarantines:
+            self._move_legacy_quarantine(parent, path)
+
+    def _win_verify(self, path, handle, *, bind=False):
+        identity = self.win.identity(handle)
+        volume = getattr(self, 'win_volume', identity[0])
+        key = os.path.normcase(path)
+        if bind:
+            self.win.require_local(handle)
+            if not self.win.stat_identity_matches(handle, identity, self.pins[key]):
+                raise _UnsafePublicationPath(f"изменился родитель Windows: {path}")
+            self.win_pins.setdefault(key, identity)
+        if identity[0] != volume or self.win_pins.get(key) != identity:
+            raise _UnsafePublicationPath(f"не подтверждён том или file ID Windows: {path}")
+
+    def _require_private(self, path):
+        if not self.win:
+            _require_private_stage(path)
+        else:
+            with self.directory(path, private=True):
+                pass
+
+    def _win_private(self, handle, path):
+        if not _private_windows_sddl(self.win.private_sddl(handle), _windows_user_sid()):
+            raise _UnsafePublicationPath(f"каталог staging не приватный: {path}")
+
+    def _posix_verify(self, path, fd):
+        try:
+            actual = _posix_fd_path(fd)
+            info = _physical_lstat(path)
+            same_path = actual == path or _posix_case_alias(path, actual)
+        except OSError as exc:
+            raise _MovedPublicationDirectory(f"не подтверждён путь закреплённого каталога: {path}") from exc
+        if (not same_path or not stat.S_ISDIR(info.st_mode)
+                or (info.st_dev, info.st_ino) != self.pins.get(os.path.normcase(path))):
+            raise _MovedPublicationDirectory(f"изменился путь закреплённого каталога: {path}")
+
+    @contextmanager
+    def directory(self, parent, *, private=False, mutate=True):
+        near, _ = self._checked_nearest(parent)
+        if near != parent:
+            raise FileNotFoundError(parent)
+        if self.win:
+            key, base = map(os.path.normcase, (parent, self.base))
+            private = private or key == base or key.startswith(base + os.sep)
+            with self.win.directory(parent, mutate=mutate, private=private) as handle:
+                self._win_verify(parent, handle, bind=True)
+                if private:
+                    self._win_private(handle, parent)
+                yield handle
+                self._win_verify(parent, handle)
+            return
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            self._pin(parent, os.fstat(fd))
+            yield fd
+        finally:
+            os.close(fd)
+
+    def _mkdir(self, path, parent, private):
+        with self.directory(parent) as fd:
+            if self.win:
+                self._win_mkdir(path, parent, fd, private)
+            else:
+                self._posix_verify(parent, fd)
+                os.mkdir(os.path.basename(path), 0o700 if private else 0o777, dir_fd=fd)
+
+    def ensure_dir(self, path, private=False):
+        near, info = self._checked_nearest(path)
+        if not stat.S_ISDIR(info.st_mode):
+            raise _UnsafePublicationPath(f"путь не каталог: {near}")
+        if near != path:
+            parent = os.path.dirname(path)
+            self.ensure_dir(parent)
+            self._mkdir(path, parent, private)
+            self.check(path)
+        if private:
+            self._require_private(path)
+            self.check(path)
+        return path
+
+    def workdir(self):
+        if self.work is None:
+            self.ensure_dir(self.base, private=True)
+            self.private_child(self.base, "run-", lambda path: setattr(self, "work", path))
+        return self.work
+
+    def private_child(self, parent, prefix, register):
+        if not self.win:
+            _require_private_stage(self.check(parent))
+        name = prefix + secrets.token_hex(12)
+        path = os.path.join(parent, name)
+        with self.directory(parent, private=bool(self.win)) as fd:
+            if self.win:
+                self._win_private_child(path, parent, fd, register)
+                return
+            try:
+                os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise FileExistsError(path)
+            try:
+                self._posix_verify(parent, fd)
+                os.mkdir(name, 0o700, dir_fd=fd)
+                _require_private_stage(self.check(path))
+                register(path)
+            except KeyboardInterrupt:
+                # Эксклюзивное случайное имя внутри уже приватного родителя.
+                # rmdir не удалит ни чужую ссылку, ни каталог с резервом.
+                try:
+                    self._posix_verify(parent, fd)
+                    os.rmdir(name, dir_fd=fd)
+                    register(None)
+                except (OSError, KeyboardInterrupt):
+                    pass
+                raise
+
+    def close(self):
+        if self.work:
+            self.remove_stage(self.work, empty=True)
+
+    def remove_stage(self, path, *, empty=False):
+        parent = os.path.dirname(path)
+        if not self.win and not empty:
+            # Transaction staging is flat; never traverse an unexpected subdirectory.
+            with self.directory(path) as fd:
+                for name in os.listdir(fd):
+                    self._posix_verify(path, fd)
+                    os.unlink(name, dir_fd=fd)
+        with self.directory(parent, private=bool(self.win)) as fd:
+            if self.win:
+                self._win_remove_stage(path, parent, fd, empty)
+                return
+            self._posix_rmdir(path, parent, fd, allow_nonempty=empty)
+
+    def _posix_rmdir(self, path, parent, fd, *, allow_nonempty):
+        name = os.path.basename(path)
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        self._pin(path, info)
+        self._posix_verify(parent, fd)
+        try:
+            os.rmdir(name, dir_fd=fd)
+        except OSError as exc:
+            if not allow_nonempty or exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+            return False
+        return True
+
+    def open(self, path, flags, mode=0o600):
+        if self.win:
+            return self._win_open(path, flags)
+        parent = os.path.dirname(path)
+        with self.directory(parent) as fd:
+            if self.checked_ancestors is not None or flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_TRUNC):
+                self._posix_verify(parent, fd)
+            return os.open(os.path.basename(path), flags | os.O_NOFOLLOW, mode, dir_fd=fd)
+
+    def read(self, path, *, binary=False, errors=None):
+        fd = self.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        file = os.fdopen(fd, "rb" if binary else "r", encoding=None if binary else "utf-8", errors=errors)
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            file.close()
+            raise _UnsafePublicationPath(f"чтение не обычного файла: {path}")
+        return file
+
+    @contextmanager
+    def _pair(self, src, dst):
+        self.check(src)
+        self.check(dst)
+        source, target = map(os.path.dirname, (src, dst))
+        with self.directory(source) as src_fd:
+            same = os.path.normcase(source) == os.path.normcase(target)
+            with (nullcontext(src_fd) if same else self.directory(target)) as dst_fd:
+                if not self.win:
+                    self._posix_verify(source, src_fd)
+                    if not same:
+                        self._posix_verify(target, dst_fd)
+                yield os.path.basename(src), os.path.basename(dst), {"src_dir_fd": src_fd, "dst_dir_fd": dst_fd}
+
+    def replace(self, src, dst):
+        if self.win:
+            with _win_mutation():
+                self._win_transfer(src, dst, replace=True)
+                self.check(dst)
+            return
+        with self._pair(src, dst) as (old, new, fds):
+            os.replace(old, new, **fds)
+            self.check(dst)
+
+    def link(self, src, dst):
+        if self.win:
+            with _win_mutation():
+                self._win_transfer(src, dst, replace=False)
+            return
+        with self._pair(src, dst) as (old, new, fds):
+            os.link(old, new, follow_symlinks=False, **fds)
+
+    def unlink(self, path, *, expected=None, verified_ctime=None):
+        self.check(path)
+        if self.win:
+            return self._win_unlink(path, expected, verified_ctime)
+        parent = os.path.dirname(path)
+        with self.directory(parent) as fd:
+            name = os.path.basename(path)
+            if verified_ctime is not None:
+                opened = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                try:
+                    info = os.fstat(opened)
+                    current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if (not stat.S_ISREG(info.st_mode) or _file_identity(info) != expected
+                            or info.st_ctime_ns != verified_ctime.get(expected)
+                            or _file_identity(current) != expected or current.st_ctime_ns != info.st_ctime_ns):
+                        return False
+                    self._posix_verify(parent, fd)
+                    os.unlink(name, dir_fd=fd)
+                    after = os.fstat(opened)
+                    if _file_identity(after) == expected and after.st_nlink == info.st_nlink - 1:
+                        verified_ctime[expected] = after.st_ctime_ns
+                finally:
+                    os.close(opened)
+                return True
+            self._posix_verify(parent, fd)
+            if expected is not None:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or _file_identity(info)[:len(expected)] != expected:
+                    return False
+            os.unlink(name, dir_fd=fd)
+        return True
+
+    def prune_file(self, path, expected):
+        if self.win:
+            return self.unlink(path, expected=expected)
+        rename = _posix_rename_exclusive()
+        parent, name = os.path.split(self.check(path))
+        with self.directory(parent) as fd:
+            self._posix_verify(parent, fd)
+            _require_prune_parent_control(parent, fd)
+            bucket = self._prune_bucket(parent)
+            with self._private_quarantine_directory(bucket) as local, \
+                    self._prune_quarantine(bucket, local) as (private, isolated):
+                return self._prune_isolated(parent, fd, name, private, isolated, expected, rename)
+
+    @contextmanager
+    def _private_quarantine_directory(self, path):
+        with self.directory(path) as fd:
+            self._posix_verify(path, fd)
+            _require_private_stage(path, fd=fd)
+            _require_prune_parent_control(path, fd)
+            yield fd
+
+    def _prune_target_directory(self):
+        if self.prune_target is None:
+            nearest, info = self._checked_nearest(self.out)
+            if not stat.S_ISDIR(info.st_mode):
+                raise _UnsafePublicationPath(f'зеркало не каталог: {self.out}')
+            with self.directory(nearest) as fd:
+                self._posix_verify(nearest, fd)
+                physical = os.path.normpath(os.path.join(_posix_fd_path(fd), os.path.relpath(self.out, nearest)))
+            key = _prune_receipt_key(physical).removesuffix('.json')
+            self.prune_target = os.path.join(self.quarantine, key)
+        return self.prune_target
+
+    def _prune_bucket(self, parent):
+        # Mirror only the relative directory structure, never the files. The
+        # entry directory itself maps an interrupted rename back to its parent.
+        target = self._prune_target_directory()
+        relative = os.path.relpath(parent, self.out)
+        if relative == '..' or relative.startswith('..' + os.sep):
+            raise _UnsafePublicationPath(f'карантин не относится к зеркалу: {parent}')
+        parts = [] if relative == '.' else relative.split(os.sep)
+        folder = self.quarantine
+        for component in (os.path.basename(target), *parts):
+            self.ensure_dir(folder, private=True)
+            with self._private_quarantine_directory(folder):
+                folder = os.path.join(folder, component)
+        return self.ensure_dir(folder, private=True)
+
+    @contextmanager
+    def _prune_quarantine(self, bucket, fd):
+        name = WEB_PRUNE_QUARANTINE + secrets.token_hex(12)
+        path = os.path.join(bucket, name)
+        self._posix_verify(bucket, fd)
+        created = False
+        try:
+            try:
+                os.mkdir(name, 0o700, dir_fd=fd)
+                created = True
+            except KeyboardInterrupt:
+                # mkdir may have completed before Python delivered the signal.
+                created = True
+                raise
+            with self._private_quarantine_directory(path) as isolated:
+                try:
+                    yield path, isolated
+                finally:
+                    _finish_prune_cleanup(lambda: self._drop_empty_prune_origin(path, isolated), path)
+        finally:
+            if created and path not in self.prune_preserved:
+                _finish_prune_cleanup(lambda: self._clean_prune_quarantine(path, bucket, fd), path)
+
+    def _clean_prune_quarantine(self, path, parent, fd):
+        try:
+            if path not in self.pins:
+                # SIGINT can land after mkdir but before the initial pin.
+                with self.directory(path) as isolated:
+                    _require_private_stage(path, fd=isolated)
+        except FileNotFoundError:
+            pass  # Interrupted before creation, or no directory remains.
+        else:
+            self._posix_verify(parent, fd)
+            _require_prune_parent_control(parent, fd)
+            name = os.path.basename(path)
+            expected = self.pins[os.path.normcase(path)]
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != expected:
+                    raise _UnsafePublicationPath(f"изменился каталог карантина prune: {path}")
+                os.rmdir(name, dir_fd=fd)  # Never removes a nonempty directory.
+            except FileNotFoundError:
+                pass
+        key = os.path.normcase(path)
+        self.pins.pop(key, None)
+        if self.checked_ancestors is not None:
+            self.checked_ancestors.discard(key)
+
+    def _quarantined_files(self):
+        target = self._prune_target_directory()
+        with self._private_quarantine_directory(self.quarantine):
+            if not os.path.lexists(target):
+                return
+            stack = [(target, self.out)]
+            while stack:
+                bucket, parent = stack.pop()
+                with self._private_quarantine_directory(bucket) as fd:
+                    for name in os.listdir(fd):
+                        path = os.path.join(bucket, name)
+                        if self._is_prune_quarantine(name):
+                            yield from self._recover_prune_quarantine(parent, path, bucket, fd)
+                        else:
+                            stack.append((path, os.path.join(parent, name)))
+
+    def _move_legacy_quarantine(self, parent, path):
+        try:
+            bucket = self._prune_bucket(parent)
+            name = os.path.basename(path)
+            with self._private_quarantine_directory(bucket) as local, self.directory(parent) as source, \
+                    self._private_quarantine_directory(path):
+                self._posix_verify(bucket, local)
+                self._posix_verify(parent, source)
+                _require_prune_parent_control(parent, source)
+                info = os.stat(name, dir_fd=source, follow_symlinks=False)
+                if (info.st_dev, info.st_ino) != self.pins[os.path.normcase(path)]:
+                    raise _UnsafePublicationPath(f'изменился каталог карантина prune: {path}')
+                _posix_rename_exclusive()(source, name, local, name)
+        except OSError as exc:
+            raise _UnsafePublicationPath(f'prune: {WEB_RECOVERY_REQUIRED}: {path}: {exc}') from exc
+        self.pins.pop(os.path.normcase(path), None)
+        self.prune_recovered = True
+
+    def _recover_prune_quarantine(self, parent, path, bucket, bucket_fd):
+        try:
+            with self._private_quarantine_directory(path) as isolated:
+                yield from self._recover_prune_entry(parent, path, bucket, bucket_fd, isolated)
+        except OSError as exc:
+            raise _UnsafePublicationPath(f"prune: {WEB_RECOVERY_REQUIRED}: {path}: {exc}") from exc
+
+    @staticmethod
+    def _is_prune_quarantine(name):
+        return (name.startswith(WEB_PRUNE_QUARANTINE)
+                and re.fullmatch(r'[0-9a-f]{24}', name[len(WEB_PRUNE_QUARANTINE):]) is not None)
+
+    def _recover_prune_entry(self, parent, path, bucket, bucket_fd, isolated):
+        names = os.listdir(isolated)
+        origin = None
+        if _PRUNE_ORIGIN in names:
+            names.remove(_PRUNE_ORIGIN)
+            if names:
+                origin, _ = _read_prune_receipt(isolated, _PRUNE_ORIGIN)
+        if not names:
+            _finish_prune_cleanup(lambda: self._drop_empty_prune_origin(path, isolated), path)
+            _finish_prune_cleanup(lambda: self._clean_prune_quarantine(path, bucket, bucket_fd), path)
+            return
+        legacy = _LEGACY_PRUNE_RECEIPT in names
+        if legacy:
+            names.remove(_LEGACY_PRUNE_RECEIPT)
+        if len(names) != 1:
+            raise _UnsafePublicationPath(f"неподтверждённое содержимое карантина: {path}")
+        name = names[0]
+        if not name.endswith('.md') or name.startswith('.') or name == 'index.md':
+            raise _UnsafePublicationPath(f"неподтверждённое содержимое карантина: {path}")
+        stored = os.path.join(path, name)
+        if origin is not None:
+            recorded_path = os.path.join(_posix_fd_path(isolated), name)
+            if origin.pop('path', None) != recorded_path or set(origin) != {'mirror', 'parent'}:
+                raise _UnsafePublicationPath(f'не подтверждена физическая цель карантина: {stored}')
+        info = _physical_lstat(self.check(stored))
+        if not stat.S_ISREG(info.st_mode):
+            raise _UnsafePublicationPath(f"неподтверждённый файл карантина: {stored}")
+        rename = _posix_rename_exclusive()
+
+        def clean_if_empty():
+            self._drop_empty_prune_origin(path, isolated)
+            if not os.listdir(isolated):
+                self._clean_prune_quarantine(path, bucket, bucket_fd)
+
+        try:
+            saved = self._saved_prune_entry(parent, path, isolated, name, origin, legacy=legacy)
+            if not saved:
+                self.prune_recovered = True
+                if origin is None:
+                    raise _UnsafePublicationPath(f'не подтверждена физическая цель карантина: {stored}')
+                try:
+                    with self.directory(parent) as fd:
+                        saved = self._restore_or_preserve_prune(parent, fd, name, path, isolated, rename, origin)
+                except FileNotFoundError as exc:
+                    raise _UnsafePublicationPath(f'сменилась физическая цель карантина: {stored}') from exc
+        finally:
+            _finish_prune_cleanup(clean_if_empty, path)
+        if saved:
+            yield from saved
+            if origin is not None:
+                yield os.path.join(path, _PRUNE_ORIGIN), os.stat(_PRUNE_ORIGIN, dir_fd=isolated, follow_symlinks=False)
+        else:
+            yield os.path.join(parent, name), info
+
+    @contextmanager
+    def _receipt_directory(self, *, create=False):
+        directory = self.prune_receipts
+        if create:
+            self.ensure_dir(directory, private=True)
+            parent = os.path.dirname(directory)
+            with self.directory(parent) as fd:
+                self._posix_verify(parent, fd)
+                os.fsync(fd)  # Make the private directory entry durable before recording proof.
+        with self._private_quarantine_directory(directory) as fd:
+            yield fd
+
+    def _legacy_prune_directory(self, parent, private):
+        with self.directory(parent) as fd:
+            return os.path.join(_posix_fd_path(fd), os.path.basename(private))
+
+    def _local_prune_proof(self, key):
+        try:
+            with self._receipt_directory() as fd:
+                return _read_prune_receipt(fd, key)
+        except FileNotFoundError:
+            return None
+
+    def _saved_prune_entry(self, parent, private, isolated, name, origin, *, legacy):
+        key = _prune_receipt_key(_posix_fd_path(isolated))
+        proof = self._local_prune_proof(key)
+        old_key = None
+        old = None
+        if legacy or proof is None:
+            try:
+                old_dir = self._legacy_prune_directory(parent, private)
+                old_key = _prune_receipt_key(old_dir)
+                if legacy:
+                    old, _ = _read_prune_receipt(isolated, _LEGACY_PRUNE_RECEIPT)
+                else:
+                    previous = self._local_prune_proof(old_key)
+                    if previous is not None:
+                        old, _ = previous
+            except FileNotFoundError:
+                if legacy:
+                    raise
+            if old is None and proof is None:
+                return None
+        stored = os.path.join(private, name)
+        observed = _prune_receipt_snapshot(stored, isolated, name)
+        if old is not None:
+            expected = dict(observed[0], path=os.path.join(old_dir, name))
+            if old != expected:
+                raise _UnsafePublicationPath(f'старая запись карантина не совпадает с файлом: {stored}')
+            if proof is None:
+                proof = self._write_prune_receipt(key, dict(observed[0], origin=origin) if origin else observed[0])
+        saved = self._confirm_prune_receipt(private, isolated, name, key, proof, observed, origin)
+        if legacy:
+            self._posix_verify(private, isolated)
+            os.unlink(_LEGACY_PRUNE_RECEIPT, dir_fd=isolated)
+            self.prune_recovered = True
+        elif old is not None:
+            with self._receipt_directory() as fd:
+                self._remove_prune_receipt_temp(self.prune_receipts, fd, old_key)
+            self.prune_recovered = True
+        return saved
+
+    def _confirm_prune_receipt(self, private, isolated, name, key, proof, observed, origin):
+        stored = os.path.join(private, name)
+        snapshot, info = observed
+        current = os.stat(name, dir_fd=isolated, follow_symlinks=False)
+        receipt, receipt_info = proof
+        expected = dict(snapshot, origin=origin) if origin is not None else snapshot
+        if (receipt != expected or _file_identity(current) != _file_identity(info)
+                or current.st_ctime_ns != info.st_ctime_ns):
+            raise _UnsafePublicationPath(f"запись карантина не совпадает с файлом: {stored}")
+        self.prune_preserved.add(private)
+        print(f"web_export: prune: сохранённый карантин: {snapshot['path']} (SHA-256 {snapshot['sha256']})")
+        return ((stored, info), (os.path.join(self.prune_receipts, key), receipt_info))
+
+    def _write_prune_receipt(self, key, snapshot):
+        with self._receipt_directory(create=True) as fd:
+            self._install_prune_receipt(fd, key, snapshot)
+            return _read_prune_receipt(fd, key)
+
+    def _install_prune_receipt(self, local, key, snapshot, *, directory=None):
+        directory = directory or self.prune_receipts
+        temp = '.receipt-' + secrets.token_hex(12)
+        self._posix_verify(directory, local)
+        owned = True
+        try:
+            try:
+                fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=local)
+            except FileExistsError:
+                owned = False
+                raise
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                json.dump(snapshot, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            self._posix_verify(directory, local)
+            if key == _PRUNE_ORIGIN:
+                os.rename(temp, key, src_dir_fd=local, dst_dir_fd=local)  # Fresh private directory.
+            else:
+                _posix_rename_exclusive()(local, temp, local, key)
+            os.fsync(local)
+        finally:
+            if owned:
+                _finish_prune_cleanup(lambda: self._remove_prune_receipt_temp(directory, local, temp),
+                                      snapshot['path'])
+
+    def _remove_prune_receipt_temp(self, private, isolated, temp):
+        self._posix_verify(private, isolated)
+        try:
+            os.unlink(temp, dir_fd=isolated)
+        except FileNotFoundError:
+            pass
+
+    def _prune_origin(self, parent, fd):
+        self._posix_verify(parent, fd)
+        info = os.fstat(fd)
+        with self.directory(self.out) as root:
+            self._posix_verify(self.out, root)
+            mirror = os.fstat(root)
+        return {'mirror': [mirror.st_dev, mirror.st_ino], 'parent': [info.st_dev, info.st_ino]}
+
+    def _drop_empty_prune_origin(self, private, isolated):
+        if os.listdir(isolated) == [_PRUNE_ORIGIN]:
+            self._remove_prune_receipt_temp(private, isolated, _PRUNE_ORIGIN)
+
+    def _restore_or_preserve_prune(self, parent, fd, name, private, isolated, rename, origin):
+        try:
+            os.stat(name, dir_fd=isolated, follow_symlinks=False)
+        except FileNotFoundError:
+            return None  # The forward rename did not happen or verified unlink committed.
+        stored = os.path.join(private, name)
+        key = _prune_receipt_key(_posix_fd_path(isolated))
+        proof = self._local_prune_proof(key)
+        if proof is not None:
+            observed = _prune_receipt_snapshot(stored, isolated, name)
+            return self._confirm_prune_receipt(private, isolated, name, key, proof, observed, origin)
+        self._posix_verify(private, isolated)
+        _require_prune_parent_control(parent, fd)
+        if origin != self._prune_origin(parent, fd):
+            raise _UnsafePublicationPath(f'сменилась физическая цель карантина: {stored}')
+        try:
+            rename(isolated, name, fd, name)
+        except FileExistsError:
+            observed = _prune_receipt_snapshot(stored, isolated, name)
+            proof = self._write_prune_receipt(key, dict(observed[0], origin=origin))
+            return self._confirm_prune_receipt(private, isolated, name, key, proof, observed, origin)
+        return None
+
+    def _prune_isolated(self, parent, fd, name, private, isolated, expected, rename):
+        origin = self._prune_origin(parent, fd)
+        # The binding must already be durable if the first payload rename is interrupted.
+        self._install_prune_receipt(isolated, _PRUNE_ORIGIN,
+                                    dict(origin, path=os.path.join(_posix_fd_path(isolated), name)), directory=private)
+        self._posix_verify(private, isolated)
+        if origin != self._prune_origin(parent, fd):
+            raise _UnsafePublicationPath(f'сменилась физическая цель карантина: {private}')
+        _require_prune_parent_control(parent, fd)
+        deleted = False
+        try:
+            rename(fd, name, isolated, name)
+            opened = None
+            try:
+                opened = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=isolated)
+                info = os.fstat(opened)
+                if stat.S_ISREG(info.st_mode) and _file_identity(info) == expected:
+                    self._posix_verify(private, isolated)
+                    os.unlink(name, dir_fd=isolated)
+                    deleted = True
+            finally:
+                if opened is not None:
+                    os.close(opened)
+        finally:
+            saved = _finish_prune_cleanup(
+                lambda: self._restore_or_preserve_prune(parent, fd, name, private, isolated, rename, origin),
+                os.path.join(private, name))
+        if saved:
+            raise _UnsafePublicationPath(f'prune: {WEB_RECOVERY_REQUIRED}; сохранённый карантин: {saved[0][0]}')
+        return deleted
+
+    def _win_mkdir(self, path, parent, parent_fd, private):
+        self._win_verify(parent, parent_fd)
+        access = DELETE | DIRECTORY_LIST | TRAVERSE | (READ_CONTROL if private else 0)
+        with _win_mutation():
+            handle = self.win.open_at(parent_fd, os.path.basename(path), access,
+                                      directory=True, create=True, private=private)
+        with self.win.owned(handle):
+            self.check(path)
+            self._win_verify(path, handle, bind=True)
+            if private:
+                self._win_private(handle, path)
+
+    def _win_private_child(self, path, parent, parent_fd, register):
+        try:
+            self._win_mkdir(path, parent, parent_fd, True)
+            register(path)
+        except KeyboardInterrupt:
+            try:
+                self._win_remove_stage(path, parent, parent_fd, True)
+                register(None)
+            except (OSError, KeyboardInterrupt):
+                pass
+            raise
+
+    def _win_remove_stage(self, path, parent, parent_fd, empty, *, private=True):
+        self._win_verify(parent, parent_fd)
+        access = DELETE | DIRECTORY_LIST | TRAVERSE | (READ_CONTROL if private else 0)
+        handle = self.win.open_at(parent_fd, os.path.basename(path), access,
+                                  directory=True)
+        with self.win.owned(handle):
+            if os.path.normcase(path) not in self.pins:
+                self.check(path)  # SIGINT directly after exclusive mkdir.
+            self._win_verify(path, handle, bind=True)
+            if private:
+                self._win_private(handle, path)
+            if not empty:
+                for name in list(self.win.files(handle)):
+                    self._win_verify(path, handle)
+                    with self.win.owned(self.win.open_at(handle, name, DELETE)) as item:
+                        self.win.identity(item, directory=False)
+                        self.win.dispose(item)
+            self._win_verify(path, handle)
+            try:
+                self.win.dispose(handle)
+            except OSError as exc:
+                if not empty or exc.errno != errno.ENOTEMPTY:
+                    raise
+                return False
+        return True
+
+    def rmdir(self, path):
+        parent = os.path.dirname(path)
+        with self.directory(parent) as fd:
+            if self.win:
+                return self._win_remove_stage(path, parent, fd, True, private=False)
+            return self._posix_rmdir(path, parent, fd, allow_nonempty=True)
+
+    def _win_open(self, path, flags):
+        create = bool(flags & os.O_CREAT)
+        access = flags & (os.O_WRONLY | os.O_RDWR)
+        if create != bool(flags & os.O_EXCL) or (flags & os.O_TRUNC) or (access and not create):
+            raise WinFSError(errno.EINVAL, "unsupported publication open flags")
+        handle = None
+        parent, name = os.path.split(path)
+        try:
+            with self.directory(parent) as parent_fd:
+                self._win_verify(parent, parent_fd)
+                rights = FILE_GENERIC_WRITE | DELETE if access else FILE_GENERIC_READ
+                handle = self.win.open_at(parent_fd, name, rights,
+                                          create=create, private=create, share=1 if create else 7)
+                if self.win.identity(handle, directory=False)[0] != self.win_volume:
+                    raise WinFSError(errno.EXDEV, "opened file is on a different Windows volume")
+            return self.win.adopt(handle, flags)
+        except BaseException as exc:
+            if handle is not None:
+                try:
+                    with self.win.owned(handle):
+                        if create:
+                            self.win.dispose(handle)  # Exclusive FILE_CREATE returned this handle.
+                except OSError:
+                    pass
+            if create and isinstance(exc, FileNotFoundError):
+                raise WinFSError(errno.ENOENT, str(exc)) from exc
+            raise
+
+    def _win_transfer(self, src, dst, *, replace):
+        source, target = os.path.dirname(src), os.path.dirname(dst)
+        info = _physical_lstat(self.check(src))
+        with self._pair(src, dst) as (old, new, fds):
+            src_fd, dst_fd = fds['src_dir_fd'], fds['dst_dir_fd']
+            self._win_verify(source, src_fd)
+            with self.win.owned(self.win.open_at(src_fd, old, DELETE if replace else 0,
+                                                share=1)) as handle:
+                identity = self.win.identity(handle, directory=False)
+                if (identity[0] != self.win_volume or not self.win.stat_identity_matches(
+                        handle, identity, (info.st_dev, info.st_ino))):
+                    raise _UnsafePublicationPath(f"заменился исходный файл Windows: {src}")
+                self._win_verify(source, src_fd)
+                self._win_verify(target, dst_fd)
+                (self.win.rename if replace else self.win.link)(handle, dst_fd, new)
+
+    def _win_unlink(self, path, expected, verified_ctime, *, native_id=None):
+        parent, name = os.path.split(path)
+        before = _physical_lstat(path)
+        with self.directory(parent) as parent_fd:
+            self._win_verify(parent, parent_fd)
+            with self.win.owned(self.win.open_at(parent_fd, name, DELETE, share=1)) as handle:
+                identity = self.win.identity(handle, directory=False)
+                if (identity[0] != self.win_volume or not self.win.stat_identity_matches(
+                        handle, identity, (before.st_dev, before.st_ino))):
+                    raise _UnsafePublicationPath(f"заменился удаляемый файл Windows: {path}")
+                if native_id is not None and native_id != identity:
+                    return False
+                if expected is not None and _file_identity(before) != expected:
+                    return False
+                if verified_ctime is not None and self.win.change_time(handle) != verified_ctime.get(expected):
+                    return False
+                self._win_verify(parent, parent_fd)
+                self.win.dispose(handle)
+        return True
+
+    def link_marker(self, token, marker):
+        self.ensure_dir(os.path.dirname(marker))
+        self.link(token, marker)
+        self.check(marker)
+
+
+def _publication_path(root, rel):
+    path = real_inside(root, rel)
+    literal = os.path.join(root, rel)
+    if (not path or os.path.islink(literal)
+            or os.path.normcase(path) != os.path.normcase(os.path.abspath(literal))):
+        raise _UnsafePublicationPath("unsafe mirror path")
+    return path
+
+
+class _DiskUsage:
+    """Индексы inode на прогон и на источник. Резервные hardlink не добавляют байтов."""
+
+    def __init__(self):
+        self.paths = {}
+        self.counts = {}
+        self.bytes = {}
+
+    def _change(self, scope, inode, size, delta):
+        key = scope, inode
+        before = self.counts.get(key, 0)
+        after = before + delta
+        if after:
+            self.counts[key] = after
+        else:
+            self.counts.pop(key, None)
+        self.bytes[scope] = self.bytes.get(scope, 0) + size * (bool(after) - bool(before))
+
+    def record(self, path, seeds, info=None):
+        key = os.path.normcase(path)
+        before = self.paths.pop(key, None)
+        if before:
+            for scope in before[2]:
+                self._change(scope, *before[:2], -1)
+        if info is None:
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                return
+        if not stat.S_ISREG(info.st_mode):
+            return
+        scopes = {None, *seeds}
+        inode = (info.st_dev, info.st_ino) if info.st_ino else key
+        self.paths[key] = (inode, info.st_size, scopes)
+        for scope in scopes:
+            self._change(scope, inode, info.st_size, 1)
+
+    def scopes(self, path):
+        row = self.paths.get(os.path.normcase(path)) if path is not None else None
+        return row[2] - {None} if row else set()
+
+    def inode(self, path):
+        key = os.path.normcase(path)
+        return self.paths.get(key, (key,))[0]
+
+    def present(self, path, scope):
+        return (scope, self.inode(path)) in self.counts
+
+
+class _PageStage:
+    """Готовит один комплект, не удерживая в памяти тела нескольких вложений."""
+
+    def __init__(self, area, usage, limits):
+        self.area = area
+        self.root = area.out
+        self.usage = usage
+        self.limits = limits
+        self.added = dict.fromkeys(limits, 0)
+        self.links = set()
+        self.pending = {}
+        self.temp = None
+        self.keep = False
+
+    def _charge(self, n, scopes):
+        for scope in scopes:
+            limit = self.limits[scope]
+            if limit and self.usage.bytes.get(scope, 0) + self.added[scope] + n > limit * 1024**2:
+                raise _DiskLimit()
+        for scope in scopes:
+            self.added[scope] += n
+
+    def _path(self, name):
+        if self.temp is None:
+            parent = self.area.workdir()
+            self.area.private_child(parent, "transaction-", lambda path: setattr(self, "temp", path))
+        return self.area.check(os.path.join(self.temp, name))
+
+    def _write(self, name, blocks, scopes):
+        target = self._path(name)
+        fd = self.area.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb", buffering=0) as f:
+            for block in blocks:
+                self._charge(len(block), scopes)
+                if f.write(block) != len(block):
+                    raise OSError(errno.ENOSPC, "short write in web staging")
+        return target
+
+    def write(self, name, data, scopes=None):
+        view = memoryview(data)
+        blocks = (view[i:i + _CHUNK] for i in range(0, len(view), _CHUNK))
+        return self._write(name, blocks, self.added if scopes is None else {None, *scopes})
+
+    def reuse(self, src, name, scopes=None):
+        target = self._path(name)
+        scopes = self.added if scopes is None else {None, *scopes}
+        self.area.check(src)
+        inode = self.usage.inode(src)
+        missing = {scope for scope in scopes if (inode, scope) not in self.links
+                   and not self.usage.present(src, scope)}
+        size = os.path.getsize(src)
+        self._charge(size, missing)
+        try:
+            self.area.link(src, target)
+        except OSError as exc:
+            if _disk_full(exc) or self.area.win or os.path.lexists(target):
+                raise
+            for scope in missing:
+                self.added[scope] -= size  # Не появилось ни одного нового имени inode.
+            with os.fdopen(self.area.open(src, os.O_RDONLY), "rb") as f:
+                self._write(name, iter(lambda: f.read(_CHUNK), b""), scopes)
+        else:
+            self.links.update((inode, scope) for scope in missing)
+        return target
+
+    def close(self):
+        if self.temp and not self.keep:
+            self.area.remove_stage(self.temp)
+            self.temp = None
+
+    def __enter__(self):
+        self.transaction = self.area.transaction()
+        self.transaction.__enter__()
+        return self
+
+    def __exit__(self, kind, _exc, _tb):
+        try:
+            self.close()
+        except (OSError, KeyboardInterrupt):
+            if kind is None:
+                raise
+            print("web_export: подготовка не очищена, исходная ошибка сохранена")
+        finally:
+            self.transaction.__exit__(kind, _exc, _tb)
+
+    def target(self, rel):
+        if self.area.checked_ancestors is None:
+            return self.area.check(_publication_path(self.root, rel))
+        path = os.path.abspath(os.path.join(self.root, rel))
+        if os.path.isabs(rel) or os.path.commonpath((self.root, path)) != self.root:
+            raise _UnsafePublicationPath("unsafe mirror path")
+        return self.area.check_target(path)
+
+    def install(self, src, dst):
+        self.area.ensure_dir(os.path.dirname(dst))
+        self.area.replace(src, dst)
+
+    def publish(self, files, headers, owners=None):
+        """Все шапки закрыты до замены вложений; резерв возвращается до снятия маркера."""
+        undo = {}
+        for i, (rel, incomplete) in enumerate(headers.items()):
+            undo[rel] = self._path(f"undo-header-{i}")
+            self.area.link(incomplete, undo[rel])
+        backups = {}
+        for rel, _ in files:
+            if rel in backups:
+                continue
+            dst = self.target(rel)
+            backup = None
+            if os.path.lexists(dst):
+                backup = self._path(f"backup-{len(backups)}")
+                self.area.link(dst, backup)
+            backups[rel] = backup
+        changed, markers = [], []
+        self.keep = True
+        try:
+            for i, rel in enumerate(headers):
+                marker_rel = os.path.join(os.path.dirname(rel), WEB_PUBLICATION_PENDING)
+                marker = self.target(marker_rel)
+                token = self.write(f"marker-token-{i}", b"")
+                markers.append((marker, token))
+                self.area.link_marker(token, marker)
+            for rel, src in files:
+                dst = self.target(rel)
+                changed.append(rel)
+                self.install(src, dst)
+        except (OSError, KeyboardInterrupt):
+            # Даже если replace успел до исключения, он входит в список отката.
+            # Сначала снимаем новые complete, потом возвращаем прежние байты.
+            try:
+                self._restore(changed, backups, undo)
+                self._clear_markers(markers)
+            except (OSError, KeyboardInterrupt):
+                pass  # Маркер и резерв намеренно остаются для ручного восстановления.
+            else:
+                self.keep = False
+            raise
+        try:
+            self._clear_markers(markers)
+        except KeyboardInterrupt:
+            # Публикация завершена. Дочистить барьер, но не откатывать видимые страницы.
+            try:
+                self._clear_markers(markers)
+            except (OSError, KeyboardInterrupt):
+                pass
+            else:
+                self.keep = False
+            raise
+        self.keep = False
+        for rel in backups:
+            dst = self.target(rel)
+            self.usage.record(dst, owners[rel] if owners is not None else self.added.keys() - {None})
+
+    def _clear_markers(self, markers):
+        for marker, token in markers:
+            try:
+                info = _physical_lstat(self.area.check(marker))
+                ours = os.path.samestat(info, _physical_lstat(token))
+            except FileNotFoundError:
+                continue
+            if not ours:
+                raise _UnsafePublicationPath(f"не подтверждена идентичность маркера: {marker}")
+            if not self.area.unlink(marker, expected=_file_identity(info)):
+                raise _UnsafePublicationPath(f"маркер изменился: {marker}")
+
+    def _restore(self, changed, backups, undo):
+        from collections import Counter
+
+        counts = Counter(changed)
+        for i, (rel, src) in enumerate(undo.items()):
+            if counts[rel] == 2:
+                dst = self.target(rel)
+                self._restore_file(src, dst, f"undo-install-{i}")
+                head, state = file_head(dst)
+                if state != "ok" or head_scalar(head or "", "status") != "incomplete":
+                    raise OSError("возвращённая шапка не подтверждена как incomplete")
+        ordered = sorted(dict.fromkeys(reversed(changed)), key=lambda rel: rel in undo)
+        for i, rel in enumerate(ordered):
+            self._restore_file(backups[rel], self.target(rel), f"restore-{i}")
+
+    def _restore_file(self, src, dst, name):
+        if src:
+            probe = self._path(name)
+            self.area.link(src, probe)
+            try:
+                self.area.replace(probe, dst)
+            except (OSError, KeyboardInterrupt):
+                if not os.path.lexists(dst) or not os.path.samefile(src, dst):
+                    raise
+            if not os.path.samefile(src, dst):
+                raise OSError("откат публикации не подтверждён")
+        else:
+            try:
+                self.area.unlink(dst)
+            except FileNotFoundError:
+                pass
+            if os.path.lexists(dst):
+                raise OSError("удаление при откате не подтверждено")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -1070,7 +2544,8 @@ def load_manifest(root: str, page_dir: str) -> dict:
     try:
         with open(full, encoding="utf-8") as f:
             data = json.load(f)
-        if not isinstance(data, dict) or not isinstance(data.get("assets"), dict):
+        if (not isinstance(data, dict) or not isinstance(data.get("assets"), dict)
+                or any(not isinstance(entry, dict) for entry in data["assets"].values())):
             return {"version": 2, "shared": False, "assets": {}}
         data.setdefault("version", 2)
         data.setdefault("shared", False)
@@ -1102,15 +2577,12 @@ def load_cache() -> dict:
         return {"version": 3, "pages": {}, "seeds": {}}
 
 
-def save_cache(data: dict) -> None:
+def save_cache(data: dict, *, area=None) -> None:
     try:
-        os.makedirs(os.path.dirname(PAGE_CACHE), exist_ok=True)
-        tmp = PAGE_CACHE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        with _local_state_write(PAGE_CACHE, area=area) as f:
             json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, PAGE_CACHE)
-    except OSError:
-        pass
+    except OSError as exc:
+        _local_state_error(exc, area)
 
 
 def tree_usage(root: str) -> int:
@@ -1205,7 +2677,7 @@ def old_flat_layout(root: str) -> list:
 class TreeRun:
     """Прогон дерева: seed → страницы → вложения, с лимитами, robots и транзакцией."""
 
-    def __init__(self, a, opt, mirror, key, seeds, token="", env=None, hosts=(), learn=False):
+    def __init__(self, a, opt, mirror, key, seeds, token="", env=None, hosts=(), learn=False, area=None):
         self.a = a
         self.opt = opt
         self.mirror = mirror
@@ -1230,12 +2702,20 @@ class TreeRun:
         self.files_total = 0
         self.unchanged = 0
         self.attempted = 0
+        self.publication_failed = False
         self.tried = set()
         self.answered = set()
         self.budget = Budget(opt["run"], {"max_pages": 0, "max_assets": 0,
                                           "max_total_mb": 0, "max_minutes": 0},
                              opt["allow_private"])
-        self.tmp_backup = os.path.join(".aurora", "tmp", "web-prev")
+        self.disk = _DiskUsage()
+        self.area = area
+        self.page_seeds = {}
+        self.disk_limits = {None: opt["run"]["max_disk_mb"]}
+        for entry in opt["pages"]:
+            raw = entry["url"]
+            seed = (redact_url(raw), entry.get("extra", {}).get("seed_query_sha256") or query_sha256(raw, key))
+            self.disk_limits[seed] = entry["limits"]["max_disk_mb"]
         self.policy = lambda host, port=0: True
         self._resolve = None
 
@@ -1252,10 +2732,59 @@ class TreeRun:
         self.rows.append(rec)
         return rec
 
+    def _load_disk_usage(self, root):
+        referenced = {}
+        for rec in self.tree.values():
+            folder = rec["dir"]
+            seed = rec.get("seed")
+            seed_query = ""
+            if seed and rec.get("query"):
+                idx = real_inside(root, rec["rel"])
+                if idx:
+                    head, _ = file_head(idx)
+                    seed_query = head_scalar(head or "", "seed_query_sha256") or ""
+            if not seed:
+                continue
+            self.page_seeds[folder] = (seed, seed_query)
+            for name, ent in load_manifest(root, folder)["assets"].items():
+                if ent.get("shared") or ent.get("stored") == "shared":
+                    referenced.setdefault(name, set()).add((seed, seed_query))
+        all_seeds = self.disk_limits.keys() - {None}
+        for path, info in self.area.inventory:
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            parts = rel.split("/")
+            if ASSET_DIR in parts[:-1]:
+                i = parts.index(ASSET_DIR)
+                seed = self.page_seeds.get("/".join(parts[:i])) if i else None
+                scopes = {seed} if seed else (
+                    referenced.get(parts[1], all_seeds) if not i and len(parts) == 2 else all_seeds)
+            elif parts[-1] == "index.md" or (len(parts) == 1 and rel.endswith((".md", ".part"))):
+                seed = self.page_seeds.get("/".join(parts[:-1]))
+                scopes = {seed} if seed else all_seeds
+            else:
+                scopes = all_seeds  # Нераспознанные физические байты не бесплатны.
+            self.disk.record(path, scopes, info)
+        self.area.inventory.clear()
+
+    def stage(self, seeds):
+        return _PageStage(self.area, self.disk,
+                          {k: self.disk_limits.get(k, 0) for k in {None, *seeds}})
+
+    def write_artifact(self, rel, text, origin=None):
+        scope = self.disk.scopes(origin) or (self.disk_limits.keys() - {None})
+        with self.stage(scope) as stage:
+            dst = stage.target(rel)
+            src = stage.write("artifact", text.encode("utf-8"))
+            stage.install(src, dst)
+            self.disk.record(dst, scope)
+
     def run(self):
         out = self.mirror.out
         try:
-            os.makedirs(out, exist_ok=True)
+            if self.area:
+                self.area.ensure_dir(out)
+            else:
+                os.makedirs(out, exist_ok=True)
         except OSError as e:
             print(f"web_export: зеркало {out} не создаётся: {e}")
             return 2
@@ -1265,7 +2794,8 @@ class TreeRun:
             man = load_manifest(out, d)
             for name, ent in (man.get("assets") or {}).items():
                 u = (ent or {}).get("url") or ""
-                if u and os.path.isfile(os.path.join(out, d, ASSET_DIR, name)):
+                if (u and (not d or not (ent.get("shared") or ent.get("stored") == "shared"))
+                        and os.path.isfile(os.path.join(out, d, ASSET_DIR, name))):
                     self.asset_index.setdefault(u, (d, name, ent))
         by_id = {k: v for k, v in self.tree.items() if not k.startswith("path:")}
         old = old_flat_layout(out)
@@ -1273,6 +2803,8 @@ class TreeRun:
             print(f"web_export: старое плоское зеркало ({len(old)} стр.); "
                   "перенос: `--migrate-layout --apply` (RFC §3.2, код 2)")
             return 2
+        if self.a.apply:
+            self._load_disk_usage(os.path.realpath(out))
         pages = self.opt["pages"]
         if not pages:
             print("web_export: веб-страниц в конфиге нет — выгружать нечего")
@@ -1280,7 +2812,9 @@ class TreeRun:
         print(f"# Веб-страницы — выгрузка\n\nАдресов в списке: **{len(pages)}** · "
               f"схема: **{self.opt['schema']}** · вложения: "
               f"**{'скачиваем' if self.opt['assets'] else 'нет'}**\n")
-        cursor = 0 if _VERIFY else load_cursor()
+        cursor, interrupted = (0, False) if _VERIFY else _cursor_state()
+        if interrupted:
+            print("web_export: повтор незавершённого прогона")
         n = len(pages)
         cycle = False
         try:
@@ -1295,14 +2829,13 @@ class TreeRun:
                 self.next_seed = redact_url(pages[nxt]["url"]) if nxt else ""
                 if nxt == 0:
                     cycle = True
-                if self.stop:
+                if self.stop or self.publication_failed:
                     break
         except Stop as e:
             self.stop = e.reason
         except KeyboardInterrupt:
-            self.stop = "interrupted"
             return 130
-        self.seed_cycle_complete = cycle and not self.stop
+        self.seed_cycle_complete = cycle and not self.stop and not self.publication_failed
         if cycle:
             self.next_seed = ""
         self.stop = self.stop or self.asset_stop
@@ -1362,7 +2895,7 @@ class TreeRun:
         # первого уровня и ещё три второго, а не девять.
         levels: dict = {0: {"accepted": 0, "inflight": 0}}
         while queue:
-            if self.stop:
+            if self.stop or self.publication_failed:
                 break
             try:
                 url, depth, parent_id = queue.pop(0)
@@ -1504,7 +3037,8 @@ class TreeRun:
             "id": pid, "dir": page_dir, "slug": slug_name,
             "url": redact_url(final), "requested_url": redact_url(url),
             "title": title, "seed": redact_url(entry["url"]),
-            "seed_query_sha256": query_sha256(entry["url"], self.key) if url_query(entry["url"]) else "",
+            "seed_query_sha256": (entry.get("extra", {}).get("seed_query_sha256")
+                                  or query_sha256(entry["url"], self.key)),
             "query_sha256": query_sha256(final, self.key),
             "requested_query_sha256": query_sha256(url, self.key) if url != final else "",
             "parent_id": parent_id, "depth": depth,
@@ -1579,79 +3113,34 @@ class TreeRun:
                                     "query": rec["query_sha256"] or rec["seed_query_sha256"]}
             print(f"  · {rec['url']} → {idx_rel} (dry-run)")
             return True
-        backup = None
-        if os.path.isfile(full_idx):
-            backup = os.path.join(self.tmp_backup, rec["id"][:16])
-            try:
-                os.makedirs(backup, exist_ok=True)
-                shutil.copy2(full_idx, os.path.join(backup, "index.md"))
-                man = real_inside(root, f"{page_dir}/{ASSET_DIR}/manifest.json")
-                if man and os.path.isfile(man):
-                    shutil.copy2(man, os.path.join(backup, "manifest.json"))
-            except OSError:
-                backup = None
-        manifest = load_manifest(root, page_dir)
-        manifest["assets"] = {}
-        manifest["version"] = 2
-        manifest["shared"] = False
-        rec_incomplete = dict(rec, status="incomplete", content_sha256="pending")
-        is_new = not os.path.isfile(full_idx)
-        old_text = ""
-        if not is_new:
-            try:
-                with open(full_idx, encoding="utf-8") as f:
-                    old_text = f.read()
-            except OSError:
-                is_new = True
-        # Новую страницу пишем сразу: прерванный прогон оставляет её видимой. У лежащей
-        # страницы ждём вложений и сравниваем итог: без изменений файл не трогаем вовсе.
-        if is_new and not _atomic_write(root, idx_rel, page_text(rec_incomplete, body, [])):
-            lose_path(PATH_LOST, f"страница {rec['url']}", idx_rel)
-            self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
-                                   rec["parent_id"], "path-too-long"))
-            print(f"  ✗ {rec['url']} — путь не помещается")
-            return False
-        saved_urls = {}
-        saved_entries = {}
+        seed = (rec["seed"], rec["seed_query_sha256"])
+        stage = self.stage((seed,))
         try:
-            if self.opt["assets"]:
-                for src, label in assets:
-                    try:
-                        name, ent, aerr = self._asset(src, label, rec, manifest)
-                    except Stop as e:
-                        self.asset_stop = self.asset_stop or e.reason
-                        break
-                    if name:
-                        saved_urls[src] = name
-                        saved_entries[name] = ent
-                    elif aerr:
-                        print(f"     ! вложение {redact_url(src)} — {aerr[:70]}")
-            body2 = redact_markdown(local_links(body, rec["url"], saved_urls))
-            rec2 = dict(rec, status="complete",
-                        content_sha256=content_hash(body2, saved_entries))
-            final_text = page_text(rec2, body2, sorted(saved_entries))
-            if is_new or old_text != final_text:
-                if not _atomic_write(root, idx_rel, final_text):
-                    raise OSError("index")
-            if not save_manifest(root, page_dir, manifest):
-                raise OSError("manifest")
-        except OSError:
-            if backup:
-                try:
-                    shutil.copy2(os.path.join(backup, "index.md"), full_idx)
-                    if os.path.isfile(os.path.join(backup, "manifest.json")):
-                        shutil.copy2(os.path.join(backup, "manifest.json"),
-                                     os.path.join(root, page_dir, ASSET_DIR, "manifest.json"))
-                except OSError:
-                    pass
+            with stage:
+                rec2, saved_entries = self._prepare_page(stage, rec, body, assets, idx_rel)
+        except KeyboardInterrupt:
+            self.publication_failed = stage.keep
+            raise
+        except OSError as exc:
+            if _disk_full(exc) or exc.errno == errno.EXDEV or isinstance(exc, (_UnsafePublicationPath, WinFSError)):
+                raise
+            if stage.keep:
+                self.publication_failed = True
+            if path_overflow(exc, full_idx):
+                lose_path(PATH_LOST, f"страница {rec['url']}", idx_rel)
+                self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
+                                       rec["parent_id"], "path-too-long"))
+                print(f"  ✗ {rec['url']} — путь не помещается")
+                return False
             self.failed += 1
             self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
                                    rec["parent_id"], "error"))
-            print(f"  ✗ {rec['url']} — транзакция не завершена, прежняя копия восстановлена")
+            why = (f"откат не завершён, резерв оставлен в {stage.temp}" if stage.keep
+                   else str(exc) if isinstance(exc, _AssetDownloadError)
+                   else "комплект не опубликован")
+            print(f"  ✗ {rec['url']} — {why}")
             return False
-        finally:
-            if backup:
-                shutil.rmtree(backup, ignore_errors=True)
+        self.page_seeds[page_dir] = seed
         rec.update(rec2)
         rec["_assets"] = sorted(saved_entries)
         self.tree[rec["id"]] = {"id": rec["id"], "dir": page_dir, "rel": idx_rel,
@@ -1690,6 +3179,62 @@ class TreeRun:
                 "at": utc_today(), "id_scheme": "1", "status": "complete"}
         return True
 
+    def _prepare_page(self, stage, rec, body, assets, idx_rel):
+        folder = rec["dir"]
+        idx = stage.target(idx_rel)
+        man_rel = f"{folder}/{ASSET_DIR}/manifest.json"
+        man_path = stage.target(man_rel)
+        old_text = self._read_publication(idx)
+        if old_text is not None:
+            head, _ = file_head(idx)
+            if head_scalar(head or "", "id") != rec["id"]:
+                raise OSError("untracked index.md")
+        old_manifest = self._read_publication(man_path)
+        if old_text is None and old_manifest is not None:
+            raise OSError("untracked attachment manifest")
+        manifest = load_manifest(stage.root, folder)
+        previous = manifest["assets"]
+        manifest.update(assets={}, version=2, shared=False)
+        saved_urls, saved_entries = {}, {}
+        asset_rec = dict(rec, _stage=stage, _previous=previous)
+        for src, label in assets if self.opt["assets"] else ():
+            try:
+                name, ent, error = self._asset(src, label, asset_rec, manifest)
+            except _DiskLimit:
+                raise
+            except Stop as exc:
+                if exc.reason not in ("source-assets", "run-assets"):
+                    raise
+                self.asset_stop = self.asset_stop or exc.reason
+                break
+            if name:
+                saved_urls[src], saved_entries[name] = name, ent
+            elif error:
+                print(f"     ! вложение {redact_url(src)} — {error[:70]}")
+        body2 = redact_markdown(local_links(body, rec["url"], saved_urls))
+        rec2 = dict(rec, status="complete", content_sha256=content_hash(body2, saved_entries))
+        final = page_text(rec2, body2, sorted(saved_entries))
+        man_text = json.dumps(manifest, ensure_ascii=False, indent=1) + "\n"
+        if stage.pending or old_text != final or old_manifest != man_text:
+            incomplete = page_text(dict(rec, status="incomplete", content_sha256="pending"), body, [])
+            start = stage.write("incomplete.md", incomplete.encode("utf-8"))
+            man = stage.write("manifest", man_text.encode("utf-8"))
+            finish = stage.write("complete.md", final.encode("utf-8"))
+            files = [(idx_rel, start), *stage.pending.items(), (man_rel, man), (idx_rel, finish)]
+            stage.publish(files, {idx_rel: start})
+        for name, ent in saved_entries.items():
+            self.asset_seen[ent["url"]] = {"name": name, "dir": folder,
+                                           "page": rec["id"], "entry": dict(ent)}
+        return rec2, saved_entries
+
+    @staticmethod
+    def _read_publication(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
     def _row(self, url, pid, entry, depth, parent, status):
         return {"id": pid, "url": redact_url(url), "query": (
             query_sha256(url, self.key)[:16] if self.key and url_query(url) else "-"),
@@ -1708,56 +3253,30 @@ class TreeRun:
         host = urllib.parse.urlsplit(url).hostname or ""
         if not self.policy(host, urllib.parse.urlsplit(url).port or 0):
             return "", {}, "чужой домен"
-        if red in self.asset_seen:
-            owner = self.asset_seen[red]
-            name = owner["name"]
-            src = os.path.join(self.mirror.out, owner["dir"], ASSET_DIR, name)
-            dst_dir = os.path.join(self.mirror.out, rec["dir"], ASSET_DIR)
-            if os.path.isfile(src):
-                try:
-                    os.makedirs(dst_dir, exist_ok=True)
-                    dst = os.path.join(dst_dir, name)
-                    if not os.path.exists(dst):
-                        try:
-                            os.link(src, dst)
-                        except OSError:
-                            shutil.copy2(src, dst)
-                    ent = dict(owner["entry"])
-                    ent["stored"] = _stored_kind(src, dst)
-                    ent["owner_page"] = owner["page"]
-                    manifest["assets"][name] = ent
-                    return name, ent, ""
-                except OSError:
-                    pass
-            return "", {}, "прежняя копия недоступна"
+        stage = rec["_stage"]
+        owner = self.asset_seen.get(red)
+        if owner:
+            reused = self._reuse_asset(rec, owner["dir"], owner["name"], owner["entry"])
+            if reused:
+                name, ent = reused
+                manifest["assets"][name] = ent
+                return name, ent, ""
+            raise _AssetDownloadError("прежняя копия вложения недоступна")
         try:
             allow, _delay = self.robots.check(url, self._robots_fetch)
+        except Stop:
+            raise
         except Exception:
             allow = False
         if not allow:
             return "", {}, "robots"
         old = self.asset_index.get(red)
         if old:
-            old_dir, old_name, old_ent = old
-            src = os.path.join(self.mirror.out, old_dir, ASSET_DIR, old_name)
-            if os.path.isfile(src):
-                dst_dir = os.path.join(self.mirror.out, rec["dir"], ASSET_DIR)
-                try:
-                    os.makedirs(dst_dir, exist_ok=True)
-                    dst = os.path.join(dst_dir, old_name)
-                    if os.path.normcase(src) != os.path.normcase(dst) and not os.path.exists(dst):
-                        try:
-                            os.link(src, dst)
-                        except OSError:
-                            shutil.copy2(src, dst)
-                except OSError:
-                    pass
-                ent = dict(old_ent)
-                ent.update(stored=_stored_kind(src, dst), owner_page=rec["id"])
-                manifest["assets"][old_name] = ent
-                self.asset_seen[red] = {"name": old_name, "dir": old_dir,
-                                        "page": rec["id"], "entry": dict(ent)}
-                return old_name, ent, ""
+            reused = self._reuse_asset(rec, *old)
+            if reused:
+                name, ent = reused
+                manifest["assets"][name] = ent
+                return name, ent, ""
         self.budget.asset()
         self.budget.request()
         self.budget.time_check()
@@ -1769,7 +3288,7 @@ class TreeRun:
         if meta.get("_bytes"):
             self.budget.add_bytes(meta["_bytes"])
         if err:
-            return "", {}, err
+            raise _AssetDownloadError(f"вложение {red} — {err}")
         ctype = (meta.get("content_type") or "").lower()
         if ctype in DENIED_TYPES:
             return "", {}, "запрещённый Content-Type"
@@ -1782,17 +3301,43 @@ class TreeRun:
         base, e = os.path.splitext(name)
         if e.lower() != ext:
             name = f"{base}{ext}"
-        if not _atomic_write(self.mirror.out, f"{rec['dir']}/{ASSET_DIR}/{name}",
-                             data, binary=True):
-            return "", {}, "путь не помещается"
+        rel, _ = self._asset_target(rec, name)
+        stage.pending[rel] = stage.write(f"asset-{len(stage.pending)}", data)
         ent = {"url": red, "query_sha256": query_sha256(url, self.key) or None,
                "sha256": sha, "bytes": len(data), "content_type": ctype,
                "etag": meta.get("etag") or "", "modified": meta.get("modified") or "",
                "stored": "copy", "owner_page": rec["id"]}
         manifest["assets"][name] = ent
-        self.asset_seen[red] = {"name": name, "dir": rec["dir"], "page": rec["id"],
-                                "entry": dict(ent)}
         return name, ent, ""
+
+    @staticmethod
+    def _asset_target(rec, name):
+        stage = rec["_stage"]
+        if os.path.basename(name) != name or name in (".", "..", "manifest.json"):
+            raise OSError("invalid attachment name")
+        rel = f"{rec['dir']}/{ASSET_DIR}/{name}"
+        dst = stage.target(rel)
+        previous = rec["_previous"].get(name)
+        if os.path.lexists(dst) and (previous is None or previous.get("shared")
+                                       or previous.get("stored") == "shared"):
+            raise OSError("untracked attachment path")
+        return rel, dst
+
+    def _reuse_asset(self, rec, old_dir, name, old_ent):
+        stage = rec["_stage"]
+        src = stage.target(f"{old_dir}/{ASSET_DIR}/{name}".lstrip("/"))
+        if not os.path.isfile(src):
+            return None
+        rel, dst = self._asset_target(rec, name)
+        previous = rec["_previous"].get(name, {})
+        if (src != dst and rel not in stage.pending and
+                (not os.path.exists(dst) or previous.get("sha256") != old_ent.get("sha256"))):
+            stage.pending[rel] = stage.reuse(src, f"asset-{len(stage.pending)}")
+        ent = {k: v for k, v in old_ent.items() if k not in ("shared", "name")}
+        kind = _stored_kind(src, stage.pending.get(rel, dst)) if src != dst else "copy"
+        ent.update(stored=kind, owner_page=rec["id"])
+        return name, ent
+
 
 class _PathLost(Exception):
     """Страница не записана: путь не помещается в эту систему."""
@@ -2484,7 +4029,7 @@ VERSION_TAIL_RE = re.compile(r"-[0-9a-f]{8}$")
 
 
 def convert_documents(out_dir: str, apply: bool, max_files: int = 500,
-                      max_minutes: int = 30) -> int:
+                      max_minutes: int = 30, *, store=None) -> int:
     """Скачанный документ сразу получает текст. → сколько переведено (или будет).
 
     Перевод в текст делал отдельный шаг `kb:ingest-office`, и только для `Raw/`. Документ,
@@ -2505,8 +4050,16 @@ def convert_documents(out_dir: str, apply: bool, max_files: int = 500,
     started = _now()
     for rel in dirs:
         files_dir = os.path.join(out_dir, rel)
-        for name in sorted(os.listdir(files_dir)):
-            src = os.path.join(files_dir, name)
+        if store:
+            folder = os.path.dirname(rel)
+            if folder and web_page_blocked(os.path.join(out_dir, folder, "index.md")):
+                continue
+            names = [name for name, ent in load_manifest(out_dir, folder)["assets"].items()
+                     if os.path.basename(name) == name and (not folder or not ent.get("shared"))]
+        else:
+            names = os.listdir(files_dir)
+        for name in sorted(names):
+            src = _publication_path(out_dir, os.path.join(rel, name))
             if not os.path.isfile(src) or os.path.splitext(name)[1].lower() not in OI.SUPPORTED:
                 continue
             dst = OI.transcript_path(src)
@@ -2525,13 +4078,17 @@ def convert_documents(out_dir: str, apply: bool, max_files: int = 500,
                 print(f"     ! документ {name} не переведён в текст: "
                       f"{reason or conv or 'нет конвертера'}")
                 continue
-            with open(dst, "w", encoding="utf-8") as fh:
-                fh.write(OI.render(src, text, conv, digest))
+            output = OI.render(src, text, conv, digest)
+            rel_dst = os.path.relpath(dst, out_dir)
+            if store:
+                store(rel_dst, output, src)
+            elif not _atomic_write(out_dir, rel_dst, output):
+                continue
             made += 1
     return made
 
 
-def promote_documents(out_dir: str, apply: bool) -> int:
+def promote_documents(out_dir: str, apply: bool, *, store=None) -> int:
     """Текст скачанного документа — такой же источник, как страница сайта.
 
     `kb:ingest-office` кладёт расшифровку рядом с оригиналом, в `_files/`. Разбор туда не
@@ -2553,7 +4110,7 @@ def promote_documents(out_dir: str, apply: bool) -> int:
     for page_dir in _page_dirs(out_dir):
         idx = os.path.join(out_dir, page_dir, "index.md") if page_dir else \
             os.path.join(out_dir, "index.md")
-        if not os.path.isfile(idx):
+        if not os.path.isfile(idx) or web_page_blocked(idx):
             continue
         text = open(idx, encoding="utf-8", errors="ignore").read()
         # Доверие — поле шапки, а не подстрока в ней: заголовок `Отзывы, trusted: true` в одну
@@ -2651,8 +4208,12 @@ def promote_documents(out_dir: str, apply: bool) -> int:
                     f"{body}\n")
             was = open(dest, encoding="utf-8").read() if os.path.isfile(dest) else None
             if was != text:
+                if store and was is not None and not is_promoted_document(dest):
+                    continue
                 made += 1
-                if apply:
+                if apply and store:
+                    store(f"{stem}.md", text, os.path.join(out_dir, document_rel))
+                elif apply:
                     _atomic_write(out_dir, f"{stem}.md", text)
     return made
 
@@ -2703,126 +4264,291 @@ def _validate_opt(opt):
     return ""
 
 
-def _write_journal(mirror, stop="", next_seed="", attachments=0):
-    mirror.write_state()
-    path = mirror.state_path
-    try:
-        text = open(path, encoding="utf-8").read()
-    except OSError:
-        return
+def _write_journal(mirror, run, stop="", next_seed="", attachments=0):
     extra = []
     if attachments:
         extra.append(f"**Attachments:** {attachments}")
     extra.append(f"**Stop:** {stop or '-'}")
     if next_seed:
         extra.append(f"**Next:** {next_seed}")
-    lines = text.splitlines()
-    for i, line in enumerate(lines):
-        if line.startswith("**Pages:**"):
-            lines[i + 1:i + 1] = extra
-            break
-    else:
-        lines[1:1] = extra
-    _atomic_write(os.path.dirname(path) or ".", os.path.basename(path),
-                  "\n".join(lines) + "\n")
+    run.write_artifact(mirror.state_name, mirror.state_text(extra))
 
 
-def share_assets(root: str) -> int:
-    """Вложение, на которое ссылаются две и более страницы, — в корневой `_files`.
+def _manifest_bytes(manifest):
+    return (json.dumps(manifest, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
 
-    Скачивание уникально за прогон, но раскладка зависит от числа владельцев: один
-    владелец держит файл у себя (`copy`/`link`), общий — в корневом `_files`, чтобы
-    обновление одной страницы не рвало ссылку другой. Проход идёт после обхода,
-    когда владельцы уже известны.
-    """
-    pages = _page_dirs(root)
-    if not pages:
-        return 0
-    owners: dict = {}
-    manifests: dict = {}
-    for page_dir in pages:
-        man = load_manifest(root, page_dir)
-        manifests[page_dir] = man
-        for name, ent in (man.get("assets") or {}).items():
-            url = (ent or {}).get("url") or ""
-            if url:
-                owners.setdefault(url, []).append((page_dir, name, ent))
-    shared = {u: rows for u, rows in owners.items() if len(rows) >= 2}
-    if not shared:
-        return 0
-    root_man = load_manifest(root, "")
-    root_man["shared"] = True
-    moved = 0
-    for url, rows in sorted(shared.items()):
-        first_dir, first_name, first_ent = rows[0]
-        src = os.path.join(root, first_dir, ASSET_DIR, first_name)
-        if not os.path.isfile(src):
+
+def _read_shared_manifest(area):
+    path = area.check(os.path.join(area.out, ASSET_DIR, "manifest.json"))
+    try:
+        stream = area.read(path)
+    except FileNotFoundError:
+        return {"version": 2, "shared": True, "assets": {}}
+    except OSError as exc:
+        if _disk_full(exc):
+            raise
+        raise _UnsafePublicationPath(f"FOREIGN: не подтверждён корневой manifest: {path}") from exc
+    try:
+        with stream:
+            data = json.load(stream)
+        if (not isinstance(data, dict) or data.get("version") != 2 or data.get("shared") is not True
+                or not isinstance(data.get("assets"), dict)
+                or any(not _valid_shared_entry(name, entry) for name, entry in data["assets"].items())):
+            raise ValueError("неизвестный формат shared")
+    except (OSError, ValueError, RecursionError) as exc:
+        if isinstance(exc, OSError) and _disk_full(exc):
+            raise
+        raise _UnsafePublicationPath(f"FOREIGN: не подтверждён корневой manifest: {path}") from exc
+    return data
+
+
+def _valid_shared_entry(name, entry):
+    return (name not in ("", ".", "..", "manifest.json") and not any(c in name for c in "/\\")
+            and isinstance(entry, dict) and entry.get("stored") == "shared"
+            and entry.get("shared") is True and "owner_page" in entry and entry["owner_page"] is None
+            and isinstance(entry.get("url"), str) and bool(entry["url"])
+            and isinstance(entry.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is not None
+            and type(entry.get("bytes")) is int and entry["bytes"] >= 0)
+
+
+def _shared_name(stage, root_man, first_name, url, sha, hashes):
+    base, ext = os.path.splitext(first_name)
+    for name in (first_name, f"{base}-{sha[:8]}{ext}"):
+        rel = f"{ASSET_DIR}/{name}"
+        dst = stage.target(rel)
+        if not os.path.lexists(dst):
+            return name, False
+        ent = root_man["assets"].get(name, {})
+        if ent.get("url") == url and ent.get("sha256") == sha and _asset_identity(stage, rel, sha, hashes):
+            return name, True
+    return "", False
+
+
+def _shared_page(stage, folder, manifest, changes):
+    rel = f"{folder}/index.md".lstrip("/")
+    idx = stage.target(rel)
+    text = TreeRun._read_publication(idx)
+    head, _ = file_head(idx)
+    title = head_scalar(head or "", "title") or ""
+    link = os.path.relpath(os.path.join(stage.root, ASSET_DIR),
+                           os.path.join(stage.root, folder)).replace(os.sep, "/")
+    new = text
+    for old, name in changes.items():
+        new = new.replace(f"]({ASSET_DIR}/{old})", f"]({link}/{name})")
+    prefix = f"# {title}\n\n"
+    body = body_of(new).removeprefix(prefix).split("\n\n## Вложения", 1)[0]
+    digest = content_hash(body, manifest["assets"])
+    return rel, re.sub(r"(?m)^content_sha256: .*$", f"content_sha256: {digest}", new, count=1)
+
+
+def _file_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _hash_open_asset(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(_CHUNK), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _asset_identity(stage, rel, sha, hashes, *, staged=False, verified_ctime=None):
+    """Дедуп чтения по неизменившемуся inode. Каждое имя проверяется отдельно."""
+    try:
+        path = stage.area.check(rel) if staged else stage.target(rel)
+        before = _physical_lstat(path)
+        if not stat.S_ISREG(before.st_mode) or not before.st_ino:
+            return None
+        win = stage.area.win
+        path_key = (*_file_identity(before), before.st_ctime_ns)
+        key = path_key[:-1]
+        with stage.area.read(path, binary=True) as stream:
+            fd = stream.fileno()
+            if win:
+                if not win.fd_matches(fd, key[:2]):
+                    return None
+                change = win.fd_change_time(fd)
+            else:
+                opened = os.fstat(fd)
+                if (*_file_identity(opened), opened.st_ctime_ns) != path_key:
+                    return None
+                change = opened.st_ctime_ns
+            hash_key = (*key, change)
+            digest = hashes.get(hash_key)
+            if digest is None:
+                digest = _hash_open_asset(stream)
+            if win:
+                if win.fd_change_time(fd) != change:
+                    return None
+            else:
+                after = os.fstat(fd)
+                if (*_file_identity(after), after.st_ctime_ns) != path_key:
+                    return None
+        current = _physical_lstat(stage.area.check(path))
+        if path_key == (*_file_identity(current), current.st_ctime_ns):
+            hashes[hash_key] = digest
+            if digest == sha:
+                if verified_ctime is not None:
+                    verified_ctime[key] = change
+                return key
+    except OSError as exc:
+        if _disk_full(exc) or exc.errno == errno.EXDEV or isinstance(exc, WinFSError):
+            raise
+        # Неподтверждённый файл принадлежит владельцу проекта.
+    return None
+
+
+def _shared_candidates(root, all_seeds, page_seeds):
+    owners, manifests = {}, {}
+    for folder in _page_dirs(root):
+        idx = os.path.join(root, folder, "index.md")
+        if web_page_blocked(idx):
             continue
-        sha = first_ent.get("sha256") or _sha256_file(src)
-        name = first_name
-        dst = os.path.join(root, ASSET_DIR, name)
-        if os.path.isfile(dst) and _sha256_file(dst) != sha:
-            base, ext = os.path.splitext(first_name)
-            name = f"{base}-{sha[:8]}{ext}"
-            dst = os.path.join(root, ASSET_DIR, name)
+        head, _ = file_head(idx)
+        if web_page_blocked(idx) or head_scalar(head or "", "status") != "complete":
+            continue
+        man = load_manifest(root, folder)
+        manifests[folder] = man
+        for name, ent in man["assets"].items():
+            url, sha = ent.get("url"), ent.get("sha256")
+            if url and sha and os.path.basename(name) == name and name not in (".", "..", "manifest.json"):
+                owners.setdefault((url, sha), []).append((folder, name, ent))
+    page_scopes = {folder: {page_seeds[folder]} if folder in page_seeds else all_seeds for folder in manifests}
+    return owners, manifests, page_scopes
+
+
+def _shared_locals(stage, rows, sha, hashes):
+    for folder, name, ent in rows:
+        if ent.get("shared") or ent.get("stored") == "shared":
+            continue
+        rel = f"{folder}/{ASSET_DIR}/{name}".lstrip("/")
+        identity = _asset_identity(stage, rel, sha, hashes)
+        if identity is not None:
+            yield folder, name, ent, rel, identity
+
+
+def _stage_shared_root(stage, run, root_man, shared, already, src, identity, asset_scopes, all_seeds, hashes):
+    name, sha = shared["name"], shared["sha256"]
+    asset_rel = f"{ASSET_DIR}/{name}"
+    if already:
+        existing = stage.target(asset_rel)
+        asset_scopes |= run.disk.scopes(existing)
+        missing = {k for k in asset_scopes if not run.disk.present(existing, k)}
+        stage._charge(os.path.getsize(existing), missing)
+        return [], {asset_rel: asset_scopes}
+    staged = stage.reuse(stage.target(src), "shared-asset-0", asset_scopes)
+    if (not _asset_identity(stage, staged, sha, hashes, staged=True)
+            or _asset_identity(stage, src, sha, hashes) != identity):
+        raise _UnsafePublicationPath("вложение изменилось во время подготовки shared")
+    root_man["assets"][name] = dict(shared, name=name)
+    root_rel = f"{ASSET_DIR}/manifest.json"
+    manifest = stage.write("shared-manifest", _manifest_bytes(root_man), all_seeds)
+    return [(asset_rel, staged), (root_rel, manifest)], {asset_rel: asset_scopes, root_rel: all_seeds}
+
+
+def _publish_shared_page(stage, folder, manifest, old, name, scope, root_writes=(), root_scopes=None):
+    rel, complete = _shared_page(stage, folder, manifest, {old: name})
+    incomplete = re.sub(r"(?m)^status: complete$", "status: incomplete", complete, count=1)
+    if incomplete == complete:
+        raise OSError("не подтверждена шапка complete для shared")
+    man_rel = f"{folder}/{ASSET_DIR}/manifest.json".lstrip("/")
+    partial = stage.write("shared-incomplete", incomplete.encode(), scope)
+    man = stage.write("shared-page-manifest", _manifest_bytes(manifest), scope)
+    final = stage.write("shared-complete", complete.encode(), scope)
+    stage.publish([(rel, partial), *root_writes, (man_rel, man), (rel, final)], {rel: partial},
+                  {**(root_scopes or {}), rel: scope, man_rel: scope})
+
+
+def _remove_shared_locals(stage, committed, sha, hashes):
+    # Сначала проверяем каждое имя. Не хэшируем повторно inode после удаления другой
+    # проверенной ссылки: unlink меняет ctime у всех hardlink, а не содержимое.
+    ready, verified_ctime = set(), {}
+    if not stage.area.win:
+        for rel, identity, _ in committed:
+            if _asset_identity(stage, rel, sha, hashes, verified_ctime=verified_ctime) == identity:
+                ready.add(rel)
+    for rel, identity, scope in committed:
         try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            if os.path.normcase(src) != os.path.normcase(dst):
-                if os.path.exists(dst):
-                    try:
-                        os.link(dst, dst + ".keep")
-                        os.replace(src, dst)
-                        os.remove(dst + ".keep")
-                    except OSError:
-                        shutil.copy2(src, dst)
-                else:
-                    os.replace(src, dst)
-        except OSError:
-            continue
-        ent = dict(first_ent)
-        ent.update(stored="shared", owner_page=None, shared=True, sha256=sha, name=name)
-        root_man.setdefault("assets", {})[name] = ent
-        moved += 1
-        for page_dir, old_name, old_ent in rows:
-            page_dir_abs = os.path.join(root, page_dir)
-            old = os.path.join(page_dir_abs, ASSET_DIR, old_name)
-            if os.path.normcase(old) != os.path.normcase(dst) and os.path.exists(old):
+            path = stage.target(rel)
+            if stage.area.win and _asset_identity(stage, rel, sha, hashes, verified_ctime=verified_ctime) == identity:
+                ready.add(rel)
+            if rel in ready:
                 try:
-                    os.remove(old)
-                except OSError:
+                    stage.area.unlink(path, expected=identity, verified_ctime=verified_ctime)
+                except FileNotFoundError:
                     pass
-            man = manifests[page_dir]
-            page_ent = dict(old_ent)
-            page_ent.update(stored="shared", owner_page=None, shared=True,
-                            sha256=sha, name=name)
-            man.setdefault("assets", {}).pop(old_name, None)
-            man["assets"][name] = page_ent
-            link = os.path.relpath(os.path.join(root, ASSET_DIR),
-                                   os.path.abspath(page_dir_abs)).replace(os.sep, "/")
-            idx = os.path.join(page_dir_abs, "index.md")
-            try:
-                text = open(idx, encoding="utf-8").read()
-            except OSError:
-                continue
-            new = text.replace(f"]({ASSET_DIR}/{old_name})", f"]({link}/{name})")
-            if new != text:
-                head, _state = file_head(idx)
-                title = head_scalar(head or "", "title") or ""
-                body = body_of(new)
-                prefix = f"# {title}\n\n"
-                if title and body.startswith(prefix):
-                    body = body[len(prefix):]
-                body = body.split("\n\n## Вложения", 1)[0]
-                digest = content_hash(body, man.get("assets") or {})
-                # шапка не меняется, кроме content_sha256: заменяем только эту строку
-                new = re.sub(r"(?m)^content_sha256: .*$",
-                             f"content_sha256: {digest}", new, count=1)
-                _atomic_write(root, f"{page_dir}/index.md", new)
-            save_manifest(root, page_dir, man)
-    if moved:
-        os.makedirs(os.path.join(root, ASSET_DIR), exist_ok=True)
-        save_manifest(root, "", root_man)
-    return moved
+            stage.usage.record(path, scope)
+        except _MovedPublicationDirectory:
+            raise
+        except _UnsafePublicationPath:
+            continue  # Подменённый родитель не трогаем и не вычитаем из бюджета.
+
+
+def _share_group(run, root_man, rows, url, sha, page_scopes, manifests, all_seeds):
+    asset_scopes = set().union(*(page_scopes[d] for d, _, _ in rows))
+    hashes, committed = {}, []
+    with run.stage(all_seeds | asset_scopes) as stage:
+        local = list(_shared_locals(stage, rows, sha, hashes))
+        if not local:
+            return False
+        _, first_name, first_ent, src, identity = local[0]
+        name, already = _shared_name(stage, root_man, first_name, url, sha, hashes)
+        valid = [row for row in local if row[1] == name or name not in manifests[row[0]]["assets"]]
+        if not name or not valid:
+            return False
+        shared = dict(first_ent, stored="shared", owner_page=None, shared=True, name=name)
+        moves, scopes = _stage_shared_root(stage, run, root_man, shared, already, src, identity,
+                                          asset_scopes, all_seeds, hashes)
+        _commit_shared_ref(stage, valid[0], shared, page_scopes, manifests, moves, scopes, committed)
+        for rel, scope in scopes.items():
+            run.disk.record(stage.target(rel), scope)
+    for row in valid[1:]:
+        with run.stage(page_scopes[row[0]]) as stage:
+            _commit_shared_ref(stage, row, shared, page_scopes, manifests, (), {}, committed)
+    _remove_shared_locals(stage, committed, sha, hashes)
+    return True
+
+
+def _commit_shared_ref(stage, row, shared, page_scopes, manifests, moves, scopes, committed):
+    folder, old, _, rel, identity = row
+    name = shared["name"]
+    manifest = manifests[folder]
+    manifest["assets"].pop(old)
+    manifest["assets"][name] = dict(shared)
+    scope = page_scopes[folder]
+    _publish_shared_page(stage, folder, manifest, old, name, scope, moves, scopes)
+    committed.append((rel, identity, scope))
+
+
+def share_assets(root, run):
+    """Одна группа и одно тело страницы в подготовке. Первая ссылка коммитится с целью."""
+    all_seeds = run.disk_limits.keys() - {None}
+    owners, manifests, page_scopes = _shared_candidates(root, all_seeds, run.page_seeds)
+    root_man = _read_shared_manifest(run.area)
+    return sum(_share_group(run, root_man, rows, url, sha, page_scopes, manifests, all_seeds)
+               for (url, sha), rows in sorted(owners.items()) if len({d for d, _, _ in rows}) >= 2)
+
+
+def _prune_file_snapshot(area, path, fd):
+    if not area.win:
+        return _file_identity(os.fstat(fd))
+    identity = _file_identity(_physical_lstat(path))
+    if not area.win.fd_matches(fd, identity[:2]):
+        raise _UnsafePublicationPath(f"файл изменился при классификации prune: {path}")
+    return identity
+
+
+def _prune_identity(area, path):
+    if not path.endswith('.md'):
+        return None
+    with area.read(path, errors='ignore') as stream:
+        fd = stream.fileno()
+        before = _prune_file_snapshot(area, path, fd)
+        if not is_promoted_document(path, stream=stream):
+            return None
+        if not before[1] or before != _prune_file_snapshot(area, path, fd):
+            raise _UnsafePublicationPath(f"файл изменился при классификации prune: {path}")
+        return before
 
 
 def _prune_site(mirror, run, apply: bool) -> int:
@@ -2844,8 +4570,19 @@ def _prune_site(mirror, run, apply: bool) -> int:
         if name.endswith(".md"):
             known.add(name)
     extra = mirror.extra_files(known)
-    foreign = [r for r in extra if r not in unaccounted
-               and not is_promoted_document(os.path.join(mirror.out, r))]
+    foreign, identities = [], {}
+    for rel in extra:
+        if rel in unaccounted:
+            continue
+        if apply:
+            path = _publication_path(mirror.out, rel)
+            identity = _prune_identity(run.area, path)
+            if identity is not None:
+                identities[path] = identity
+                continue
+        elif is_promoted_document(os.path.join(mirror.out, rel)):
+            continue
+        foreign.append(rel)
     if foreign or unaccounted:
         print("\n⚠️  FOREIGN/неучтённые файлы — --prune их не трогает:")
         for rel in sorted(foreign + unaccounted)[:50]:
@@ -2860,7 +4597,14 @@ def _prune_site(mirror, run, apply: bool) -> int:
     if not apply:
         print(f"\n(dry-run) будет удалено файлов: {len(extra)}")
         return 0
-    gone = mirror.prune(extra, keep)
+
+    def unlink_classified(path):
+        deleted = run.area.prune_file(path, identities[path]) if path in identities else False
+        if deleted is False:
+            raise _UnsafePublicationPath(f"изменился классифицированный файл prune: {path}")
+        return deleted
+
+    gone = mirror.prune(extra, keep, unlink=unlink_classified)
     print(f"\nУдалено файлов снятых ссылок: {gone} (карточками занято: {len(cited)})")
     return 0
 
@@ -2883,17 +4627,41 @@ def _run_impl(a) -> int:
         print("web_export: proxy-refused — в окружении есть прокси, а `allow_proxy` не включён; "
               "разрешить: `allow_proxy: true` (или --allow-proxy)")
         return 2
+    area = None
+    try:
+        if a.apply:
+            area = _PublicationArea(a.out)
+            if not _VERIFY:
+                for path in (LOCK_FILE, QUERY_KEY, PAGE_CACHE, SEEDS_CACHE,
+                             os.path.join(STATE_DIR, "trusted-hosts.json"),
+                             os.path.join(STATE_DIR, "web_cursor.json")):
+                    area.preflight(os.path.abspath(path))
+            a.out = area.out
+    except (OSError, ValueError) as exc:
+        print(f"web_export: staging и цель не поддерживают атомарную замену: {exc}")
+        return 2
     global ALLOW_PRIVATE
     ALLOW_PRIVATE = list(opt["allow_private"])
     old_proxies = getattr(_common, "EGRESS_PROXIES", None)
     if not opt["allow_proxy"]:
         _common.EGRESS_PROXIES = {}
     lock = Lock()
-    if a.apply and not _VERIFY and not lock.acquire():
-        print(f"web_export: lock — другой прогон держит {LOCK_FILE}")
-        return 2
+    if area:
+        lock.area = area
+    primary_rc = 0
     try:
-        key = load_query_key(create=bool(a.apply and not _VERIFY))
+        if a.apply and not _VERIFY and not lock.acquire():
+            print(f"web_export: lock — другой прогон держит {LOCK_FILE}")
+            primary_rc = 2
+            return primary_rc
+        if area:
+            area.admit()
+            _read_shared_manifest(area)
+        else:
+            blocked = web_recovery_path(a.out)
+            if blocked:
+                raise _UnsafePublicationPath(f"{WEB_RECOVERY_REQUIRED}: {blocked}")
+        key = load_query_key(create=bool(a.apply and not _VERIFY), area=area if not _VERIFY else None)
         seeds = load_seeds()
         env = read_env()
         token = env.get("WEB_PERSONAL_TOKEN", "") or env.get("WEB_PAT", "")
@@ -2902,13 +4670,30 @@ def _run_impl(a) -> int:
         if token and not hosts:
             hosts = trusted_hosts("WEB")
         mirror = SiteMirror(a.out)
-        run = TreeRun(a, opt, mirror, key, seeds, token, env, hosts, learn)
+        run = TreeRun(a, opt, mirror, key, seeds, token, env, hosts, learn, area=area)
         if _VERIFY:
             opt["run"]["max_pages"] = 25
             opt["run"]["max_assets"] = min(opt["run"]["max_assets"] or 5000, 5000)
         rc = run.run()
-        if run.learn and run.tried:
-            stored = remember_hosts("WEB", run.answered) if run.answered else None
+        if rc == 130:
+            primary_rc = 130
+            if a.apply and not _VERIFY and not run.publication_failed:
+                try:
+                    saved = save_cursor((load_cursor() + run.attempted) % len(opt["pages"]),
+                                        interrupted=True, area=area)
+                except (OSError, KeyboardInterrupt):
+                    saved = False
+                if not saved:
+                    print("web_export: не удалось сохранить курсор прерванного прогона")
+            print("web_export: прервано (SIGINT)")
+            return 130
+        if rc == 2 or run.publication_failed:
+            primary_rc = 2
+            return primary_rc
+        postprocess = a.apply and not _VERIFY and rc == 0 and not run.stop
+        if not _VERIFY and run.learn and run.tried:
+            write = (lambda path: _local_state_write(path, area=area)) if area and area.win else None
+            stored = remember_hosts("WEB", run.answered, write=write) if run.answered else None
             print(bind_report(run.tried, run.answered, stored,
                               trusted_hosts("WEB") if stored is False else ()))
         mirror.rows = []
@@ -2917,35 +4702,47 @@ def _run_impl(a) -> int:
             t = (run.tree or {}).get(rec.get("id") or "")
             rec["rel"] = t.get("rel", "—") if t else "—"
             mirror.rows.append(rec)
-        if a.apply and not _VERIFY:
-            shared = share_assets(mirror.out)
-            if shared:
-                print(f"\nОбщих вложений в корневом _files: {shared}")
+        if postprocess:
+            try:
+                shared = share_assets(mirror.out, run)
+                if shared:
+                    print(f"\nОбщих вложений в корневом _files: {shared}")
+                converted = convert_documents(mirror.out, True,
+                                              opt["run"].get("max_convert_files", 500),
+                                              opt["run"].get("max_convert_minutes", 30),
+                                              store=run.write_artifact)
+                if converted:
+                    print(f"\nДокументов переведено в текст: {converted}")
+                lifted = promote_documents(mirror.out, True, store=run.write_artifact)
+                if lifted:
+                    print(f"\nРасшифровок документов поднято в источники: {lifted}")
+            except _DiskLimit as exc:
+                run.stop = run.stop or exc.reason
+                print(f"\n⏹ Stop: {exc.reason}")
         if PATH_LOST:
             print("\n" + loss_summary(PATH_LOST, "файлов зеркала"))
         if a.apply and not _VERIFY:
-            _write_journal(mirror, run.stop if run.stop else "",
-                           run.next_seed if not run.seed_cycle_complete else "",
-                           run.files_total)
+            try:
+                _write_journal(mirror, run, run.stop,
+                               run.next_seed if not run.seed_cycle_complete else "", run.files_total)
+            except _DiskLimit as exc:
+                if not run.stop:
+                    run.stop = exc.reason
+                    print(f"\n⏹ Stop: {run.stop}")
+                print("web_export: прежний журнал сохранён: новая версия не помещается в бюджет")
             merged = dict(run.old_cache.get("pages") or {})
             merged.update(run.cache.get("pages") or {})
             run.cache["pages"] = merged
             run.cache["seeds"] = dict(seeds)
-            save_cache(run.cache)
-            save_seeds(seeds)
+            save_cache(run.cache, area=area)
+            save_seeds(seeds, area=area)
             save_cursor(0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
-                                                           % max(1, len(opt["pages"]))))
-        if a.apply and not _VERIFY:
-            converted = convert_documents(mirror.out, True,
-                                          opt["run"].get("max_convert_files", 500),
-                                          opt["run"].get("max_convert_minutes", 30))
-            if converted:
-                print(f"\nДокументов переведено в текст: {converted}")
-            lifted = promote_documents(mirror.out, True)
-            if lifted:
-                print(f"\nРасшифровок документов поднято в источники: {lifted}")
+                                                           % max(1, len(opt["pages"]))), area=area)
         if a.prune and not _VERIFY:
-            if PATH_LOST:
+            # A recovery run never reclassifies the just-restored entry for deletion.
+            if area and area.prune_recovered:
+                print("\n--prune не выполняется в прогоне восстановления карантина")
+            elif PATH_LOST:
                 print(f"\nНе убираю: страниц не записано из-за длины пути ({len(PATH_LOST)})")
             elif not run.seed_cycle_complete and run.stop:
                 print("\n--prune не выполняется: цикл seed не завершён (Stop)")
@@ -2963,10 +4760,33 @@ def _run_impl(a) -> int:
         _RUN_STATS["pages"] = run.rows and len(run.rows)
         _RUN_STATS["attachments"] = run.files_total
         return 0 if rc == 0 or run.stop else rc
+    except KeyboardInterrupt:
+        print("web_export: прервано (SIGINT)")
+        primary_rc = 130
+        return primary_rc
+    except OSError as exc:
+        if _disk_full(exc):
+            print("web_export: ENOSPC — недостаточно места на диске")
+        elif exc.errno == errno.EXDEV or isinstance(exc, (_UnsafePublicationPath, WinFSError)):
+            print(f"web_export: staging и цель не поддерживают атомарную замену: {exc}")
+        else:
+            print(f"web_export: публикация не завершена: {exc}")
+        primary_rc = 2
+        return primary_rc
     finally:
-        if not opt["allow_proxy"]:
-            _common.EGRESS_PROXIES = old_proxies
-        lock.release()
+        active_error = sys.exc_info()[0] is not None
+        try:
+            try:
+                if area:
+                    area.close()
+            finally:
+                if not opt["allow_proxy"]:
+                    _common.EGRESS_PROXIES = old_proxies
+                lock.release()
+        except (OSError, KeyboardInterrupt) as exc:
+            print(f"web_export: очистка прогона не завершена: {exc}")
+            if not primary_rc and not active_error:
+                return 130 if isinstance(exc, KeyboardInterrupt) else 2
 
 def _legacy_head(path):
     head, state = file_head(path)
@@ -3149,6 +4969,10 @@ def _rollback_layout(a) -> int:
 
 def diagnose_tree(a) -> int:
     """Read-only дерево: страницы, вложения, сироты; без summary/limit."""
+    blocked = web_recovery_path(a.out)
+    if blocked:
+        print(f"web_export: {WEB_RECOVERY_REQUIRED}: {blocked}")
+        return 2
     mirror = SiteMirror(a.out)
     tree = mirror.load_tree()
     print(f"# Дерево {a.out}\n")
@@ -3156,6 +4980,8 @@ def diagnose_tree(a) -> int:
         print(f"{rec.get('rel')}  id={pid[:16]}…  status={rec.get('status')}  "
               f"parent={rec.get('parent') or '-'}  trusted={rec.get('trusted')}")
         d = rec.get("dir", "")
+        if rec.get("status") == "incomplete":
+            continue
         man = load_manifest(a.out, d)
         for name, ent in sorted(man.get("assets", {}).items()):
             print(f"   {ASSET_DIR}/{name}  {ent.get('stored')}  {ent.get('bytes')}б")
@@ -3204,10 +5030,19 @@ def main() -> int:
     if a.diagnose_tree:
         return diagnose_tree(a)
     if a.verify:
+        class VerifyFailed(Exception):
+            pass
+
+        def verify_once(out):
+            rc = run(argparse.Namespace(out=out, apply=True, prune=False))
+            if rc:
+                raise VerifyFailed(rc)
+
         _VERIFY = True
         try:
-            return verify(lambda out: run(argparse.Namespace(out=out, apply=True,
-                                                             prune=False)))
+            return verify(verify_once)
+        except VerifyFailed as exc:
+            return exc.args[0]
         finally:
             _VERIFY = False
     return run(a)
@@ -3226,24 +5061,32 @@ def _ext_for_type(ctype):
     return table.get(ctype, "")
 
 
-def load_cursor():
+def _cursor_state():
     try:
         with open(os.path.join(STATE_DIR, "web_cursor.json"), encoding="utf-8") as f:
             data = json.load(f)
-        return max(0, int(data.get("next_seed", 0)))
-    except (OSError, ValueError, TypeError):
-        return 0
+        return max(0, int(data.get("next_seed", 0))), data.get("interrupted") is True
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0, False
 
 
-def save_cursor(idx):
+def load_cursor():
+    return _cursor_state()[0]
+
+
+def save_cursor(idx, *, interrupted=False, area=None):
     try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        tmp = os.path.join(STATE_DIR, "web_cursor.json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"next_seed": int(idx)}, f)
-        os.replace(tmp, os.path.join(STATE_DIR, "web_cursor.json"))
-    except OSError:
-        pass
+        with _local_state_write(os.path.join(STATE_DIR, "web_cursor.json"), area=area) as f:
+            data = {"next_seed": int(idx)}
+            if interrupted:
+                data["interrupted"] = True
+            json.dump(data, f)
+        return True
+    except OSError as exc:
+        if not interrupted:
+            _local_state_error(exc, area)
+        return False
+
 
 if __name__ == "__main__":
     from sources_core import run_main
