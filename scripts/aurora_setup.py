@@ -1073,7 +1073,6 @@ def _web_span(lines: list):
 def _rewrite_web_row(row_lines: list, key: bytes | None, add_hashes: bool,
                      hash_hints: dict | None = None) -> list:
     """Одна запись страницы: URL редактируется, `seed_query_sha256` при query дописывается."""
-    text = "".join(row_lines)
     url = ""
     qhash = ""
     for line in row_lines:
@@ -1582,7 +1581,7 @@ def run_answers(target: Path, answers: dict) -> int:
                                                and urlsplit(url).query) else ""
             if not qhash and isinstance(item, dict):
                 qhash = str(item.get("seed_query_sha256") or "").strip()
-            def same_url(i):
+            def same_url(i, redacted=redacted):
                 return i not in used and old_rows[i].get("url") == redacted
 
             # Сначала ищем запись с тем же хешем: у двух seed с одним путём
