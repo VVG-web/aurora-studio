@@ -29,8 +29,8 @@ import sys
 import tempfile
 import time
 
-from aurora_common import (allow_cleartext, cleartext_secret_problem, head_scalar, real_inside, root_link_escapes,
-                           EgressRefused, is_loopback_host, safe_urlopen, same_origin,
+from aurora_common import (WEB_PRUNE_QUARANTINE, allow_cleartext, cleartext_secret_problem,
+                           head_scalar, real_inside, root_link_escapes, EgressRefused, is_loopback_host, safe_urlopen, same_origin,
                            split_frontmatter, url_origin, yaml_scalar, yaml_word)
 import unicodedata
 import urllib.parse
@@ -789,6 +789,7 @@ class Mirror:
     count_label = ""     # что считаем: Pages, Issues…
     columns: tuple = ()  # колонки таблицы состояния
     flat = False         # плоское зеркало (файл на запись) или дерево
+    private_dir_prefixes: tuple = ()
 
     def __init__(self, out: str):
         self.out = out.rstrip("/")
@@ -843,7 +844,9 @@ class Mirror:
             pairs = [(f, f) for f in names]
         else:
             pairs = []
-            for dirpath, _, files in os.walk(self.out):
+            for dirpath, dirs, files in os.walk(self.out):
+                if self.private_dir_prefixes:
+                    dirs[:] = [d for d in dirs if not d.startswith(self.private_dir_prefixes)]
                 for f in files:
                     rel = os.path.relpath(os.path.join(dirpath, f), self.out).replace("\\", "/")
                     pairs.append((f, rel))
@@ -1016,6 +1019,7 @@ class SiteMirror(Mirror):
     count_label = "Pages"
     columns = ("#", "ID", "URL", "Query", "Trusted", "Depth", "Parent", "Local Path", "Status")
     flat = False
+    private_dir_prefixes = (WEB_PRUNE_QUARANTINE,)
 
     def __init__(self, out: str):
         super().__init__(out)
