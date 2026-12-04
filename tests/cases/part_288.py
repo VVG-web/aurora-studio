@@ -3568,6 +3568,70 @@ def test_web_fuses_deadline_unknown_apply_report_matrix(tmp):
 
 
 @test
+def test_web_fuses_deadline_redirected_asset_distinguishes_robots_denial_from_failure(tmp):
+    W = _w()
+    mode = "old"
+    first_label, candidate_label = "Прежний комплект", "Новый комплект"
+
+    def target(handler):
+        if handler.path == "/robots.txt":
+            if mode == "unavailable":
+                _deadline_reply(handler, 503)
+            else:
+                rule = b"Disallow: /target.jpg" if mode == "deny" else b"Allow: /"
+                _deadline_reply(handler, 200, b"User-agent: *\n" + rule + b"\n")
+        else:
+            _deadline_reply(handler, 404 if mode == "404" else 200, b"candidate-asset")
+
+    def source(handler):
+        if handler.path == "/robots.txt":
+            _deadline_reply(handler, 404)
+        elif handler.path == "/seed":
+            markup = (_page_links("/old.jpg", text=first_label) if mode == "old" else
+                      _html("Кандидат", f'<p>{candidate_label}</p><img src="/new.jpg?private-query=fixture">'))
+            _deadline_reply(handler, 200, markup)
+        elif handler.path == "/old.jpg":
+            _deadline_reply(handler, 200, b"old-asset")
+        else:
+            _deadline_reply(handler, 302, location=other + "/target.jpg?redirect-secret=fixture")
+
+    with _deadline_server(target) as (other, target_requests), _deadline_server(source) as (origin, requests):
+        for case in ("unavailable", "404", "deny"):
+            project = tmp / case
+            project.mkdir()
+            config = _cfg(0, 0, url=origin + "/seed", domain="any", extra="  allow_private: [127.0.0.1]\n")
+            mode = "old"
+            assert _deadline_main(project, origin, "--apply", config=config)[0] == 0
+            out = project / "Sources/Web"
+            folder = _indexes(out)[0].parent
+            before = _bundle(folder)
+            assert any(v == b"old-asset" for v in before.values())
+            mode = case
+            requests.clear()
+            target_requests.clear()
+            rc, stdout = _deadline_main(project, origin, "--apply", "--force", config=config)
+            assert requests == ["/robots.txt", "/seed", "/new.jpg?private-query=fixture"]
+            expected_tail = ["/target.jpg?redirect-secret=fixture"] if case == "404" else []
+            assert target_requests == ["/robots.txt", *expected_tail]
+            assert not (project / W.LOCK_FILE).exists() and not list(out.rglob("*.part"))
+            if case == "deny":
+                assert rc == 0 and candidate_label in (folder / "index.md").read_text(), stdout
+                assert not json.loads((folder / "_files/manifest.json").read_text())["assets"]
+                report = (out / "update_log.md").read_text()
+                assert "вложение пропущено" in report and origin + "/new.jpg" in report, report
+                assert "private-query" not in report and "redirect-secret" not in report
+            else:
+                assert rc == 1 and _bundle(folder) == before, (case, rc, stdout)
+                assert ("robots-unavailable" if case == "unavailable" else "404") in stdout
+                mode = "allow"
+                rc, stdout = _deadline_main(project, origin, "--apply", "--force", config=config)
+                assert rc == 0 and candidate_label in (folder / "index.md").read_text(), stdout
+                current = json.loads((folder / "_files/manifest.json").read_text())["assets"]
+                name, = current
+                assert (folder / "_files" / name).read_bytes() == b"candidate-asset"
+
+
+@test
 def test_web_fuses_deadline_late_attachment_preserves_bundle(tmp):
     W = _w()
     clock = [0.0]
