@@ -312,6 +312,9 @@ def _attempt(req, timeout: int, limit: int, meta: dict | None,
         return b"", "", f"HTTP {e.code}", _timed_info(info, started)
     except (Stop, _UnknownResponse, _NetworkDeadline):
         raise
+    except _RobotsUnavailable:
+        info.update(status="unavailable", reason="robots_unavailable")
+        return b"", "", "robots-unavailable", _timed_info(info, started)
     except _common.EgressRefused as e:
         info.update(status="error", reason="egress_refused")
         return b"", "", f"запрещено границами коннектора: {e}", _timed_info(info, started)
@@ -858,6 +861,10 @@ def robots_allows(groups: dict, path: str):
     return (True if best is None else best[1]), float(chosen.get("delay") or 0)
 
 
+class _RobotsUnavailable(Exception):
+    """Rules could not be established; not a confirmed policy denial."""
+
+
 class Robots:
     """Кэш robots на прогон: origin → (правила, загружено по `_now`)."""
 
@@ -865,7 +872,7 @@ class Robots:
         self.cache = OrderedDict()
         self.rules = 0
 
-    def fetch(self, origin, fetch_fn, policy, profile) -> dict:
+    def fetch(self, origin, fetch_fn, policy, profile) -> dict | None:
         deny = {"*": {"rules": [(False, "/")], "delay": 0.0}}
         hit = self.cache.get(origin)
         if (hit and _now() - hit[1] < ROBOTS_TTL and hit[3] == profile
@@ -879,7 +886,7 @@ class Robots:
         elif err not in ("HTTP 404", "HTTP 410"):
             if err:
                 print(f"     ! robots {origin} — {err}")
-                return deny
+                return None
             try:
                 body = data.decode("utf-8-sig")
             except UnicodeError:
@@ -889,12 +896,12 @@ class Robots:
                     or (ctype and not ctype.startswith("text/")) or "\x00" in body
                     or body.lstrip().startswith("<")):
                 print(f"     ! robots {origin} — ошибка сетевого ответа (не текст robots)")
-                return deny
+                return None
             groups = parse_robots(body)
         count = sum(len(g["rules"]) for g in groups.values())
         if count > 1000:
             print(f"     ! robots {origin} — превышен предел правил")
-            return deny
+            return None
         operation.check()
         old = self.cache.pop(origin, None)
         self.rules += count - (old[4] if old else 0)
@@ -903,13 +910,17 @@ class Robots:
             self.rules -= self.cache.popitem(last=False)[1][4]
         return groups
 
-    def check(self, url, fetch_fn, policy, profile) -> tuple:
+    def check(self, url, fetch_fn, policy, profile, *, require_rules=False) -> tuple:
         """(allow, delay) для URL; origin берётся из него."""
         o = url_origin(url)
         if not o:
             return False, 0.0
         origin = origin_text(o)
         groups = self.fetch(origin, fetch_fn, policy, profile)
+        if groups is None:
+            if require_rules:
+                raise _RobotsUnavailable
+            return False, 0.0
         sp = urllib.parse.urlsplit(url)
         path = (sp.path or "/") + (("?" + sp.query) if sp.query else "")
         return robots_allows(groups, path)
@@ -2935,6 +2946,8 @@ def tree_usage(root: str) -> int:
 
 
 def _status_for_error(err: str) -> str:
+    if err == "robots-unavailable":
+        return "robots-redirect"
     if err.endswith((": robots-redirect", ": robots-crawl-delay")):
         return err.rsplit(": ", 1)[1]
     if err.startswith("HTTP 401") or err.startswith("HTTP 403"):
@@ -3023,6 +3036,7 @@ class TreeRun:
         self.old_cache = load_cache()
         self.robots = Robots()
         self.rows = []
+        self.skipped_assets = []
         self.tree = {}
         self.asset_seen = {}
         self.asset_index = {}
@@ -3063,7 +3077,7 @@ class TreeRun:
                                    meta=meta, resolve=self._resolve, context=operation)
         return data, error, operation, meta
 
-    def _robots_check(self, url, parent=None):
+    def _robots_check(self, url, parent=None, *, require_rules=False):
         if parent is not None:
             parent.check()
         else:
@@ -3071,11 +3085,13 @@ class TreeRun:
         profile = (tuple(self.opt["allow_private"]), self.opt["allow_proxy"])
         try:
             return self.robots.check(url, lambda target: self._robots_fetch(target, parent),
-                                     self.policy, profile)
+                                     self.policy, profile, require_rules=require_rules)
         except _NetworkDeadline as exc:
             if str(exc) != "robots-timeout":
                 raise
             print(f"     ! robots {origin_text(url_origin(url))} — robots-timeout")
+            if require_rules:
+                raise _RobotsUnavailable from None
             return False, 0
 
     @staticmethod
@@ -3085,14 +3101,16 @@ class TreeRun:
 
     def _redirect_robots(self, url, operation):
         try:
-            allow, delay = self._robots_check(url, operation)
+            allow, delay = self._robots_check(url, operation, require_rules=True)
         except (_UnknownResponse, KeyboardInterrupt) as exc:
             exc.redirect = True
             raise
         if not allow:
             raise _common.EgressRefused("robots-redirect")
-        if not self._crawl_allowed(operation, delay):
+        if delay > MAX_CRAWL_DELAY:
             raise _common.EgressRefused("robots-crawl-delay")
+        if not operation.pause(delay):
+            raise _RobotsUnavailable
 
     def _status(self, rec):
         self.rows.append(rec)
@@ -3534,6 +3552,7 @@ class TreeRun:
             print(f"  ✗ {rec['url']} — {why}")
             return False
         self.page_seeds[page_dir] = seed
+        self.skipped_assets.extend(rec2.pop("_skipped_assets", ()))
         rec.update(rec2)
         rec["_assets"] = sorted(saved_entries)
         self.tree[rec["id"]] = {"id": rec["id"], "dir": page_dir, "rel": idx_rel,
@@ -3588,7 +3607,7 @@ class TreeRun:
         manifest = load_manifest(stage.root, folder)
         previous = manifest["assets"]
         manifest.update(assets={}, version=2, shared=False)
-        saved_urls, saved_entries = {}, {}
+        saved_urls, saved_entries, skipped = {}, {}, []
         asset_rec = dict(rec, _stage=stage, _previous=previous)
         for src, label in assets if self.opt["assets"] else ():
             try:
@@ -3601,7 +3620,10 @@ class TreeRun:
             if name:
                 saved_urls[src], saved_entries[name] = name, ent
             elif error:
-                print(f"     ! вложение {redact_url(src)} — {error[:70]}")
+                red = redact_url(src)
+                print(f"     ! вложение {red} — {error[:70]}")
+                if red:
+                    skipped.append(urllib.parse.quote(red, safe=":/%@!$&'()*+,;=-._~[]"))
         body2 = redact_markdown(local_links(body, rec["url"], saved_urls))
         rec2 = dict(rec, status="complete", content_sha256=content_hash(body2, saved_entries))
         final = page_text(rec2, body2, sorted(saved_entries))
@@ -3616,6 +3638,7 @@ class TreeRun:
         for name, ent in saved_entries.items():
             self.asset_seen[ent["url"]] = {"name": name, "dir": folder,
                                            "page": rec["id"], "entry": dict(ent)}
+        rec2["_skipped_assets"] = skipped
         return rec2, saved_entries
 
     @staticmethod
@@ -3654,7 +3677,9 @@ class TreeRun:
                 return name, ent, ""
             raise _AssetDownloadError("прежняя копия вложения недоступна")
         try:
-            allow, delay = self._robots_check(url)
+            allow, delay = self._robots_check(url, require_rules=True)
+        except _RobotsUnavailable:
+            raise _AssetDownloadError(f"вложение {red} — robots-unavailable") from None
         except (_UnknownResponse, KeyboardInterrupt) as exc:
             if self.budget.unknown_response:
                 exc.asset_status = "robots"
@@ -3670,8 +3695,10 @@ class TreeRun:
                 return name, ent, ""
         self.budget.asset()
         operation = self._network(ASSET_TIMEOUT)
-        if not self._crawl_allowed(operation, delay):
+        if delay > MAX_CRAWL_DELAY:
             return "", {}, "robots-crawl-delay"
+        if not operation.pause(delay):
+            raise _AssetDownloadError(f"вложение {red} — robots-unavailable")
         operation.preflight()
         meta = {}
         try:
@@ -3682,10 +3709,8 @@ class TreeRun:
                 exc.asset_status = "robots-redirect"
             raise
         if err:
-            # Отказ политики (граница коннектора на редиректе вложения) — известный запрет
-            # навсегда: строка отчёта, страница публикуется без вложения, её дочерние
-            # ссылки обходятся. Всё остальное (404, обрыв, предел размера) — недокачанный
-            # комплект: прежняя публикация страницы должна уцелеть (`_AssetDownloadError`).
+            # Подтверждённый отказ политики разрешает пропуск. Ошибка загрузки
+            # robots, 404 вложения или обрыв не разрешают заменять прежний комплект.
             if meta.get("_reason") == "egress_refused":
                 return "", {}, err
             raise _AssetDownloadError(f"вложение {red} — {err}")
@@ -4817,6 +4842,7 @@ def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continu
     if attachments:
         extra.append(f"**Attachments:** {attachments}")
     extra.append(f"**Stop:** {stop or '-'}")
+    extra.extend(f"- вложение пропущено: <{url}>" for url in run.skipped_assets)
     if continuation:
         extra.extend(("**Continuation:** не подтверждено этим отчётом",
                       f"**Requests:** {run.budget.requests}",
