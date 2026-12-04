@@ -1328,6 +1328,10 @@ class _PublicationArea:
         self.prune_recovered = False
         self.prune_preserved = set()
         self.prune_metadata_bytes = None
+        self.prune_entries = []
+        self.prune_buckets = []
+        self.prune_disk = None
+        self.prune_limits = {}
         if os.path.lexists(self.base):
             self._require_private(self.base)
 
@@ -1411,7 +1415,7 @@ class _PublicationArea:
             if os.listdir(self.base):
                 raise _UnsafePublicationPath("требуется восстановление резерва")
         inventory = list(self._mirror_files())
-        if not self.win and os.path.lexists(self.quarantine):
+        if not self.win:
             try:
                 inventory.extend(self._quarantined_files())
             except OSError as exc:
@@ -1797,26 +1801,55 @@ class _PublicationArea:
             bucket = parent
 
     def _quarantined_files(self):
+        if os.path.lexists(self.quarantine):
+            yield from self._prune_payload_files()
+        if os.path.lexists(self.prune_receipts):
+            with self._receipt_directory() as fd:
+                for name in os.listdir(fd):
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise _UnsafePublicationPath(f'неподтверждённое свидетельство карантина: {name}')
+                    yield os.path.join(self.prune_receipts, name), info
+
+    def _prune_payload_files(self):
         target = self._prune_target_directory()
         with self._private_quarantine_directory(self.quarantine):
             if not os.path.lexists(target):
                 return
             stack = [(target, self.out)]
-            visited = []
             while stack:
                 bucket, parent = stack.pop()
-                visited.append(bucket)
+                self.prune_buckets.append(bucket)
                 with self._private_quarantine_directory(bucket) as fd:
                     for name in os.listdir(fd):
                         path = os.path.join(bucket, name)
                         if self._is_prune_quarantine(name):
-                            yield from self._recover_prune_quarantine(parent, path, bucket, fd)
+                            self.prune_entries.append((parent, path, bucket))
+                            with self._private_quarantine_directory(path) as isolated:
+                                for entry in os.listdir(isolated):
+                                    info = os.stat(entry, dir_fd=isolated, follow_symlinks=False)
+                                    if not stat.S_ISREG(info.st_mode):
+                                        raise _UnsafePublicationPath(f'неподтверждённый файл карантина: {path}/{entry}')
+                                    yield os.path.join(path, entry), info
                         else:
                             stack.append((path, os.path.join(parent, name)))
-            for bucket in reversed(visited):
-                parent = os.path.dirname(bucket)
-                with self._private_quarantine_directory(parent) as fd:
-                    self._clean_prune_quarantine(bucket, parent, fd, keep_nonempty=True)
+
+    def recover_prune(self):
+        for parent, path, bucket in self.prune_entries:
+            with self._private_quarantine_directory(bucket) as fd:
+                self._recover_prune_quarantine(parent, path, bucket, fd)
+        for bucket in reversed(self.prune_buckets):
+            parent = os.path.dirname(bucket)
+            with self._private_quarantine_directory(parent) as fd:
+                self._clean_prune_quarantine(bucket, parent, fd, keep_nonempty=True)
+
+    def _record_prune_path(self, path, info):
+        if self.prune_disk is not None:
+            self.prune_disk.record(path, self.prune_limits.keys() - {None}, info)
+
+    def _forget_prune_path(self, path):
+        if self.prune_disk is not None:
+            self.prune_disk.forget(path)
 
     def _move_legacy_quarantine(self, parent, path):
         try:
@@ -1839,7 +1872,7 @@ class _PublicationArea:
     def _recover_prune_quarantine(self, parent, path, bucket, bucket_fd):
         try:
             with self._private_quarantine_directory(path) as isolated:
-                yield from self._recover_prune_entry(parent, path, bucket, bucket_fd, isolated)
+                self._recover_prune_entry(parent, path, bucket, bucket_fd, isolated)
         except OSError as exc:
             raise _UnsafePublicationPath(f"prune: {WEB_RECOVERY_REQUIRED}: {path}: {exc}") from exc
 
@@ -1887,21 +1920,20 @@ class _PublicationArea:
                 try:
                     with self.directory(parent) as fd:
                         self._require_prune_origin(parent, fd, stored, origin)
+                        saved = self._saved_prune_entry(parent, path, isolated, name, origin, legacy=legacy)
+                        if saved:
+                            self._require_prune_origin(parent, fd, stored, origin)
+                        else:
+                            self.prune_recovered = True
+                            self._restore_or_preserve_prune(parent, fd, name, path, isolated, rename, origin)
                 except FileNotFoundError as exc:
                     raise _UnsafePublicationPath(f'сменилась физическая цель карантина: {stored}') from exc
-            saved = self._saved_prune_entry(parent, path, isolated, name, origin, legacy=legacy)
-            if not saved:
-                self.prune_recovered = True
-                if origin is None:
+            else:
+                saved = self._saved_prune_entry(parent, path, isolated, name, origin, legacy=legacy)
+                if not saved:
                     raise _UnsafePublicationPath(f'не подтверждена физическая цель карантина: {stored}')
-                with self.directory(parent) as fd:
-                    saved = self._restore_or_preserve_prune(parent, fd, name, path, isolated, rename, origin)
         finally:
             _finish_prune_cleanup(clean_if_empty, path)
-        if saved:
-            yield from saved
-        else:
-            yield os.path.join(parent, name), info
 
     @contextmanager
     def _receipt_directory(self, *, create=False):
@@ -2008,12 +2040,16 @@ class _PublicationArea:
             return _read_prune_receipt(fd, key)
 
     def _reserve_prune_metadata(self, size):
-        # Recover before TreeRun builds its payload inventory. Metadata therefore
-        # has its own global private-state cap, including temporary atomic writes.
+        # The writer holds the run lock. Charge the temporary write alongside
+        # the existing receipt, against both the private cap and the disk limits.
         if self.prune_metadata_bytes is None:
             self.prune_metadata_bytes = sum(self._prune_metadata_sizes())
         if size > _PRUNE_RECORD_MAX or self.prune_metadata_bytes + size > _PRUNE_METADATA_MAX:
             raise _UnsafePublicationPath(f'prune: {WEB_RECOVERY_REQUIRED}; исчерпан бюджет метаданных карантина')
+        for scope, limit in self.prune_limits.items():
+            if limit and self.prune_disk.bytes.get(scope, 0) + size > limit * 1024**2:
+                budget = 'run' if scope is None else 'source'
+                raise _UnsafePublicationPath(f'prune: {WEB_RECOVERY_REQUIRED}; disk-budget ({budget}): свидетельство карантина')
         self.prune_metadata_bytes += size
 
     def _prune_metadata_sizes(self):
@@ -2056,12 +2092,16 @@ class _PublicationArea:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+                self._record_prune_path(os.path.join(directory, temp), os.fstat(stream.fileno()))
             self._posix_verify(directory, local)
             if replace or key == _PRUNE_ORIGIN:
                 os.rename(temp, key, src_dir_fd=local, dst_dir_fd=local)
             else:
                 _posix_rename_exclusive()(local, temp, local, key)
             os.fsync(local)
+            self._record_prune_path(os.path.join(directory, key),
+                                    os.stat(key, dir_fd=local, follow_symlinks=False))
+            self._forget_prune_path(os.path.join(directory, temp))
             self._release_prune_metadata(previous)
         except BaseException:
             self.prune_metadata_bytes = None  # The next reservation re-inventories any committed name.
@@ -2076,6 +2116,7 @@ class _PublicationArea:
         try:
             size = os.stat(temp, dir_fd=isolated, follow_symlinks=False).st_size if charged else 0
             os.unlink(temp, dir_fd=isolated)
+            self._forget_prune_path(os.path.join(private, temp))
             self._release_prune_metadata(size)
         except FileNotFoundError:
             pass
@@ -2089,8 +2130,12 @@ class _PublicationArea:
         return {'mirror': [mirror.st_dev, mirror.st_ino], 'parent': [info.st_dev, info.st_ino]}
 
     def _require_prune_origin(self, parent, fd, stored, origin):
-        if origin != self._prune_origin(parent, fd):
-            raise _UnsafePublicationPath(f'сменилась физическая цель карантина: {stored}')
+        try:
+            if origin == self._prune_origin(parent, fd):
+                return
+        except OSError as exc:
+            raise _UnsafePublicationPath(f'сменилась физическая цель карантина: {stored}') from exc
+        raise _UnsafePublicationPath(f'сменилась физическая цель карантина: {stored}')
 
     def _drop_empty_prune_origin(self, private, isolated):
         if os.listdir(isolated) == [_PRUNE_ORIGIN]:
@@ -2106,7 +2151,9 @@ class _PublicationArea:
         self._require_prune_origin(parent, fd, stored, origin)
         proof = self._local_prune_proof(key)
         if proof is not None:
-            return self._confirm_prune_receipt(private, isolated, name, key, proof, origin)
+            saved = self._confirm_prune_receipt(private, isolated, name, key, proof, origin)
+            self._require_prune_origin(parent, fd, stored, origin)
+            return saved
         self._posix_verify(private, isolated)
         _require_prune_parent_control(parent, fd)
         self._require_prune_origin(parent, fd, stored, origin)
@@ -2115,7 +2162,10 @@ class _PublicationArea:
         except FileExistsError:
             observed = _prune_receipt_snapshot(stored, isolated, name)
             proof = self._write_prune_proof(key, observed, origin)
-            return self._confirm_prune_receipt(private, isolated, name, key, proof, origin, observed=observed)
+            saved = self._confirm_prune_receipt(private, isolated, name, key, proof, origin, observed=observed)
+            self._require_prune_origin(parent, fd, stored, origin)
+            return saved
+        self._prune_moved(stored, os.path.join(parent, name), fd, name)
         return None
 
     def _prune_isolated(self, parent, fd, name, private, isolated, expected, rename):
@@ -2130,6 +2180,7 @@ class _PublicationArea:
         deleted = False
         try:
             rename(fd, name, isolated, name)
+            self._prune_moved(os.path.join(parent, name), os.path.join(private, name), isolated, name)
             opened = None
             try:
                 opened = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=isolated)
@@ -2137,6 +2188,7 @@ class _PublicationArea:
                 if stat.S_ISREG(info.st_mode) and _file_identity(info) == expected:
                     self._posix_verify(private, isolated)
                     os.unlink(name, dir_fd=isolated)
+                    self._forget_prune_path(os.path.join(private, name))
                     deleted = True
             finally:
                 if opened is not None:
@@ -2148,6 +2200,11 @@ class _PublicationArea:
         if saved:
             raise _UnsafePublicationPath(f'prune: {WEB_RECOVERY_REQUIRED}; сохранённый карантин: {saved[0][0]}')
         return deleted
+
+    def _prune_moved(self, source, target, fd, name):
+        if self.prune_disk is not None:
+            self._record_prune_path(target, os.stat(name, dir_fd=fd, follow_symlinks=False))
+            self._forget_prune_path(source)
 
     def _win_mkdir(self, path, parent, parent_fd, private):
         self._win_verify(parent, parent_fd)
@@ -2303,12 +2360,15 @@ class _DiskUsage:
             self.counts.pop(key, None)
         self.bytes[scope] = self.bytes.get(scope, 0) + size * (bool(after) - bool(before))
 
-    def record(self, path, seeds, info=None):
-        key = os.path.normcase(path)
-        before = self.paths.pop(key, None)
+    def forget(self, path):
+        before = self.paths.pop(os.path.normcase(path), None)
         if before:
             for scope in before[2]:
                 self._change(scope, *before[:2], -1)
+
+    def record(self, path, seeds, info=None):
+        key = os.path.normcase(path)
+        self.forget(path)
         if info is None:
             try:
                 info = os.lstat(path)
@@ -2845,7 +2905,9 @@ class TreeRun:
         for path, info in self.area.inventory:
             rel = os.path.relpath(path, root).replace(os.sep, "/")
             parts = rel.split("/")
-            if ASSET_DIR in parts[:-1]:
+            if parts[0] == '..':
+                scopes = all_seeds  # Private quarantine and receipts have no reliable seed attribution.
+            elif ASSET_DIR in parts[:-1]:
                 i = parts.index(ASSET_DIR)
                 seed = self.page_seeds.get("/".join(parts[:i])) if i else None
                 scopes = {seed} if seed else (
@@ -2857,6 +2919,13 @@ class TreeRun:
                 scopes = all_seeds  # Нераспознанные физические байты не бесплатны.
             self.disk.record(path, scopes, info)
         self.area.inventory.clear()
+
+    def admit_prune(self):
+        self.tree = dict(self.mirror.load_tree())
+        self._load_disk_usage(os.path.realpath(self.mirror.out))
+        self.area.prune_disk = self.disk
+        self.area.prune_limits = self.disk_limits
+        self.area.recover_prune()
 
     def stage(self, seeds):
         return _PageStage(self.area, self.disk,
@@ -2880,8 +2949,8 @@ class TreeRun:
         except OSError as e:
             print(f"web_export: зеркало {out} не создаётся: {e}")
             return 2
-        self.mirror.load_tree()
-        self.tree = dict(self.mirror._tree or {})
+        if not (self.area and self.area.prune_disk is self.disk):
+            self.tree = dict(self.mirror.load_tree())
         for d in [""] + _page_dirs(out):
             man = load_manifest(out, d)
             for name, ent in (man.get("assets") or {}).items():
@@ -2895,7 +2964,7 @@ class TreeRun:
             print(f"web_export: старое плоское зеркало ({len(old)} стр.); "
                   "перенос: `--migrate-layout --apply` (RFC §3.2, код 2)")
             return 2
-        if self.a.apply:
+        if self.a.apply and not (self.area and self.area.prune_disk is self.disk):
             self._load_disk_usage(os.path.realpath(out))
         pages = self.opt["pages"]
         if not pages:
@@ -4763,6 +4832,8 @@ def _run_impl(a) -> int:
             hosts = trusted_hosts("WEB")
         mirror = SiteMirror(a.out)
         run = TreeRun(a, opt, mirror, key, seeds, token, env, hosts, learn, area=area)
+        if area and not area.win:
+            run.admit_prune()
         if _VERIFY:
             opt["run"]["max_pages"] = 25
             opt["run"]["max_assets"] = min(opt["run"]["max_assets"] or 5000, 5000)
