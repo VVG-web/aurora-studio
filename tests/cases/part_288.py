@@ -14,6 +14,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -2097,6 +2098,120 @@ def _assert_prune_refuses_replaced_file(tmp):
         path.write_bytes(body)  # control: no swap means the classified file is pruned
         rc, _, text = _run(tmp, cfg, routes, argv=('--apply', '--prune'))
         assert rc == 0 and not path.exists() and original.read_bytes() == body, text
+
+
+@contextlib.contextmanager
+def _posix_prune_fixture(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX prune isolation fixture')
+    W = _w()
+    cfg, routes = _cfg(0, 0), {'https://site.example/': _page_links()}
+    rc, root, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    manifest = _indexes(root)[0].parent / '_files/manifest.json'
+    manifest.unlink()
+    manifest.parent.rmdir()
+    path = root / 'old-docs/promoted.md'
+    path.parent.mkdir()
+    path.write_bytes(b'---\nsource_kind: web-document\n---\noriginal bytes')
+    with patch.object(W.TreeRun, '_prepare_page', return_value=({'content_sha256': 'unchanged'}, {})):
+        yield path, lambda: _run(tmp, cfg, routes, argv=('--apply', '--prune'))
+
+
+@test
+def test_web_foreign_posix_prune_restores_swap_at_isolation(tmp):
+    W = _w()
+    with _posix_prune_fixture(tmp) as (path, apply):
+        rename = W._posix_rename_exclusive()
+        classified, backup, foreign = path.read_bytes(), tmp / 'original.md', b'foreign replacement'
+        calls = []
+
+        def swap(src_fd, src, dst_fd, dst):
+            calls.append((W._posix_fd_path(src_fd), W._posix_fd_path(dst_fd)))
+            if len(calls) == 1:
+                assert calls[0][0] == str(path.parent) and src == dst == path.name
+                path.rename(backup)
+                path.write_bytes(foreign)
+                calls.append(path.stat().st_ino)
+            rename(src_fd, src, dst_fd, dst)
+
+        with patch.object(W, '_posix_rename_exclusive', return_value=swap):
+            rc, _, text = apply()
+        assert rc == 2 and 'изменился классифицированный файл prune' in text, text
+        assert len(calls) == 3 and calls[2] == calls[0][::-1], calls
+        assert path.stat().st_ino == calls[1] and path.read_bytes() == foreign
+        assert backup.read_bytes() == classified and list(path.parent.iterdir()) == [path]
+        path.write_bytes(classified)
+        rc, _, text = apply()
+        assert rc == 0 and backup.read_bytes() == classified and not list(path.parent.iterdir()), text
+
+
+@test
+def test_web_foreign_posix_prune_never_overwrites_during_restore(tmp):
+    W = _w()
+    with _posix_prune_fixture(tmp) as (path, apply):
+        rename, classified = W._posix_rename_exclusive(), path.read_bytes()
+        backup = tmp / 'original.md'
+        isolated = []
+
+        def collide(src_fd, src, dst_fd, dst):
+            forward = W._posix_fd_path(src_fd) == str(path.parent)
+            if forward:
+                path.rename(backup)
+                path.write_bytes(b'foreign')
+            rename(src_fd, src, dst_fd, dst)
+            if forward:
+                isolated.append(Path(W._posix_fd_path(dst_fd)) / dst)
+                path.write_bytes(b'new occupant')
+
+        with patch.object(W, '_posix_rename_exclusive', return_value=collide):
+            rc, _, text = apply()
+        assert rc == 2 and 'не завершена очистка' in text, text
+        assert len(isolated) == 1 and str(isolated[0].parent) in text
+        assert isolated[0].read_bytes() == b'foreign' and path.read_bytes() == b'new occupant'
+        assert backup.read_bytes() == classified
+        rc, _, text = apply()
+        assert rc == 2 and 'требуется восстановление резерва' in text, text
+        assert isolated[0].read_bytes() == b'foreign' and path.read_bytes() == b'new occupant'
+
+
+@test
+def test_web_disk_posix_prune_sigint_restores_and_retries(tmp):
+    W = _w()
+    for window in ('mkdir', 'rename', 'restore'):
+        case = tmp / window
+        with _posix_prune_fixture(case) as (path, apply):
+            body, ino = path.read_bytes(), path.stat().st_ino
+            rename, mkdir = W._posix_rename_exclusive(), os.mkdir
+            hits = []
+
+            def interrupt_mkdir(name, *args, **kwargs):
+                mkdir(name, *args, **kwargs)
+                if window == 'mkdir' and os.fsdecode(name).startswith('.web-stage-prune-'):
+                    hits.append(window)
+                    signal.raise_signal(signal.SIGINT)
+
+            def interrupt_rename(src_fd, src, dst_fd, dst):
+                forward = W._posix_fd_path(src_fd) == str(path.parent)
+                rename(src_fd, src, dst_fd, dst)
+                if forward and window != 'mkdir':
+                    assert not path.exists() and os.stat(dst, dir_fd=dst_fd).st_ino == ino
+                    hits.append('rename')
+                    signal.raise_signal(signal.SIGINT)
+                if not forward and window == 'restore':
+                    assert path.stat().st_ino == ino
+                    hits.append('restore')
+                    signal.raise_signal(signal.SIGINT)
+
+            with patch.object(os, 'mkdir', interrupt_mkdir), \
+                    patch.object(W, '_posix_rename_exclusive', return_value=interrupt_rename):
+                rc, _, text = apply()
+            expected = ['rename', 'restore'] if window == 'restore' else [window]
+            assert rc == 130 and hits == expected, (window, hits, text)
+            assert path.read_bytes() == body and path.stat().st_ino == ino
+            assert list(path.parent.iterdir()) == [path], window
+            rc, _, text = apply()
+            assert rc == 0 and not list(path.parent.iterdir()), (window, text)
 
 
 @test

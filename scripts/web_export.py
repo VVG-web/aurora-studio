@@ -1086,12 +1086,13 @@ def _private_windows_sddl(text, sid):
                for owner in principals for ace in principals for flags in ("P", "PAI"))
 
 
-def _darwin_has_acl(path):
+def _darwin_has_acl(path, *, fd=None):
     import ctypes as C
 
     libc = C.CDLL(None, use_errno=True)
-    libc.acl_get_file.restype = C.c_void_p
-    acl = libc.acl_get_file(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED
+    get_acl = libc.acl_get_file if fd is None else libc.acl_get_fd_np
+    get_acl.restype = C.c_void_p
+    acl = get_acl(os.fsencode(path) if fd is None else fd, 0x100)  # ACL_TYPE_EXTENDED
     if not acl:
         err = C.get_errno()
         if err == errno.ENOENT:  # Darwin reports no extended ACL as ENOENT.
@@ -1109,11 +1110,11 @@ def _darwin_has_acl(path):
         libc.acl_free(C.c_void_p(acl))
 
 
-def _require_private_stage(path):
-    info = _physical_lstat(path)
+def _require_private_stage(path, *, fd=None):
+    info = _physical_lstat(path) if fd is None else os.fstat(fd)
     if stat.S_ISDIR(info.st_mode):
         if (info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700
-                and not (sys.platform == "darwin" and _darwin_has_acl(path))):
+                and not (sys.platform == "darwin" and _darwin_has_acl(path, fd=fd))):
             return
     raise _UnsafePublicationPath(f"каталог staging не приватный: {path}")
 
@@ -1150,6 +1151,47 @@ def _posix_case_alias(expected, actual):
                     or _local_volume(a) != _local_volume(b)):
                 return False
     return True
+
+
+@lru_cache(maxsize=1)
+def _posix_rename_exclusive():
+    """renameat with no-clobber semantics, including when restoring a FOREIGN entry."""
+    import ctypes as C
+
+    libc = C.CDLL(None, use_errno=True)
+    name, flag = ('renameatx_np', 4) if sys.platform == 'darwin' else ('renameat2', 1)
+    call = getattr(libc, name, None)
+    if call is None:
+        raise _UnsafePublicationPath(f"prune: {name} недоступен")
+    call.argtypes = (C.c_int, C.c_char_p, C.c_int, C.c_char_p, C.c_uint)
+    call.restype = C.c_int
+
+    def rename(src_fd, src, dst_fd, dst):
+        if call(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), flag):
+            error = C.get_errno()
+            raise OSError(error, os.strerror(error), src, None, dst)
+
+    return rename
+
+
+def _finish_prune_cleanup(action, location):
+    """Retry idempotent cleanup on SIGINT and preserve the primary failure."""
+    primary = sys.exc_info()[0]
+    interrupted = None
+    while True:
+        try:
+            action()
+        except KeyboardInterrupt as exc:
+            interrupted = exc
+            continue
+        except OSError as exc:
+            message = f"prune: не завершена очистка; проверьте {location}: {exc}"
+            if primary is None and interrupted is None:
+                raise _UnsafePublicationPath(message) from exc
+            print(f"web_export: {message}")
+        break
+    if interrupted is not None and primary is None:
+        raise interrupted
 
 
 def _windows_publication_api():
@@ -1539,6 +1581,78 @@ class _PublicationArea:
                     return False
             os.unlink(name, dir_fd=fd)
         return True
+
+    def prune_file(self, path, expected):
+        if self.win:
+            return self.unlink(path, expected=expected)
+        rename = _posix_rename_exclusive()
+        parent, name = os.path.split(self.check(path))
+        with self.directory(parent) as fd, self._prune_quarantine(parent, fd) as (private, isolated):
+            return self._prune_isolated(parent, fd, name, private, isolated, expected, rename)
+
+    @contextmanager
+    def _prune_quarantine(self, parent, fd):
+        # The random name alone is not a security boundary: a writer of the mirror
+        # can list it. Keep the isolated entry inside a verified private directory.
+        name = '.web-stage-prune-' + secrets.token_hex(12)
+        path = os.path.join(parent, name)
+        self._posix_verify(parent, fd)
+        created = False
+        try:
+            try:
+                os.mkdir(name, 0o700, dir_fd=fd)
+                created = True
+            except KeyboardInterrupt:
+                # mkdir may have completed before Python delivered the signal.
+                created = True
+                raise
+            with self.directory(path) as isolated:
+                self._posix_verify(path, isolated)
+                _require_private_stage(path, fd=isolated)
+                yield path, isolated
+        finally:
+            if created:
+                _finish_prune_cleanup(lambda: self._clean_prune_quarantine(path, parent, fd), path)
+
+    def _clean_prune_quarantine(self, path, parent, fd):
+        try:
+            if path not in self.pins:
+                # SIGINT can land after mkdir but before the initial pin.
+                with self.directory(path) as isolated:
+                    _require_private_stage(path, fd=isolated)
+            self._posix_rmdir(path, parent, fd, allow_nonempty=False)
+        except FileNotFoundError:
+            pass  # Interrupted before creation, or no directory remains.
+
+    def _prune_isolated(self, parent, fd, name, private, isolated, expected, rename):
+        self._posix_verify(private, isolated)
+        self._posix_verify(parent, fd)
+        try:
+            rename(fd, name, isolated, name)
+            opened = None
+            try:
+                opened = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=isolated)
+                info = os.fstat(opened)
+                if not stat.S_ISREG(info.st_mode) or _file_identity(info) != expected:
+                    return False
+                self._posix_verify(private, isolated)
+                os.unlink(name, dir_fd=isolated)
+                return True
+            finally:
+                if opened is not None:
+                    os.close(opened)
+        finally:
+            _finish_prune_cleanup(
+                lambda: self._restore_prune_entry(parent, fd, name, private, isolated, rename), private)
+
+    def _restore_prune_entry(self, parent, fd, name, private, isolated, rename):
+        try:
+            os.stat(name, dir_fd=isolated, follow_symlinks=False)
+        except FileNotFoundError:
+            return  # The forward rename did not happen or verified unlink committed.
+        self._posix_verify(private, isolated)
+        self._posix_verify(parent, fd)
+        rename(isolated, name, fd, name)
 
     def _win_mkdir(self, path, parent, parent_fd, private):
         self._win_verify(parent, parent_fd)
@@ -4082,7 +4196,7 @@ def _prune_site(mirror, run, apply: bool) -> int:
         return 0
 
     def unlink_classified(path):
-        if path not in identities or not run.area.unlink(path, expected=identities[path]):
+        if path not in identities or not run.area.prune_file(path, identities[path]):
             raise _UnsafePublicationPath(f"изменился классифицированный файл prune: {path}")
         return True
 
