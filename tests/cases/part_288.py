@@ -2167,18 +2167,23 @@ def test_web_foreign_posix_prune_never_overwrites_during_restore(tmp):
 
         with patch.object(W, '_posix_rename_exclusive', return_value=collide):
             rc, _, text = apply()
-        assert rc == 2 and 'не завершена очистка' in text, text
+        assert rc == 0 and 'сохранённый карантин' in text and W.WEB_RECOVERY_REQUIRED not in text, text
         assert len(isolated) == 1 and str(isolated[0].parent) in text
         assert isolated[0].read_bytes() == b'foreign' and path.read_bytes() == b'new occupant'
         assert backup.read_bytes() == classified
+        info = isolated[0].stat()
+        receipt = isolated[0].parent / W._PRUNE_RECEIPT
+        proof = {'path': str(isolated[0]), 'dev': info.st_dev, 'inode': info.st_ino,
+                 'size': info.st_size, 'sha256': W.hashlib.sha256(b'foreign').hexdigest()}
+        assert json.loads(receipt.read_text()) == proof
         run, attempts, runs = W.TreeRun.run, [], []
 
         def track_run(tree):
             rc = run(tree)
-            accounted = isolated[0] if tree.area.prune_recovery_required else path
-            info = accounted.stat()
-            assert tree.disk.inode(str(accounted)) == (info.st_dev, info.st_ino), accounted
-            runs.append(tree.area.prune_recovery_required)
+            for accounted in (isolated[0], receipt):
+                info = accounted.stat()
+                assert tree.disk.inode(str(accounted)) == (info.st_dev, info.st_ino), accounted
+            runs.append(tree.area.prune_recovered)
             return rc
 
         def track_restore(src_fd, src, dst_fd, dst):
@@ -2188,21 +2193,95 @@ def test_web_foreign_posix_prune_never_overwrites_during_restore(tmp):
         with patch.object(W, '_posix_rename_exclusive', return_value=track_restore), \
                 patch.object(W.TreeRun, '_prepare_page', prepare), \
                 patch.object(W.TreeRun, 'run', track_run):
+            occupant = tmp / 'occupant.md'
             for version in range(2):
+                if version:
+                    path.rename(occupant)  # Even a free name does not retry a confirmed entry.
                 body = f'Новая опубликованная версия {version}'
                 rc, root, text = _run(tmp, _cfg(0, 0), {'https://site.example/': _page_links(text=body)},
-                                      argv=('--apply', '--prune'))
-                assert rc == 2 and W.WEB_RECOVERY_REQUIRED in text and str(isolated[0]) in text, text
+                                      argv=('--apply',))
+                assert rc == 0 and 'сохранённый карантин' in text and str(isolated[0]) in text, text
                 assert body in _indexes(root)[0].read_text(encoding='utf-8'), text
-                assert isolated[0].read_bytes() == b'foreign' and path.read_bytes() == b'new occupant'
-            occupant = tmp / 'occupant.md'
-            path.rename(occupant)  # Only the destination is freed, not the quarantine.
-            rc, _, text = apply()
-        assert rc == 0 and not isolated[0].parent.exists(), text
-        assert runs == [True, True, False], runs
-        assert attempts == [(str(isolated[0].parent), str(path.parent))] * 3, attempts
-        assert path.read_bytes() == b'foreign' and occupant.read_bytes() == b'new occupant'
+                assert isolated[0].read_bytes() == b'foreign'
+        assert runs == [False, False] and not attempts, (runs, attempts)
+        assert not path.exists() and occupant.read_bytes() == b'new occupant'
+        assert json.loads(receipt.read_text()) == proof
         assert backup.read_bytes() == classified
+
+
+@test
+def test_web_foreign_posix_prune_confirms_old_conflict_before_apply(tmp):
+    W = _w()
+    with _posix_prune_fixture(tmp) as (path, apply):
+        private = path.parent / (W.WEB_PRUNE_QUARANTINE + 'c' * 24)
+        private.mkdir(mode=0o700)
+        stored = private / path.name
+        stored.write_bytes(b'FOREIGN previously stranded')
+        before = path.read_bytes(), stored.read_bytes()
+        with patch.object(W, '_prune_site', side_effect=AssertionError('prune during recovery')):
+            rc, _, text = apply()
+        assert rc == 0 and 'сохранённый карантин' in text and str(stored) in text, text
+        assert (path.read_bytes(), stored.read_bytes()) == before
+        assert json.loads((private / W._PRUNE_RECEIPT).read_text())['path'] == str(stored)
+
+
+@test
+def test_web_disk_posix_prune_unproven_preservation_stops_before_publication(tmp):
+    W = _w()
+    for failure in ('open', 'hash', 'write', 'receipt mismatch'):
+        with _posix_prune_fixture(tmp / failure) as (path, apply):
+            private = path.parent / (W.WEB_PRUNE_QUARANTINE + 'b' * 24)
+            private.mkdir(mode=0o700)
+            quarantined = private / path.name
+            quarantined.write_bytes(b'FOREIGN contents')
+            root = path.parent.parent
+            old = _bundle(root)
+            original_open = os.open
+
+            def fail_open(name, flags, *args, **kwargs):
+                if name == path.name and kwargs.get('dir_fd') is not None:
+                    raise PermissionError(errno.EACCES, 'injected quarantine read failure')
+                return original_open(name, flags, *args, **kwargs)
+
+            with contextlib.ExitStack() as stack:
+                if failure == 'open':
+                    stack.enter_context(patch.object(os, 'open', fail_open))
+                elif failure == 'hash':
+                    stack.enter_context(patch.object(W, '_hash_open_asset', side_effect=OSError('hash failure')))
+                elif failure == 'write':
+                    stack.enter_context(patch.object(os, 'fsync', side_effect=OSError(errno.ENOSPC, 'receipt full')))
+                else:
+                    fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        receipt, _ = W._prune_receipt_snapshot(str(quarantined), fd, path.name)
+                    finally:
+                        os.close(fd)
+                    receipt['sha256'] = '0' * 64
+                    proof = private / W._PRUNE_RECEIPT
+                    proof.write_text(json.dumps(receipt))
+                    proof.chmod(0o600)
+                    old = _bundle(root)
+                stack.enter_context(patch.object(W.TreeRun, 'run', side_effect=AssertionError('published before proof')))
+                rc, _, text = apply()
+            assert rc == 2 and W.WEB_RECOVERY_REQUIRED in text and str(private) in text, (failure, text)
+            assert _bundle(root) == old and not list(private.glob('.receipt-*')), (failure, text)
+
+
+@test
+def test_web_disk_posix_prune_releases_1024_directory_pins(tmp):
+    if os.name == 'nt':
+        raise SkipTest('POSIX prune isolation fixture')
+    W = _w()
+    with _in_project(tmp):
+        root = tmp / 'mirror'
+        root.mkdir()
+        area = W._PublicationArea(str(root))
+        fixed = set(area.pins)
+        path = root / 'old.md'
+        for _ in range(1024):
+            path.write_bytes(b'document to prune')
+            assert area.prune_file(str(path), W._file_identity(path.stat())) is True
+        assert set(area.pins) == fixed and not list(root.iterdir()), area.pins.keys() - fixed
 
 
 @test
