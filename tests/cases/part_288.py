@@ -3433,7 +3433,8 @@ def test_web_fuses_deadline_assets_stage_only_received_bytes_and_retry(tmp):
             patch.object(W, "RETRY_WAIT", 0.001):
         rc, stdout = _deadline_main(tmp, origin, "--apply")
     assert rc == 0 and requests == ["/robots.txt", "/seed", links[0], links[0], *links], (requests, stdout)
-    assert discarded == [1] and retries == [[], [], []], (discarded, retries)
+    # Both truncated prefixes fit in the bounded buffer, so neither opens a file.
+    assert discarded == [] and retries == [[], [], []], (discarded, retries)
     assert not list(tmp.rglob("asset-0")) and not list(tmp.rglob("*.part"))
     index, = _indexes(tmp / "Sources/Web")
     assert "status: complete" in index.read_text()
@@ -3512,6 +3513,109 @@ def test_web_fuses_deadline_rejected_mime_does_not_open_asset_stage(tmp):
         assert rc == 0 and "Stop: disk-budget" in text, (rc, text)
         assert requests == ["/robots.txt", "/seed", "/wrong.jpg"]
         assert _bundle(index.parent) == before and not list(tmp.rglob("*.part"))
+
+
+@test
+def test_web_fuses_deadline_batches_chunked_attachment_and_rolls_back_flush(tmp):
+    import hashlib
+
+    W = _w()
+    sizes = (2 * 2**20, 10 * 2**20)
+    frame = b"40\r\n" + b"x" * 64 + b"\r\n"
+    wire = {n: frame * (n // 64) + b"0\r\n\r\n" for n in sizes}
+    writes, rooms, charges = [], [], []
+    create, room, add = W._PageStage._create, W._PageStage._disk_room, W._PageStage._add
+    active, in_download = set(), False
+    download = W.TreeRun._download_asset
+    size, broken = sizes[0], False
+
+    class TrackedFile:
+        def __init__(self, real, stage):
+            self.real, self.stage = real, stage
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.close()
+
+        def write(self, block):
+            writes.append(len(block))
+            if broken and len(writes) == 2:
+                raise OSError(errno.ENOSPC, "asset flush fault")
+            return self.real.write(block)
+
+        def close(self):
+            self.real.close()
+
+    def track_create(stage, target):
+        file = create(stage, target)
+        if Path(target).name == "asset-0":
+            active.add(stage)
+            return TrackedFile(file, stage)
+        return file
+
+    def track_room(stage, scopes):
+        if in_download:
+            rooms.append(stage)
+        return room(stage, scopes)
+
+    def track_add(stage, n, scopes):
+        if in_download:
+            charges.append((stage, n))
+        return add(stage, n, scopes)
+
+    def track_download(tree, *args):
+        nonlocal in_download
+        in_download = True
+        try:
+            return download(tree, *args)
+        finally:
+            in_download = False
+
+    def route(h):
+        if h.path == "/robots.txt":
+            _deadline_reply(h, 404)
+        elif h.path == "/seed":
+            _deadline_reply(h, 200, _page_links(f"/{size}.jpg"))
+        else:
+            h.send_response(200)
+            h.send_header("Content-Type", "image/jpeg")
+            h.send_header("Transfer-Encoding", "chunked")
+            h.end_headers()
+            try:
+                h.wfile.write(wire[size])
+            except (BrokenPipeError, ConnectionResetError):
+                if not broken:
+                    raise
+
+    with (_deadline_server(route) as (origin, requests), patch.object(W._PageStage, "_create", track_create),
+          patch.object(W.TreeRun, "_download_asset", track_download),
+          patch.object(W._PageStage, "_disk_room", track_room), patch.object(W._PageStage, "_add", track_add)):
+        index = None
+        for size, broken in ((sizes[0], False), (sizes[1], True), (sizes[1], False)):
+            active.clear()
+            writes.clear()
+            rooms.clear()
+            charges.clear()
+            requests.clear()
+            rc, text = _deadline_main(tmp, origin, "--apply", "--force")
+            assert requests == ["/robots.txt", "/seed", f"/{size}.jpg"], (rc, requests, text)
+            assert len(active) == 1 and [stage for stage in rooms if stage in active] == list(active), len(rooms)
+            asset_charges = [n for stage, n in charges if stage in active]
+            if broken:
+                assert rc == 2 and len(writes) == 2 and not asset_charges, (rc, writes[:4], asset_charges, text)
+                assert _bundle(index.parent) == before
+            else:
+                assert rc == 0 and writes == [2**16] * (size // 2**16) and asset_charges == [size], (
+                    rc, len(writes), len(asset_charges), text)
+                index, = _indexes(tmp / "Sources/Web")
+                before = _bundle(index.parent)
+                manifest = json.loads((index.parent / "_files/manifest.json").read_text())["assets"]
+                name, = manifest
+                sha = hashlib.sha256(b"x" * size).hexdigest()
+                assert hashlib.sha256(before[Path("_files") / name]).hexdigest() == manifest[name]["sha256"] == sha
+            assert not list(tmp.rglob("asset-0")) and not list(tmp.rglob("*.part"))
 
 
 @test
@@ -3940,7 +4044,7 @@ def test_web_fuses_deadline_late_attachment_preserves_bundle(tmp):
     budget = None
     handled = []
     original_run = W.TreeRun.run
-    staged_write = W._StagedBody.write
+    staged_flush = W._StagedBody._flush
     robots, a, b = b"User-agent: *\nAllow: /\n", _page_links("/old.jpg"), _page_links("/one.jpg", "/two.jpg")
 
     def track(run):
@@ -3953,8 +4057,8 @@ def test_web_fuses_deadline_late_attachment_preserves_bundle(tmp):
                 "/old.jpg": b"old", "/one.jpg": b"one", "/two.jpg": b"two"}
         _deadline_reply(handler, 200, data[handler.path])
 
-    def write(body, chunk):
-        staged_write(body, chunk)
+    def flush(body, chunk):
+        staged_flush(body, chunk)
         if mode and chunk == b"two":
             assert body.file and not body.file.closed and Path(body.path).stat().st_size == 3
             handled.append((clock[0], len(chunk)))
@@ -3968,7 +4072,7 @@ def test_web_fuses_deadline_late_attachment_preserves_bundle(tmp):
                 signal.raise_signal(signal.SIGINT)
 
     with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: clock[0]), \
-            patch.object(W.TreeRun, "run", track), patch.object(W._StagedBody, "write", write):
+            patch.object(W.TreeRun, "run", track), patch.object(W._StagedBody, "_flush", flush):
         project = tmp / "tree"
         project.mkdir()
         assert _deadline_main(project, origin, "--apply")[0] == 0
