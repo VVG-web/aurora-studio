@@ -2425,7 +2425,11 @@ def project_web_recovery(root: str = ".") -> str:
 
     roots = {os.path.join(root, "Sources", "Web")}
     roots.update(os.path.join(root, s["path"]) for s in instances(root) if s["kind"] == "site" and s["path"])
-    return next((blocked for path in sorted(roots) if (blocked := web_recovery_path(path))), "")
+    for path in sorted(roots):
+        blocked = web_recovery_path(path)
+        if blocked:
+            return blocked
+    return ""
 
 
 def real_inside(root: str, rel: str) -> str:
