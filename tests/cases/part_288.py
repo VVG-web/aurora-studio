@@ -3398,43 +3398,43 @@ def test_web_fuses_deadline_truncated_body_memory_tracks_received_bytes(_tmp):
 
 
 @test
-def test_web_fuses_deadline_large_assets_release_each_mapping_before_next_request(tmp):
+def test_web_fuses_deadline_assets_stage_only_received_bytes_and_retry(tmp):
     import hashlib
     import mmap
-    from types import SimpleNamespace
 
     W = _w()
-    native_map = mmap.mmap
-    maps, before_request = [], []
+    discarded, retries = [], []
     payloads = [bytes([i]) * (10 * 2**20) for i in range(4)]
     links = [f"/{i}.jpg" for i in range(4)]
-    failed = False
+    short = iter((b"", b"x"))
+    area_unlink = W._PublicationArea.unlink
+
+    def unlink(area, path, **kwargs):
+        if Path(path).name == "asset-0":
+            discarded.append(Path(path).stat().st_size)
+        return area_unlink(area, path, **kwargs)
 
     def serve(h):
-        nonlocal failed
-        before_request.append(all(m.closed for m in maps))
         if h.path == "/robots.txt":
             _deadline_reply(h, 404)
         elif h.path == "/seed":
             _deadline_reply(h, 200, _page_links(*links))
-        elif h.path == "/0.jpg" and not failed:
-            failed = True
-            h.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Length: 52428800\r\n\r\nx")
         else:
+            if h.path == links[0]:
+                retries.append(list(tmp.rglob("asset-0")))
+                prefix = next(short, None)
+                if prefix is not None:
+                    h.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Length: 52428800\r\n\r\n" + prefix)
+                    return
             _deadline_reply(h, 200, payloads[links.index(h.path)])
 
-    # Count native maps without wrapping their buffer protocol.
-    def track(*args, **kwargs):
-        value = native_map(*args, **kwargs)
-        maps.append(value)
-        return value
-
-    facade = SimpleNamespace(**{**vars(mmap), "mmap": track})
-    with _deadline_server(serve) as (origin, requests), patch.object(W, "mmap", facade, create=True), \
+    with _deadline_server(serve) as (origin, requests), patch.object(W._PublicationArea, "unlink", unlink), \
+            patch.object(mmap, "mmap", side_effect=AssertionError("attachment must not reserve mapping")), \
             patch.object(W, "RETRY_WAIT", 0.001):
         rc, stdout = _deadline_main(tmp, origin, "--apply")
-    assert rc == 0 and requests == ["/robots.txt", "/seed", links[0], *links], stdout
-    assert len(maps) == 5 and all(before_request) and all(m.closed for m in maps)
+    assert rc == 0 and requests == ["/robots.txt", "/seed", links[0], links[0], *links], (requests, stdout)
+    assert discarded == [1] and retries == [[], [], []], (discarded, retries)
+    assert not list(tmp.rglob("asset-0")) and not list(tmp.rglob("*.part"))
     index, = _indexes(tmp / "Sources/Web")
     assert "status: complete" in index.read_text()
     assets = index.parent / "_files"
@@ -3828,7 +3828,7 @@ def test_web_fuses_deadline_late_attachment_preserves_bundle(tmp):
     budget = None
     handled = []
     original_run = W.TreeRun.run
-    read1 = W.http.client.HTTPResponse.read1
+    staged_write = W._StagedBody.write
     robots, a, b = b"User-agent: *\nAllow: /\n", _page_links("/old.jpg"), _page_links("/one.jpg", "/two.jpg")
 
     def track(run):
@@ -3841,9 +3841,10 @@ def test_web_fuses_deadline_late_attachment_preserves_bundle(tmp):
                 "/old.jpg": b"old", "/one.jpg": b"one", "/two.jpg": b"two"}
         _deadline_reply(handler, 200, data[handler.path])
 
-    def read(response, size):
-        chunk = read1(response, size)
-        if mode and response.geturl().endswith("/two.jpg"):
+    def write(body, chunk):
+        staged_write(body, chunk)
+        if mode and chunk == b"two":
+            assert body.file and not body.file.closed and Path(body.path).stat().st_size == 3
             handled.append((clock[0], len(chunk)))
             clock[0] = 60.0
             if mode.startswith("sigint"):
@@ -3853,10 +3854,9 @@ def test_web_fuses_deadline_late_attachment_preserves_bundle(tmp):
                     except W.Stop:
                         pass
                 signal.raise_signal(signal.SIGINT)
-        return chunk
 
     with _deadline_server(route) as (origin, requests), patch.object(W, "_now", lambda: clock[0]), \
-            patch.object(W.TreeRun, "run", track), patch.object(W.http.client.HTTPResponse, "read1", read):
+            patch.object(W.TreeRun, "run", track), patch.object(W._StagedBody, "write", write):
         project = tmp / "tree"
         project.mkdir()
         assert _deadline_main(project, origin, "--apply")[0] == 0
@@ -3873,6 +3873,7 @@ def test_web_fuses_deadline_late_attachment_preserves_bundle(tmp):
             assert budget.bytes == len(robots) + len(b) + 6 and not budget.unknown_response
             assert requests == ["/robots.txt", "/seed", "/one.jpg", "/two.jpg"]
             assert _bundle(folder.parent) == before and not list(project.rglob("*.part"))
+            assert not list(project.rglob("asset-1")) and not list(project.rglob("asset-0"))
         assert handled == [(0.0, 3)] * 3
         mode = ""
         clock[0] = 0.0
