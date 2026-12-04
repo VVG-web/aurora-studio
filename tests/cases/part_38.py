@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 import importlib
 import json
@@ -169,6 +170,33 @@ def test_the_report_page_escapes_people_names_before_putting_them_into_markup(_t
                 "<b>${emp}</b>", "<td>${d.role}</td>", "<b>${fio}</b>", 'title="${t}"',
                 "(${MERGED[p].aliases.join(', ')})"):
         assert raw not in src, f"имя идёт в разметку без esc(): {raw}"
+
+
+@test
+def test_the_report_template_keeps_javascript_newline_escapes(tmp: Path):
+    """Шаблон отчёта - Python-строка, но внутри неё JavaScript. Обычная тройная строка
+    превращала `\\n` в реальный перевод строки, и весь inline-скрипт падал с SyntaxError."""
+    node = shutil.which("node")
+    if not node:
+        return
+    src = (KIT / "reports/analyst/make_extended.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    template = None
+    for item in tree.body:
+        if (isinstance(item, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "html_template"
+                        for t in item.targets)):
+            template = ast.literal_eval(item.value)
+            break
+    assert isinstance(template, str), "в make_extended.py нет html_template"
+    html = template.replace("__DATA__", "{}")
+    match = re.search(r"<script>\n(.*)\n</script>", html, re.S)
+    assert match, "в шаблоне отчёта нет inline-скрипта"
+    script = tmp / "report.js"
+    script.write_text(match.group(1), encoding="utf-8")
+    cp = subprocess.run([node, "--check", str(script)], capture_output=True,
+                        text=True, encoding="utf-8", errors="replace", timeout=30)
+    assert cp.returncode == 0, cp.stderr
 
 
 # --------------------------------------------------------------------------- токен панели
