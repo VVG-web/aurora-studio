@@ -647,6 +647,20 @@ def unique_slug(base: str, page: str, taken: set) -> str:
     return cand
 
 
+_MAX_NETWORK_MINUTES = int(sys.float_info.max) // 60
+
+
+def _network_minutes(value):
+    match = re.fullmatch(r"([+-]?)(\d+)", value)
+    if match is None:
+        return int(value)
+    sign, digits = match.groups()
+    digits = digits.lstrip("0") or "0"
+    if len(digits) > len(str(_MAX_NETWORK_MINUTES)):
+        return -1 if sign == "-" else _MAX_NETWORK_MINUTES + 1
+    return int(sign + digits)
+
+
 def web_config(text: str) -> dict:
     """Разобранный блок `web:`: глобальные лимиты, схема и записи страниц.
 
@@ -665,7 +679,7 @@ def web_config(text: str) -> dict:
         if not m:
             return default
         try:
-            return int(m.group(1))
+            return (_network_minutes if key == "max_minutes" else int)(m.group(1))
         except ValueError:
             return default
 
@@ -711,7 +725,7 @@ def web_config(text: str) -> dict:
         elif k in ("depth", "width", "max_pages", "max_assets", "max_total_mb",
                    "max_disk_mb", "max_minutes"):
             try:
-                cur[k] = max(0, int(v))
+                cur[k] = max(0, (_network_minutes if k == "max_minutes" else int)(v))
             except ValueError:
                 pass
         elif k == "domain":
@@ -4739,7 +4753,11 @@ def run(a) -> int:
 
 
 def _validate_opt(opt):
+    if not 0 <= opt["run"]["max_minutes"] <= _MAX_NETWORK_MINUTES:
+        return "limit-invalid"
     for e in opt["pages"]:
+        if e["limits"]["max_minutes"] > _MAX_NETWORK_MINUTES:
+            return "limit-invalid"
         if not (0 <= e["depth"] <= 999):
             return "depth-invalid"
         if not (0 <= e["width"] <= 999):
