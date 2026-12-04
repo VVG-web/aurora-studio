@@ -1695,8 +1695,8 @@
   },
   "scripts/web_export.py:_PublicationArea._install_prune_receipt": {
    "kind": "other",
-   "reason": "атомарное подтверждение сохранности в приватном .aurora/state/web-preserved, не карточка",
-   "calls": 1,
+   "reason": "атомарные записи физических ID в приватном web-quarantine и сохранности в web-preserved, не карточки",
+   "calls": 2,
    "git": "none"
   },
   "scripts/web_export.py:_PublicationArea.link": {
