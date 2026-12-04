@@ -2349,7 +2349,7 @@ def test_web_disk_posix_prune_metadata_budget_reserves_both_records(tmp):
 
 
 @test
-def test_web_disk_posix_prune_metadata_separate_at_exact_payload_limit(tmp):
+def test_web_disk_posix_prune_receipt_respects_exact_run_and_source_limits(tmp):
     W = _w()
     with _posix_prune_fixture(tmp) as (path, _):
         isolated = _local_prune_bucket(tmp, path) / (W.WEB_PRUNE_QUARANTINE + '6' * 24)
@@ -2360,7 +2360,7 @@ def test_web_disk_posix_prune_metadata_separate_at_exact_payload_limit(tmp):
         initial = sum(p.stat().st_size for p in root.rglob('*') if p.is_file())
         stored.write_bytes(b'f' * (limit - initial))
         origin = _write_prune_origin(stored, path)
-        cfg = _cfg(0, 0, extra='      max_disk_mb: 9\n  max_disk_mb: 9\n')
+        stored.write_bytes(b'f' * (limit - initial - origin.stat().st_size))
         index, = _indexes(root)
         before = index.read_bytes()
         account, totals = W.TreeRun._load_disk_usage, []
@@ -2369,12 +2369,49 @@ def test_web_disk_posix_prune_metadata_separate_at_exact_payload_limit(tmp):
             account(run, root_path)
             totals.append(run.disk.bytes[None])
 
-        with patch.object(W.TreeRun, '_load_disk_usage', track):
-            rc, _, text = _run(tmp, cfg, {'https://site.example/': _page_links(text='Новая версия')})
-        proof, = (tmp / 'p/.aurora/state/web-preserved').glob('*.json')
-        assert rc == 0 and 'сохранённый карантин' in text and 'disk-budget' in text, text
-        assert totals == [limit] and index.read_bytes() == before
-        assert origin.stat().st_size + proof.stat().st_size <= W._PRUNE_METADATA_MAX
+        receipts = tmp / 'p/.aurora/state/web-preserved'
+        for budget, run_mb, source_mb in (('run', 9, 10), ('source', 10, 9)):
+            cfg = _cfg(0, 0, extra=f'      max_disk_mb: {source_mb}\n  max_disk_mb: {run_mb}\n')
+            with patch.object(W.TreeRun, '_load_disk_usage', track):
+                rc, _, text = _run(tmp, cfg, {'https://site.example/': _page_links(text='Новая версия')})
+            assert rc == 2 and f'disk-budget ({budget})' in text, text
+            assert not list(receipts.iterdir()) and index.read_bytes() == before
+        assert totals == [limit, limit]
+
+
+@test
+def test_web_disk_posix_prune_refresh_reserves_temp_alongside_receipt(tmp):
+    W = _w()
+    with _posix_prune_fixture(tmp) as (path, apply):
+        isolated = _local_prune_bucket(tmp, path) / (W.WEB_PRUNE_QUARANTINE + 'a' * 24)
+        isolated.mkdir(mode=0o700)
+        stored = isolated / path.name
+        stored.write_bytes(b'FOREIGN')
+        _write_prune_origin(stored, path)
+        rc, root, text = apply()
+        assert rc == 0, text
+        state = tmp / 'p/.aurora/state'
+        receipt, = (state / 'web-preserved').glob('*.json')
+        proof = receipt.read_bytes()
+        stamp = stored.stat()
+        os.utime(stored, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 10**9))
+        used = sum(p.stat().st_size for folder in (root, state / 'web-quarantine', receipt.parent)
+                   for p in folder.rglob('*') if p.is_file())
+        (root / 'padding.md').write_bytes(b'p' * (1024**2 - used))
+        before = _bundle(root)
+        cfg = _cfg(0, 0, extra='      max_disk_mb: 1\n  max_disk_mb: 2\n')
+        write = W._PublicationArea._write_prune_receipt
+        attempts = []
+
+        def observe(area, key, snapshot, *, replace=False):
+            attempts.append(replace)
+            return write(area, key, snapshot, replace=replace)
+
+        with patch.object(W._PublicationArea, '_write_prune_receipt', observe):
+            rc, _, text = _run(tmp, cfg, {'https://site.example/': _page_links()})
+        assert rc == 2 and 'disk-budget (source)' in text and attempts == [True], text
+        assert list(receipt.parent.iterdir()) == [receipt] and receipt.read_bytes() == proof
+        assert _bundle(root) == before and stored.read_bytes() == b'FOREIGN'
 
 
 @test
@@ -2824,6 +2861,54 @@ def test_web_symlink_posix_prune_rechecks_confirmed_origin_after_sigint(tmp):
                 root.rmdir()
             else:
                 target.rename(case / 'replacement')
+            parked.rename(target)
+            rc, _, text = apply()
+            assert rc == 0 and 'сохранённый карантин' in text and stored.read_bytes() == b'confirmed FOREIGN', text
+
+
+@test
+def test_web_symlink_posix_prune_rechecks_origin_in_receipt_write(tmp):
+    W = _w()
+    for refresh, changed in ((False, 'mirror'), (True, 'parent')):
+        case = tmp / changed
+        with _posix_prune_fixture(case) as (path, apply):
+            root = path.parent.parent
+            isolated = _local_prune_bucket(case, path) / (W.WEB_PRUNE_QUARANTINE + 'a' * 24)
+            isolated.mkdir(mode=0o700)
+            stored = isolated / path.name
+            stored.write_bytes(b'confirmed FOREIGN')
+            _write_prune_origin(stored, path)
+            if refresh:
+                rc, _, text = apply()
+                assert rc == 0, text
+                stamp = stored.stat()
+                os.utime(stored, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 10**9))
+            target = root if changed == 'mirror' else path.parent
+            parked = case / 'parked'
+            sentinel = target / 'untouched.txt'
+            write = W._PublicationArea._write_prune_receipt
+            snapshots = []
+
+            def swap_after_write(area, key, snapshot, *, replace=False):
+                proof = write(area, key, snapshot, replace=replace)
+                assert replace == refresh and not snapshots
+                target.rename(parked)
+                target.mkdir()
+                if changed == 'mirror':
+                    (parked / path.parent.name).rename(path.parent)
+                sentinel.write_bytes(b'new directory data')
+                snapshots.append(_bundle(root))
+                return proof
+
+            with patch.object(W._PublicationArea, '_write_prune_receipt', swap_after_write), \
+                    patch.object(W.TreeRun, 'run', side_effect=AssertionError('Apply reached publication')):
+                rc, _, text = apply()
+            assert rc == 2 and 'сменилась физическая цель карантина' in text, text
+            assert snapshots == [_bundle(root)] and stored.read_bytes() == b'confirmed FOREIGN'
+            sentinel.unlink()
+            if changed == 'mirror':
+                path.parent.rename(parked / path.parent.name)
+            target.rmdir()
             parked.rename(target)
             rc, _, text = apply()
             assert rc == 0 and 'сохранённый карантин' in text and stored.read_bytes() == b'confirmed FOREIGN', text
