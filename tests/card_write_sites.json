@@ -1693,6 +1693,12 @@
    "calls": 1,
    "git": "none"
   },
+  "scripts/web_export.py:_PublicationArea._write_prune_receipt": {
+   "kind": "other",
+   "reason": "атомарное подтверждение сохранности файла в приватном карантине prune внутри пользовательского зеркала, не карточка",
+   "calls": 1,
+   "git": "shared"
+  },
   "scripts/web_export.py:_PublicationArea.link": {
    "kind": "other",
    "reason": "hardlink для резерва, дедупликации и временного барьера веб-страницы через закреплённые каталоги",
