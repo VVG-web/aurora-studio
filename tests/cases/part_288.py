@@ -3632,6 +3632,88 @@ def test_web_fuses_deadline_redirected_asset_distinguishes_robots_denial_from_fa
 
 
 @test
+def test_web_fuses_deadline_crawl_delay_has_stable_status_without_publishing(tmp):
+    W = _w()
+    clock, waits = [0.0], []
+    case, room, candidate = "", 0.0, False
+    old = _page_links("/old.jpg", text="Прежний комплект с вложением")
+    new = _page_links(text="Новый комплект после паузы")
+    rules = b"User-agent: *\nAllow: /\nCrawl-delay: 4\n"
+
+    def pause(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    def target(h):
+        if h.path == "/robots.txt":
+            _deadline_reply(h, 200, rules)
+        else:
+            _deadline_reply(h, 200, new if h.path == "/candidate" else b"candidate-asset")
+
+    def source(h):
+        if h.path == "/robots.txt":
+            if candidate and case == "page-direct":
+                target(h)
+            else:
+                _deadline_reply(h, 404)
+        elif h.path == "/old.jpg":
+            _deadline_reply(h, 200, b"old-asset")
+        elif h.path == "/new.jpg" or (candidate and case == "page-redirect"):
+            _deadline_reply(h, 302, location=other + ("/candidate" if case == "page-redirect" else "/target.jpg"))
+        elif not candidate or case == "page-direct":
+            _deadline_reply(h, 200, new if candidate else old)
+        else:
+            link = other + "/target.jpg" if case == "asset-direct" else "/new.jpg"
+            _deadline_reply(h, 200, _page_links(link, text="Новый комплект после паузы"))
+
+    robots_check = W.TreeRun._robots_check
+
+    def near_deadline(run, url, *args, **kwargs):
+        if candidate and (url.startswith(other + "/") or case == "page-direct"):
+            clock[0] = 60.0 - room
+        return robots_check(run, url, *args, **kwargs)
+
+    with _deadline_server(target) as (other, targets), _deadline_server(source) as (origin, requests), \
+            patch.object(W.TreeRun, "_robots_check", near_deadline), patch.object(W, "_now", lambda: clock[0]), \
+            patch.object(W.time, "sleep", pause):
+        for case in ("page-direct", "page-redirect", "asset-direct", "asset-redirect"):
+            for room in (3.875, 4.0, 4.125):
+                project = tmp / f"{case}-{room}"
+                project.mkdir()
+                settings = _cfg(0, 0, url=origin + "/seed", domain="any",
+                                extra="  allow_private: [127.0.0.1]\n  max_minutes: 1\n")
+                candidate, clock[0] = False, 0.0
+                assert _deadline_main(project, origin, "--apply", config=settings)[0] == 0
+                out = project / "Sources/Web"
+                previous = _indexes(out)[0].parent
+                before = _bundle(previous)
+                candidate, clock[0] = True, 0.0
+                waits.clear()
+                requests.clear()
+                targets.clear()
+                rc, stdout = _deadline_main(project, origin, "--apply", "--force", config=settings)
+                allowed = room > 4
+                assert waits == ([4] if allowed else []), (case, room, waits, stdout)
+                expected = ["/robots.txt"] if case != "page-direct" else []
+                if expected and allowed:
+                    expected.append("/candidate" if case == "page-redirect" else "/target.jpg")
+                assert targets == expected, (case, room, targets)
+                source_requests = ["/robots.txt"]
+                if case != "page-direct" or allowed:
+                    source_requests.append("/seed")
+                if case == "asset-redirect":
+                    source_requests.append("/new.jpg")
+                assert requests == source_requests, (case, room, requests)
+                if allowed:
+                    assert rc == 0 and any("Новый комплект после паузы" in p.read_text() for p in _indexes(out)), stdout
+                else:
+                    assert "robots-crawl-delay" in stdout and "robots-unavailable" not in stdout, (case, room, stdout)
+                    assert _bundle(previous) == before and len(_indexes(out)) == 1
+                    if case.startswith("page"):
+                        assert "robots-crawl-delay" in stdout and "robots-redirect" not in stdout
+
+
+@test
 def test_web_fuses_deadline_late_attachment_preserves_bundle(tmp):
     W = _w()
     clock = [0.0]

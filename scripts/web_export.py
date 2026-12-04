@@ -312,9 +312,9 @@ def _attempt(req, timeout: int, limit: int, meta: dict | None,
         return b"", "", f"HTTP {e.code}", _timed_info(info, started)
     except (Stop, _UnknownResponse, _NetworkDeadline):
         raise
-    except _RobotsUnavailable:
-        info.update(status="unavailable", reason="robots_unavailable")
-        return b"", "", "robots-unavailable", _timed_info(info, started)
+    except _RobotsDeferred as exc:
+        info.update(status="unavailable", reason=exc.code.replace("-", "_"))
+        return b"", "", exc.code, _timed_info(info, started)
     except _common.EgressRefused as e:
         info.update(status="error", reason="egress_refused")
         return b"", "", f"запрещено границами коннектора: {e}", _timed_info(info, started)
@@ -861,8 +861,12 @@ def robots_allows(groups: dict, path: str):
     return (True if best is None else best[1]), float(chosen.get("delay") or 0)
 
 
-class _RobotsUnavailable(Exception):
-    """Rules could not be established; not a confirmed policy denial."""
+class _RobotsDeferred(Exception):
+    """A retryable policy decision, never permission to omit an asset."""
+
+    def __init__(self, code="robots-unavailable"):
+        super().__init__(code)
+        self.code = code
 
 
 class Robots:
@@ -919,7 +923,7 @@ class Robots:
         groups = self.fetch(origin, fetch_fn, policy, profile)
         if groups is None:
             if require_rules:
-                raise _RobotsUnavailable
+                raise _RobotsDeferred
             return False, 0.0
         sp = urllib.parse.urlsplit(url)
         path = (sp.path or "/") + (("?" + sp.query) if sp.query else "")
@@ -2946,8 +2950,8 @@ def tree_usage(root: str) -> int:
 
 
 def _status_for_error(err: str) -> str:
-    if err == "robots-unavailable":
-        return "robots-redirect"
+    if err in ("robots-unavailable", "robots-crawl-delay"):
+        return err
     if err.endswith((": robots-redirect", ": robots-crawl-delay")):
         return err.rsplit(": ", 1)[1]
     if err.startswith("HTTP 401") or err.startswith("HTTP 403"):
@@ -3091,7 +3095,7 @@ class TreeRun:
                 raise
             print(f"     ! robots {origin_text(url_origin(url))} — robots-timeout")
             if require_rules:
-                raise _RobotsUnavailable from None
+                raise _RobotsDeferred from None
             return False, 0
 
     @staticmethod
@@ -3110,7 +3114,7 @@ class TreeRun:
         if delay > MAX_CRAWL_DELAY:
             raise _common.EgressRefused("robots-crawl-delay")
         if not operation.pause(delay):
-            raise _RobotsUnavailable
+            raise _RobotsDeferred("robots-crawl-delay")
 
     def _status(self, rec):
         self.rows.append(rec)
@@ -3678,8 +3682,8 @@ class TreeRun:
             raise _AssetDownloadError("прежняя копия вложения недоступна")
         try:
             allow, delay = self._robots_check(url, require_rules=True)
-        except _RobotsUnavailable:
-            raise _AssetDownloadError(f"вложение {red} — robots-unavailable") from None
+        except _RobotsDeferred as exc:
+            raise _AssetDownloadError(f"вложение {red} — {exc.code}") from None
         except (_UnknownResponse, KeyboardInterrupt) as exc:
             if self.budget.unknown_response:
                 exc.asset_status = "robots"
@@ -3698,7 +3702,7 @@ class TreeRun:
         if delay > MAX_CRAWL_DELAY:
             return "", {}, "robots-crawl-delay"
         if not operation.pause(delay):
-            raise _AssetDownloadError(f"вложение {red} — robots-unavailable")
+            raise _AssetDownloadError(f"вложение {red} — robots-crawl-delay")
         operation.preflight()
         meta = {}
         try:
