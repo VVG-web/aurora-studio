@@ -3223,6 +3223,7 @@ def test_web_fuses_deadline_unknown_apply_report_matrix(tmp):
     interrupt = False
     budget = None
     body_reads = []
+    report_rows = W._report_rows
     original_run = W.TreeRun.run
     read1 = W.http.client.HTTPResponse.read1
 
@@ -3251,10 +3252,12 @@ def test_web_fuses_deadline_unknown_apply_report_matrix(tmp):
             raise TimeoutError("request-secret-not-for-report")
         return read1(response, size)
 
-    stages = [(path, stop, sig, True, False) for path in ("/robots.txt", "/seed", "/two.jpg")
+    stages = [(path, stop, sig, True, "") for path in ("/robots.txt", "/seed", "/two.jpg")
               for stop in ("", "run-bytes") for sig in (False, True)]
     stages.extend(("/two.jpg", stop, sig, active, fail) for stop in ("", "run-bytes")
-                  for sig in (False, True) for active, fail in ((False, False), (True, True)))
+                  for sig in (False, True) for active, fail in ((False, ""), (True, "enospc")))
+    stages.extend(("/two.jpg", stop, False, True, fail) for stop in ("", "run-bytes")
+                  for fail in ("prepare-sigint", "replace-sigint", "disk-stop"))
     with _deadline_server(route) as (origin, server_paths), patch.object(W.TreeRun, "run", track), \
             patch.object(W.http.client.HTTPResponse, "read1", read):
         for i, (target, first_stop, interrupt, active, fail) in enumerate(stages):
@@ -3274,25 +3277,38 @@ def test_web_fuses_deadline_unknown_apply_report_matrix(tmp):
             def replace(actual, src, dst):
                 if Path(dst).name == "update_log.md":
                     replacements.append(Path(src).read_bytes())
-                    if fail:
+                    if fail == "replace-sigint":
+                        signal.raise_signal(signal.SIGINT)
+                    if fail == "enospc":
                         raise OSError(errno.ENOSPC, "injected after complete temp")
                 return actual(src, dst)
+
+            def prepare(run):
+                if run.budget.unknown_response:
+                    if fail == "prepare-sigint":
+                        signal.raise_signal(signal.SIGINT)
+                    if fail == "disk-stop":
+                        raise W._DiskLimit()
+                return report_rows(run)
 
             old = False
             server_paths.clear()
             body_reads.clear()
             with contextlib.ExitStack() as stack:
                 stack.enter_context(_on_replace(replace))
+                stack.enter_context(patch.object(W, "_report_rows", prepare))
                 stack.enter_context(patch.object(W, "_NETWORK_CONTINUATION_REPORT", active))
                 for forbidden in ("save_cache", "save_seeds", "save_cursor", "_prune_site"):
                     stack.enter_context(patch.object(W, forbidden, side_effect=AssertionError(forbidden)))
                 rc, stdout = _deadline_main(project, origin, "--apply", "--prune", "--force")
             status = "robots-seed" if target == "/robots.txt" else "error"
-            stop = first_stop or ("interrupted" if interrupt else "")
-            assert rc == (130 if interrupt else 2 if fail else 1), (i, stdout)
-            assert f"{status} · {W._UNKNOWN_RESPONSE}" in stdout and "request-secret" not in stdout, stdout
+            sigint = interrupt or fail.endswith("-sigint")
+            stop = first_stop or ("interrupted" if sigint else "")
+            assert rc == (130 if sigint else 2 if fail else 1), (i, stdout)
+            assert stdout.count(f"{status} · {W._UNKNOWN_RESPONSE}") == 1 and "request-secret" not in stdout, stdout
+            assert stdout.count("прервано (SIGINT)") == sigint, stdout
             assert stdout.count("Stop:") == bool(stop) and (not stop or f"Stop: {stop}" in stdout), stdout
-            assert stdout.count("промежуточный отчёт не подтверждён") == fail, stdout
+            assert stdout.count("промежуточный отчёт не подтверждён") == bool(fail), stdout
             assert "курсор сохранён" not in stdout and budget.network_interrupted == interrupt
             expected = ["/robots.txt", "/seed", "/one.jpg", "/two.jpg"]
             assert server_paths == body_reads == expected[:expected.index(target) + 1], (i, server_paths, body_reads)
@@ -3300,14 +3316,19 @@ def test_web_fuses_deadline_unknown_apply_report_matrix(tmp):
                          len(robots) + len(_page_links("/one.jpg", "/two.jpg", "/three.jpg")) + 3)
             assert budget.bytes == confirmed and budget.requests == len(server_paths), i
             assert budget.unknown_response and _bundle(folder) == old_bundle and not list(out.rglob("*.part"))
-            assert len(replacements) == int(active), i
-            if active:
+            assert not (project / W.LOCK_FILE).exists() and not list(project.rglob("*.part")), i
+            assert len(replacements) == int(active and fail not in ("prepare-sigint", "disk-stop")), i
+            if replacements:
                 text = replacements[0].decode()
-                assert f"**Stop:** {stop or '-'}\n" in text and "**Next:**" not in text, text
+                assert f"**Stop:** {first_stop or ('interrupted' if interrupt else '-')}\n" in text and "**Next:**" not in text, text
                 assert f"**Confirmed bytes:** {confirmed}\n" in text and "**Continuation:**" in text, text
             current = [p.read_bytes() if p.exists() else None for p in paths]
             assert current[1:] == snapshots[1:], i
             assert current[0] == (replacements[0] if active and not fail else snapshots[0]), i
+            if fail:
+                target = ""
+                rc, stdout = _deadline_main(project, origin, "--apply", "--force")
+                assert rc == 0 and W._UNKNOWN_RESPONSE not in stdout and not (project / W.LOCK_FILE).exists(), stdout
 
 
 @test
