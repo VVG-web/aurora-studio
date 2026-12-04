@@ -2612,10 +2612,15 @@ class _PageStage:
         self.keep = False
 
     def _charge(self, n, scopes):
-        for scope in scopes:
-            limit = self.limits[scope]
-            if limit and self.usage.bytes.get(scope, 0) + self.added[scope] + n > limit * 1024**2:
-                raise _DiskLimit()
+        if n > self._disk_room(scopes):
+            raise _DiskLimit()
+        self._add(n, scopes)
+
+    def _disk_room(self, scopes):
+        return min((self.limits[scope] * 1024**2 - self.usage.bytes.get(scope, 0) - self.added[scope]
+                    for scope in scopes if self.limits[scope]), default=float("inf"))
+
+    def _add(self, n, scopes):
         for scope in scopes:
             self.added[scope] += n
 
@@ -2626,12 +2631,17 @@ class _PageStage:
         return self.area.check(os.path.join(self.temp, name))
 
     def _write(self, name, blocks, scopes):
+        # A single synchronous writer owns this stage throughout the stream.
+        room, written = self._disk_room(scopes), 0
         target = self._path(name)
         with self._create(target) as f:
             for block in blocks:
-                self._charge(len(block), scopes)
+                written += len(block)
+                if written > room:
+                    raise _DiskLimit()
                 if f.write(block) != len(block):
                     raise OSError(errno.ENOSPC, "short write in web staging")
+        self._add(written, scopes)
         return target
 
     def _create(self, target):
