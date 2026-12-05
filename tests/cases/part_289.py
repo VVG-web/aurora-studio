@@ -172,3 +172,58 @@ def test_web_cache_trimmed_to_byte_limit(tmp):
     # Снимаются именно давние: самая свежая запись обязана пережить ужатие.
     assert "https://site.example/p4" in on_disk["pages"], "снята самая свежая страница"
     assert "снято" in note, f"нет предупреждения об ужатии: {note!r}"
+
+
+
+
+@test
+def test_web_convert_skips_unchanged_asset(tmp):
+    """PERF-003: повторный apply не хэширует и не перезаписывает неизменённое вложение.
+
+    До правки `convert_documents` на каждом apply считал `file_hash` для каждого
+    вложения до сравнения с расшифровкой и не смотрел в манифест страницы, где
+    `sha256` уже лежит.
+    """
+    import hashlib
+
+    import aurora_common as AC
+
+    W = _mod("web_export")
+    out = tmp / "Web"
+    files = out / W.ASSET_DIR
+    files.mkdir(parents=True)
+    body = "Текст приказа, пункт 1.\n" * 30
+    (files / "prikaz.txt").write_text(body, encoding="utf-8")
+    sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    (files / "manifest.json").write_text(json.dumps(
+        {"version": 2, "shared": False,
+         "assets": {"prikaz.txt": {"url": "https://site.example/prikaz.txt",
+                                   "sha256": sha, "stored": "copy"}}}), encoding="utf-8")
+
+    def store(rel, text, src):
+        full = out / rel
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(text, encoding="utf-8")
+
+    hashed = []
+    real_hash = AC.file_hash
+
+    def counting_hash(path):
+        hashed.append(str(path))
+        return real_hash(path)
+
+    with patch.object(AC, "file_hash", counting_hash):
+        first = W.convert_documents(str(out), True, store=store)
+        after_first = len(hashed)
+        transcript = files / "prikaz.md"
+        before = transcript.read_bytes()
+        mtime = transcript.stat().st_mtime_ns
+        second = W.convert_documents(str(out), True, store=store)
+        after_second = len(hashed)
+
+    assert first == 1, "первый apply не перевёл документ"
+    assert second == 0, "неизменённый документ переведён повторно"
+    assert after_second == after_first, (
+        f"повторный apply хэшировал неизменённое: {after_second - after_first} вызовов")
+    assert transcript.read_bytes() == before, "повторный apply изменил расшифровку"
+    assert transcript.stat().st_mtime_ns == mtime, "повторный apply перезаписал расшифровку"
