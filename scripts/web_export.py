@@ -5244,11 +5244,12 @@ def convert_documents(out_dir: str, apply: bool, max_files: int = 500,
     started = _now()
     for rel in dirs:
         files_dir = os.path.join(out_dir, rel)
+        folder = os.path.dirname(rel)
+        if store and folder and web_page_blocked(os.path.join(out_dir, folder, "index.md")):
+            continue
+        assets = load_manifest(out_dir, folder)["assets"] if store else {}
         if store:
-            folder = os.path.dirname(rel)
-            if folder and web_page_blocked(os.path.join(out_dir, folder, "index.md")):
-                continue
-            names = [name for name, ent in load_manifest(out_dir, folder)["assets"].items()
+            names = [name for name, ent in assets.items()
                      if os.path.basename(name) == name and (not folder or not ent.get("shared"))]
         else:
             names = os.listdir(files_dir)
@@ -5257,13 +5258,22 @@ def convert_documents(out_dir: str, apply: bool, max_files: int = 500,
             if not os.path.isfile(src) or os.path.splitext(name)[1].lower() not in OI.SUPPORTED:
                 continue
             dst = OI.transcript_path(src)
-            digest = file_hash(src)
-            if OI.existing_hash(dst) == digest:
+            # Хеш вложения уже лежит в манифесте страницы (PERF-003): им и сверяемся,
+            # не читая файл. Полное хеширование нужно только там, где манифест о файле
+            # молчит — старое зеркало без манифеста или запись без `sha256`.
+            ent = assets.get(name) if isinstance(assets.get(name), dict) else {}
+            digest = str(ent.get("sha256") or ent.get("content_sha256") or "")
+            stamped = OI.existing_hash(dst)
+            if stamped and stamped == digest:
                 continue
             if made >= max_files or (_now() - started) > max_minutes * 60:
                 print(f"     ! конвертация остановлена бюджетом: {made} файлов, "
                       f"{int(_now() - started)} с")
                 return made
+            if not digest:
+                digest = file_hash(src)
+                if stamped and stamped == digest:
+                    continue
             if not apply:
                 made += 1
                 continue
