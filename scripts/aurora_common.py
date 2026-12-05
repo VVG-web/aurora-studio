@@ -2011,16 +2011,23 @@ def _is_ip_literal(h: str) -> bool:
 
 
 @functools.lru_cache(maxsize=100000)
-def _public_suffix(h: str) -> str:
+def _psl_lookup(h: str) -> tuple:
+    """(публичный суффикс, знает ли PSL этот хост).
+
+    Запасной «последний ярлык» нужен, чтобы `registrable_domain` не падал на неизвестном
+    имени, но он НЕ означает, что граница найдена: хостов, которых PSL не знает
+    (`foo.intranet.corp`, опечатка, новый TLD), последний ярлык расширяет границу до
+    чужого соседнего хоста. Поэтому разбор возвращает и признак совпадения с правилом.
+    """
     if not h or _is_ip_literal(h):
-        return h
+        return h, False
     exact, wild, exc = psl_rules()
     labels = h.split(".")
     # Исключение сильнее подстановки: его публичный суффикс — правило без левой метки.
     for i in range(len(labels)):
         suffix = ".".join(labels[i:])
         if suffix in exc:
-            return ".".join(labels[i + 1:]) or suffix
+            return (".".join(labels[i + 1:]) or suffix), True
     best = ""
     for i in range(len(labels)):
         suffix = ".".join(labels[i:])
@@ -2034,7 +2041,11 @@ def _public_suffix(h: str) -> str:
             if len(suffix) > len(best):
                 best = suffix
             break
-    return best or labels[-1]
+    return (best or labels[-1]), bool(best)
+
+
+def _public_suffix(h: str) -> str:
+    return _psl_lookup(h)[0]
 
 
 def public_suffix(host: str) -> str:
@@ -2046,9 +2057,26 @@ def public_suffix(host: str) -> str:
     return _public_suffix(h)
 
 
+def psl_matches(host: str) -> bool:
+    """Знает ли PSL этот хост: есть ли правило, по которому найдена граница.
+
+    Ложь означает «границу считать нельзя»: IP, односоставный хост, `localhost`,
+    неизвестный TLD или внутренний домен, а также случай, когда список не прочитан.
+    ADR-071 §3 требует в таких случаях точный хост и предупреждение.
+    """
+    try:
+        h = canon_domain(host)
+    except ValueError:
+        return False
+    return bool(h) and _psl_lookup(h)[1]
+
+
 @functools.lru_cache(maxsize=100000)
 def _registrable(h: str) -> str:
-    ps = _public_suffix(h)
+    ps, known = _psl_lookup(h)
+    if not known:
+        # Граница не найдена: eTLD+1 выдумывать нельзя, оставляем точный хост.
+        return h
     if not ps or h == ps or not h.endswith("." + ps):
         return h
     head = h[: -(len(ps) + 1)]
