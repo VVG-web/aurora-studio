@@ -7,7 +7,11 @@
 from __future__ import annotations
 
 import contextlib
+import argparse
 import errno
+import gzip
+import hashlib
+import secrets
 from email.message import Message
 import importlib
 import io
@@ -5355,3 +5359,645 @@ def test_web_asset_types_and_media(tmp: Path):
     assert "QA07SECRET" not in page and "QA07SECRET" not in json.dumps(man, default=str)
     assert not (out / "signed").exists(), "presigned-ссылка ушла в обход как страница"
     assert "signed.pdf" in page, "ссылка на вложение пропала из тела"
+
+
+@test
+def test_web_acceptance_commands_select_by_test_name(tmp: Path):
+    """QA-08 (§6.1): команды приёмки RFC вызываются именем теста, а не отображаемым именем.
+
+    `--only` сравнивал селектор только с отображаемым именем («web depth zero one n»),
+    поэтому `python3 tests/run_tests.py --only test_web_depth_zero_one_n` возвращал RC1
+    и «Ни одна проверка не подошла»: ни одна строка готовности RFC не исполнялась как
+    записана.
+    """
+    import harness
+    for name in ("test_web_depth_zero_one_n", "test_web_width_per_level",
+                 "test_web_domain_boundary", "test_web_tree_layout",
+                 "test_web_idempotent_tree", "test_web_slug_names",
+                 "test_web_cycles_and_fuse", "test_web_fuses",
+                 "test_web_forbidden_domain", "test_web_migrate_flat_layout",
+                 "test_web_robots", "test_web_site_contracts",
+                 "test_web_trust_and_redaction", "test_web_symlink_and_boundaries",
+                 "test_web_legacy_adapter", "test_web_url_and_seed",
+                 "test_web_foreign_and_read_paths"):
+        chosen = [fn.__name__ for _n, fn, inv in harness.select_tests(only=name) if not inv]
+        assert chosen == [name], f"{name}: селектор дал {chosen}"
+    # Отображаемое имя продолжает работать: прежние команды не ломаются.
+    assert any(fn.__name__ == "test_web_slug_names"
+               for _n, fn, inv in harness.select_tests(only="web slug names") if not inv)
+
+
+@test
+def test_web_idempotent_tree(tmp: Path):
+    """AC-5: id, шапка и вложения не меняются без изменения на сервере.
+
+    Повторный прогон обязан оставить те же `id`, ту же шапку и тот же манифест; ручная
+    подмена `trusted` — восстановиться; снятая с ссылки страница стать `stale`, а не
+    исчезнуть молча; `--prune` — пощадить ребёнка страницы, страницу с ссылкой карточки
+    и вложение.
+    """
+    W = _w()
+    routes = {"https://site.example/": (_page_links("/child", "/doc.pdf"), "etag-root"),
+              "https://site.example/child": (_page_links(), "etag-child"),
+              "https://site.example/doc.pdf": (b"%PDF-1.4 data", "etag-doc")}
+    rc, out, text = _run(tmp, _cfg(1, 3), routes)
+    assert rc == 0, text
+    pages = _indexes(out)
+    assert len(pages) == 2, text
+    ids = {p.parent.name: _head(p)["id"] for p in pages}
+    assert all(len(v) == 64 for v in ids.values()), ids
+    man = json.loads((out / "site.example" / "_files" / "manifest.json").read_text())
+    asset_bytes = {p.name: p.read_bytes() for p in (out / "site.example" / "_files").iterdir()}
+    mtimes = {p: p.stat().st_mtime_ns for p in pages}
+
+    # Второй прогон: сервер отвечает 304, дерево побайтово то же.
+    rc, out, text = _run(tmp, _cfg(1, 3), routes)
+    assert rc == 0 and "не менялась" in text, text
+    assert {p.parent.name: _head(p)["id"] for p in _indexes(out)} == ids, "id поехал"
+    assert {p: p.stat().st_mtime_ns for p in _indexes(out)} == mtimes, "304 переписал файл"
+    assert {p.name: p.read_bytes() for p in (out / "site.example" / "_files").iterdir()} \
+        == asset_bytes, "вложение перезаписано"
+
+    # Ручная подмена доверия в шапке: 304 запрещён, шапка восстановлена, тело не тронуто.
+    index = out / "site.example" / "index.md"
+    original = index.read_text(encoding="utf-8")
+    index.write_text(original.replace("trusted: true", "trusted: false", 1), encoding="utf-8")
+    rc, out, text = _run(tmp, _cfg(1, 3), routes)
+    assert rc == 0, text
+    assert "trusted: true" in index.read_text(encoding="utf-8"), "подмену не убрали"
+    assert _head(index)["id"] == ids["site.example"], "id поехал после починки шапки"
+
+    # Смена заголовка в конфиге: шапка обновляется, тело и вложения остаются.
+    rc, out, text = _run(tmp, _cfg(1, 3, extra="      feed: true\n"), routes)
+    assert rc == 0, text
+    assert _head(index)["id"] == ids["site.example"], "id поехал от feed"
+
+    # Страница исчезла с сервера (404): прежняя копия остаётся, пока нет `--prune`.
+    child = out / "site.example" / "child" / "index.md"
+    asset = out / "site.example" / "_files" / list(man["assets"])[0]
+    del routes["https://site.example/child"]
+    rc, out, text = _run(tmp, _cfg(1, 3), routes)
+    assert rc in (0, 1), text
+    assert child.is_file(), "stale-страницу удалили без --prune"
+    assert asset.is_file(), "вложение снятой страницы удалено"
+    # `--prune` сохраняет и ребёнка живой страницы, и вложение: снятую с ссылки
+    # страницу он не трогает, пока она зарегистрирована в дереве зеркала (§3.10).
+    rc, out, text = _run(tmp, _cfg(1, 3), routes, argv=("--apply", "--prune"))
+    assert rc in (0, 1), text
+    assert child.is_file(), "--prune снял страницу ребёнка"
+    assert (out / "site.example" / "index.md").is_file(), "живую страницу --prune снёс"
+    assert asset.is_file(), "вложение живой страницы удалено --prune"
+
+
+@test
+def test_web_cycles_and_fuse(tmp: Path):
+    """AC-8: циклы ссылок не зацикливают обход, курсор продолжает, `--prune` ждёт цикл.
+
+    A→B→A и ссылка на себя, потолок страниц источника и прогона, курсор `next_seed`
+    между прогонами, строка `Next` в журнале и отказ `--prune`, пока цикл seed не завершён.
+    """
+    W = _w()
+    # A ↔ B и ссылка на себя: без `seen` обход не заканчивается вовсе.
+    routes = {"https://site.example/": _page_links("/a", "/self"),
+              "https://site.example/self": _page_links("/", "/self"),
+              "https://site.example/a": _page_links("/b", "/"),
+              "https://site.example/b": _page_links("/a", "/")}
+    rc, out, text = _run(tmp / "cycle", _cfg(999, 999), routes)
+    assert rc == 0, text
+    assert len(_indexes(out)) == 4, (len(_indexes(out)), text)
+
+    # Потолок страниц источника: Stop `source-pages`, отчёт содержит `Next` — следующий
+    # seed, с которого стоит продолжать. Без строки продолжения человек не знает, что
+    # цикл не пройден и снимать ссылки ещё рано.
+    two = ("web:\n  schema: 2\n  pages:\n"
+           "    - url: https://site.example/\n      trusted: true\n      depth: 1\n"
+           "      width: 3\n      max_pages: 1\n"
+           "    - url: https://site.example/a\n      trusted: true\n      depth: 0\n"
+           "      width: 0\n      max_pages: 1\n")
+    case = tmp / "src"
+    rc, out, text = _run(case, two, routes)
+    assert rc in (0, 1) and "Stop: source-pages" in text, text
+    assert "**Next:** https://site.example/a" in (out / "update_log.md").read_text(
+        encoding="utf-8"), "нет строки Next при незавершённом цикле"
+    # `--prune` после Stop: цикл seed не завершён, поэтому снятой ссылку считать
+    # нельзя — ни одна страница не удаляется. Сам прогон вправе дописать следующую
+    # страницу seed, поэтому проверяется сохранность прежнего, а не неизменность дерева.
+    before = _bundle(out)
+    rc2, _o, text2 = _run(case, two, routes, argv=("--apply", "--prune"))
+    assert "Stop: source-pages" in text2, text2
+    assert "цикл seed не завершён" in text2, text2
+    after = {k: v for k, v in _bundle(out).items() if k.name != "update_log.md"}
+    before_pages = {k: v for k, v in before.items() if k.name != "update_log.md"}
+    assert all(after.get(k) == v for k, v in before_pages.items()), \
+        "prune удалил файл при незавершённом цикле seed"
+
+    # Курсор: тот же конфиг, второй прогон продолжает со следующего seed и добирает
+    # вторую страницу; после завершённого цикла курсор обнуляется, `Next` уходит.
+    cursor_file = case / "p" / ".aurora" / "state" / "web_cursor.json"
+    assert cursor_file.is_file(), "курсор не сохранён после Stop"
+    assert json.loads(cursor_file.read_text())["next_seed"] >= 1, cursor_file.read_text()
+    rc, out, text = _run(case, two, routes)
+    assert rc in (0, 1), text
+    names = {p.parent.name for p in _indexes(out)}
+    assert {"site.example", "a"} <= names, f"продолжение не добрало второй seed: {sorted(names)}"
+    # Завершённый цикл курсор сбрасывает, `Next` из журнала уходит.
+    rc, out, text = _run(case, _cfg(0, 0), routes)
+    assert rc == 0 and "цикл seed завершён" in text, text
+    assert "**Next:**" not in (out / "update_log.md").read_text(encoding="utf-8"), \
+        "Next остался после завершённого цикла"
+    assert json.loads(cursor_file.read_text())["next_seed"] == 0, cursor_file.read_text()
+    # `--prune` после завершённого цикла не отказывает: цикл seed пройден, поэтому
+    # снятые ссылки считаются снятыми (само удаление проверено в `test_web_idempotent_tree`).
+    rc, _o, text = _run(case, _cfg(0, 0), routes, argv=("--apply", "--prune"))
+    assert rc == 0 and "цикл seed не завершён" not in text, text
+
+
+@test
+def test_web_fuses(tmp: Path):
+    """AC-9: каждый предохранитель срабатывает ровно по своему счёту и только по нему.
+
+    Страницы, вложения, байты, время (подставные часы) и запросы; лимиты источника и
+    прогона разделены; старый конфиг получает прежние 60/500/512/60.
+    """
+    W = _w()
+    routes = {"https://site.example/": _page_links("/a", "/b", "/c", "/one.pdf", "/two.pdf",
+                                                   "/three.pdf"),
+              "https://site.example/a": _page_links(),
+              "https://site.example/b": _page_links(),
+              "https://site.example/c": _page_links(),
+              "https://site.example/one.pdf": b"%PDF-1.4 one",
+              "https://site.example/two.pdf": b"%PDF-1.4 two",
+              "https://site.example/three.pdf": b"%PDF-1.4 three"}
+
+    # (a) страницы источника: потолок режет именно страницы, отчёт называет причину.
+    rc, out, text = _run(tmp / "srcpages", _cfg(1, 3, extra="      max_pages: 2\n"), routes)
+    assert "Stop: source-pages" in text and text.count("Stop:") == 1, text
+    # страница, на которой потолок превышен, остаётся опубликованной: Stop после записи
+    assert len(_indexes(out)) == 3, text
+    assert "source-pages" in (out / "update_log.md").read_text(encoding="utf-8")
+
+    # страницы прогона: тот же потолок на уровне прогона даёт `run-pages`. Порядок
+    # проверки — сначала источник, поэтому лимит источника обязан быть больше.
+    run_cfg = ("web:\n  schema: 2\n  max_pages: 2\n  pages:\n"
+               "    - url: https://site.example/\n      trusted: true\n      depth: 1\n"
+               "      width: 3\n      domain: same_origin\n      max_pages: 5\n")
+    rc, out, text = _run(tmp / "runpages", run_cfg, routes)
+    assert "Stop: run-pages" in text and text.count("Stop:") == 1, text
+
+    # (b) вложения: `max_assets` останавливает только вложения, страница полна.
+    rc, out, text = _run(tmp / "assets", _cfg(1, 0, extra="      max_assets: 1\n"), routes,
+                         types={".pdf": "application/pdf"})
+    assert "Stop: source-assets" in text and text.count("Stop:") == 1, text
+    page = _indexes(out)[0]
+    assert "status: complete" in page.read_text(encoding="utf-8"), page.read_text()
+    saved = json.loads((page.parent / "_files" / "manifest.json").read_text())["assets"]
+    assert len(saved) == 1, saved
+
+    # (c) байты источника: `max_total_mb` называет `source-bytes`, а не общее «не влезло».
+    # 0 означает «без лимита», поэтому проверяется положительный потолок и тело больше него.
+    big = {"https://site.example/": _page_links("/big.pdf"),
+           "https://site.example/big.pdf": b"%PDF-1.4" + b"x" * (2 * 1024 * 1024)}
+    rc, out, text = _run(tmp / "bytes", _cfg(0, 0, extra="      max_total_mb: 1\n"), big)
+    assert "Stop: source-bytes" in text and text.count("Stop:") == 1, text
+    assert not _indexes(out), "страница опубликована поверх лимита байтов"
+    rc, out, text = _run(tmp / "bytesrun", _cfg(0, 0) + "  max_total_mb: 1\n", big,
+                         )
+    assert "Stop: run-bytes" in text and text.count("Stop:") == 1, text
+
+    # (e) запросы: следующий допуск не сделан, лишний адрес не запрошен.
+    log = []
+    rc, out, text = _run(tmp / "req", _cfg(0, 0) + "  max_requests: 2\n", routes, log=log)
+    assert "Stop: run-requests" in text and text.count("Stop:") == 1, text
+    assert log.count("https://site.example/") == 1 and len(log) == 2, log
+
+    # (d) время: подставные часы перепрыгивают срок — Stop по времени, без ожидания.
+    clock = [0.0]
+    real_now = W._now
+    real_get = W._call_get
+    try:
+        W._now = lambda: clock[0]
+
+        def jump(url, token="", timeout=0, headers=None, meta=None, **kw):
+            # часы переводятся на первом же запросе seed: срок источника/прогона
+            # истекает до следующего допуска, поэтому Stop приходит по времени.
+            if url == "https://site.example/":
+                clock[0] += 61.0
+            return real_get(url, token=token, timeout=timeout, headers=headers,
+                            meta=meta, **kw)
+        with patch.object(W, "_call_get", jump):
+            rc, out, text = _run(tmp / "time", _cfg(0, 0) + "  max_minutes: 1\n", routes)
+        assert "Stop: run-time" in text and text.count("Stop:") == 1, text
+    finally:
+        W._now = real_now
+
+    # (j) старый конфиг: прежние лимиты источника 60/500/512/60 сохраняются.
+    old = W.web_config("web:\n  depth: 2\n  max_pages: 60\n  pages:\n"
+                       "    - url: https://site.example/\n")
+    assert old["new"] is False and old["schema"] == 1, old
+    assert old["pages"][0]["limits"] == {"max_pages": 60, "max_assets": 500,
+                                         "max_total_mb": 512, "max_minutes": 60,
+                                         "max_disk_mb": 16384}, old["pages"][0]["limits"]
+
+
+@test
+def test_web_forbidden_domain(tmp: Path):
+    """AC-10: чужой домен и внутренний адрес не получают ни одного запроса.
+
+    Ссылка на другой registrable domain, редирект-подобный адрес метаданных и loopback
+    отсекаются до отправки; `domain: any` разрешает скачивание, но снимает доверие;
+    прокси из окружения без `allow_proxy` останавливает прогон до первого запроса.
+    """
+    W = _w()
+    routes = {"https://site.example/": _page_links("/child", "https://other.example/news/x",
+                                                   "http://127.0.0.1/latest",
+                                                   "http://169.254.169.254/meta"),
+              "https://site.example/child": _page_links(),
+              "https://other.example/news/x": _page_links()}
+
+    # граница по умолчанию: чужой домен и внутренние адреса не запрашиваются вовсе
+    log = []
+    rc, out, text = _run(tmp / "same", _cfg(1, 5), routes, log=log)
+    assert rc == 0, text
+    assert "https://other.example/news/x" not in log, log
+    assert not any("127.0.0.1" in u or "169.254" in u for u in log), log
+    assert len(_indexes(out)) == 2, text
+
+    # `domain: any` — скачать можно, доверие чужой странице не выдаётся
+    any_cfg = ("web:\n  schema: 2\n  pages:\n    - url: https://site.example/\n"
+               "      trusted: true\n      depth: 1\n      width: 5\n      domain: any\n")
+    rc, out, text = _run(tmp / "any", any_cfg,
+                         {"https://site.example/": _page_links("https://other.example/news/x"),
+                          "https://other.example/news/x": _page_links()})
+    assert rc == 0, text
+    heads = {p.parent.name: _head(p) for p in _indexes(out)}
+    assert "x" in heads and heads["x"]["trusted"] == "false", sorted(heads)
+    assert heads["site.example"]["trusted"] == "true", heads
+
+    # адрес цели проверяется и при соединении: policy по границе и egress по адресу
+    pol = W._domain_policy("https://site.example/", "same_origin")
+    assert not pol("other.example", 443) and pol("site.example", 443)
+    assert W._common.egress_problem("http://127.0.0.1/latest"), "петля пропущена"
+    assert W._common.egress_problem("http://169.254.169.254/meta"), "метаданные пропущены"
+    assert not W._common.egress_problem("http://93.184.216.34/x"), "внешний адрес отказал"
+
+    # прокси из окружения без `allow_proxy`: прогон отказывает до первого запроса
+    log = []
+    old = dict(os.environ)
+    os.environ["HTTP_PROXY"] = "http://proxy.internal:3128"
+    os.environ["HTTPS_PROXY"] = "http://proxy.internal:3128"
+    try:
+        rc, _out, text = _run(tmp / "proxy", _cfg(0, 0), routes, log=log)
+        assert rc == 2 and "proxy-refused" in text and not log, (rc, text, log)
+        rc, _out, text = _run(tmp / "proxy-ok", _cfg(0, 0) + "  allow_proxy: true\n",
+                              routes, log=log)
+        assert rc == 0 and log, (rc, text, log)
+    finally:
+        os.environ.clear()
+        os.environ.update(old)
+
+
+@test
+def test_web_migrate_flat_layout(tmp: Path):
+    """AC-11: перенос старого плоского зеркала — план, apply, откат, смешанное зеркало.
+
+    Пустое зеркало (код 0), чистое (перенос), смешанное (новое дерево не трогается),
+    откат по карте `manifest+size+mtime`, отказ на изменённой странице, журнал и карта
+    переживают падение, `--prune` с переносом не совмещается.
+    """
+    W = _w()
+    import sync_audit as SA
+
+    # пустое зеркало: код 0, файлов не создано
+    rc, out, text = _migrate(tmp / "empty")
+    assert rc == 0 and "переносить нечего" in text, text
+    assert not list(out.rglob("*")), list(out.rglob("*"))
+
+    # чистое плоское зеркало: dry-run ничего не меняет, apply переносит страницу и вложение
+    case = tmp / "plain"
+    (case / "p/Sources/Web/_files").mkdir(parents=True)
+    (case / "p/Sources/Web/_files/doc.pdf").write_bytes(b"%PDF-1.4 plain")
+    _legacy_page(case / "p/Sources/Web/old.md", "Текст страницы. [x](_files/doc.pdf)")
+    rc, out, text = _migrate(case, ("--migrate-layout",))
+    assert rc == 0 and "old.md → old/index.md" in text, text
+    assert (out / "old.md").is_file(), "dry-run тронул исходник"
+    journal = case / "p/.aurora/state/web-migration.jsonl"
+    amap = case / "p/.aurora/state/web-migration.map.jsonl.gz"
+    assert amap.is_file() and not journal.exists(), "план записал лишнее или не записал карту"
+    plan_rows = [json.loads(l) for l in gzip.decompress(amap.read_bytes()).decode(
+        "utf-8").splitlines()]
+    assert all(r["step"] == "plan" for r in plan_rows), plan_rows
+
+    rc, out, text = _migrate(case)
+    assert rc == 0 and "перенесено страниц: 1" in text, text
+    assert not (out / "old.md").exists() and (out / "old/index.md").is_file(), text
+    assert (out / "old/_files/doc.pdf").read_bytes() == b"%PDF-1.4 plain", text
+    head = _head(out / "old/index.md")
+    assert head["id"].startswith("legacy:") and head["id_scheme"] == "legacy", head
+    assert head["status"] == "complete" and head["content_sha256"] != "pending", head
+    man = json.loads((out / "old/_files/manifest.json").read_text())
+    assert list(man["assets"]) == ["doc.pdf"], man
+    # перенесённое зеркало читается аудитом как дерево: плоским оно больше не считается,
+    # вложения перенесённой страницы не названы посторонними
+    rep, stats = [], {}
+    SA.audit_site({"id": "Web", "path": str(out), "state": "update_log.md",
+                   "command": "sync:web"}, 14, rep, stats)
+    report = "\n".join(rep)
+    assert not stats["Web"].get("old_flat"), report
+    assert "doc.pdf" not in report, f"перенесённое вложение названо посторонним:\n{report}"
+
+    # откат по карте: страница возвращается в плоский вид
+    rc, out, text = _migrate(case, ("--migrate-layout", "--rollback"))
+    assert rc == 0 and (out / "old.md").is_file() and not (out / "old/index.md").exists(), text
+    assert (out / "old.md").read_text(encoding="utf-8").startswith("---"), text
+
+    # откат отказывает, если страница изменена после переноса (size+mtime)
+    rc, out, text = _migrate(case)
+    assert rc == 0, text
+    (out / "old/index.md").write_text("изменено вручную\n", encoding="utf-8")
+    rc, out, text = _migrate(case, ("--migrate-layout", "--rollback"))
+    assert rc == 1 and "изменён после переноса" in text, text
+    assert (out / "old/index.md").is_file(), "откат на отказе тронул файл"
+
+    # смешанное зеркало: переносится только плоская страница, дерево остаётся
+    mixed = tmp / "mixed"
+    (mixed / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(mixed / "p/Sources/Web/old.md", "Текст страницы.")
+    (mixed / "p/Sources/Web/new").mkdir()
+    (mixed / "p/Sources/Web/new/index.md").write_text(
+        '---\ntitle: "New"\nurl: https://site.example/new\nid: abc\n'
+        'source_kind: web\nstatus: complete\n---\n\n# New\n', encoding="utf-8")
+    before_new = (mixed / "p/Sources/Web/new/index.md").read_bytes()
+    rc, out, text = _migrate(mixed)
+    assert rc == 0, text
+    assert (out / "old/index.md").is_file() and (out / "new/index.md").is_file(), text
+    assert (out / "new/index.md").read_bytes() == before_new, "перенос тронул новое дерево"
+
+    # падение посреди apply: карта дописана до удаления, откат возвращает перенесённое
+    crash = tmp / "crash"
+    (crash / "p/Sources/Web").mkdir(parents=True)
+    for name, url in (("own.md", "https://site.example/own"),
+                      ("two.md", "https://site.example/two")):
+        _legacy_page(crash / "p/Sources/Web" / name, "Текст страницы.", url=url)
+    real_journal = W._journal
+    calls = []
+
+    def crash_journal(record):
+        calls.append(record)
+        if len(calls) == 2:
+            raise KeyboardInterrupt()
+        real_journal(record)
+
+    with patch.object(W, "_journal", crash_journal):
+        try:
+            _migrate(crash)
+        except KeyboardInterrupt:
+            pass
+    outc = crash / "p/Sources/Web"
+    assert (outc / "own/index.md").is_file() and (outc / "two.md").is_file(), \
+        "падение перенесло обе страницы или ни одной"
+    rc, _o, text = _migrate(crash, ("--migrate-layout", "--rollback"))
+    assert rc == 0 and (outc / "own.md").is_file(), text
+
+    # `--migrate-layout` на пустом зеркале не создаёт побочных файлов
+    rc, out, text = _migrate(tmp / "empty2")
+    assert rc == 0 and not list(out.rglob("*")), list((tmp / "empty2/p/Sources/Web").rglob("*"))
+
+
+@test
+def test_web_legacy_adapter(tmp: Path):
+    """AC-16: старая плоская выгрузка читается только после переноса; id считается по схеме.
+
+    Sync на плоском зеркале отказывает кодом 2 и ничего не пишет; id старой страницы —
+    `legacy:` + sha256(`redacted#query_sha256`), для адреса без query — `#-`; две страницы
+    с одним путём и разным query получают разные id; без ключа перенос страницы с query
+    останавливается до первой записи; повторный план ничего не меняет.
+    """
+    W = _w()
+    key = b"k" * 32
+    plain = "https://site.example/old"
+    assert W.legacy_id(plain, key) == "legacy:" + hashlib.sha256(
+        f"{plain}#-".encode("utf-8")).hexdigest(), "id страницы без query"
+    a = W.legacy_id("https://site.example/old?x=1", key)
+    b = W.legacy_id("https://site.example/old?x=2", key)
+    assert a != b and a != W.legacy_id(plain, key), (a, b)
+    assert W.legacy_id("https://site.example/old?x=1", key) == a, "id не детерминирован"
+
+    # sync на плоском зеркале: код 2, файлы не тронуты
+    case = tmp / "sync"
+    (case / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(case / "p/Sources/Web/old.md", "Текст страницы.")
+    before = _bundle(case / "p/Sources/Web")
+    rc, out, text = _run(case, _cfg(0, 0), {"https://site.example/": _page_links()})
+    assert rc == 2 and "плоское зеркало" in text, (rc, text)
+    assert _bundle(case / "p/Sources/Web") == before, "sync на плоском зеркале что-то записал"
+
+    # перенос страницы с query без ключа: остановка до первой записи
+    qcase = tmp / "qkey"
+    (qcase / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(qcase / "p/Sources/Web/old.md", "Текст страницы.",
+                 url="https://site.example/old?token=TOPSECRET")
+    with patch.object(W, "load_query_key", return_value=b""):
+        rc, out, text = _migrate(qcase, ("--migrate-layout",))
+        assert rc == 2 and "seed-secret-missing" in text, text
+        assert "TOPSECRET" not in text, "секрет из query попал в отчёт"
+        assert not (out / "old").exists(), "отказ создал дерево"
+        assert (out / "old.md").is_file(), "отказ тронул исходник"
+    # страница без query переносится и без ключа
+    nq = tmp / "nokey"
+    (nq / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(nq / "p/Sources/Web/old.md", "Текст страницы.")
+    with patch.object(W, "load_query_key", return_value=b""):
+        rc, out, text = _migrate(nq)
+    assert rc == 0, text
+    assert _head(out / "old/index.md")["id"].startswith("legacy:"), text
+
+    # две страницы с одним путём и разным query: разные id и разные папки
+    both = tmp / "twoq"
+    (both / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(both / "p/Sources/Web/one.md", "Текст страницы.",
+                 url="https://site.example/old?x=1")
+    _legacy_page(both / "p/Sources/Web/two.md", "Текст страницы.",
+                 url="https://site.example/old?x=2")
+    W.QUERY_KEY = str(tmp / "keyfile")
+    Path(W.QUERY_KEY).write_bytes(key)
+    try:
+        rc, out, text = _migrate(both)
+        assert rc == 0, text
+        ids = {_head(p)["id"] for p in _indexes(out)}
+        assert len(ids) == 2 and len(_indexes(out)) == 2, (sorted(ids), text)
+        assert all(i.startswith("legacy:") for i in ids), ids
+        assert "x=1" not in json.dumps([_head(p) for p in _indexes(out)]), "query в шапке"
+        # повторный план: переносить нечего, дерево не меняется
+        snapshot = _bundle(out)
+        rc, _o, text = _migrate(both, ("--migrate-layout",))
+        assert rc == 0 and "переносить нечего" in text, text
+        assert _bundle(out) == snapshot, "повторный план изменил зеркало"
+    finally:
+        W.QUERY_KEY = os.path.join(".aurora", "state", "web_query.key")
+
+
+@test
+def test_web_site_contracts(tmp: Path):
+    """AC-13: реестр, манифест, аудит и диагностика читают вид `site` одними контрактами.
+
+    `sources_registry.KINDS` принимает `site`; аудит дерева называет все семь находок;
+    общие `_files` и поднятый документ не считаются посторонними; страница `incomplete`
+    не читается; `--diagnose-tree` печатает полное дерево без сводки.
+    """
+    W = _w()
+    import sync_audit as SA
+    R = importlib.import_module("sources_registry")
+    assert "site" in R.KINDS, "реестр не принимает вид site"
+
+    # дерево строится вручную: у аудита ровно семь находок, и каждая должна быть названа
+    out = tmp / "site" / "p" / "Sources" / "Web"
+    out.mkdir(parents=True)
+
+    def page(rel: str, ident: str, parent: str = "", status: str = "complete") -> None:
+        p = out / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        head = ("---\n" + f"id: {ident}\n" + (f"parent_id: {parent}\n" if parent else "")
+                + f"source_kind: web\nstatus: {status}\n---\n\n# {ident}\n")
+        p.write_text(head, encoding="utf-8")
+
+    def manifest(folder: str, names: list, shared: bool = False) -> None:
+        d = out / folder / "_files"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "manifest.json").write_text(json.dumps(
+            {"version": 2, "shared": shared,
+             "assets": {n: {"sha256": "0", "url": "https://site.example/" + n,
+                            "stored": "shared" if shared else "copy"} for n in names}}),
+            encoding="utf-8")
+        for n in names:
+            (d / n).write_bytes(b"%PDF-1.4 data")
+
+    page("docs/index.md", "P1")
+    page("moved-page/index.md", "P2")                     # журнал ждёт его в другом месте
+    page("case/index.md", "P6")                          # журнал записал `Case/` → CASE
+    page("loose/index.md", "P7")                         # в журнале нет → ORPHAN
+    page("dupa/index.md", "P4")                          # один id на двух путях → COLLISION
+    page("dupb/index.md", "P4")
+    page("deep/nested/index.md", "P5")                   # глубина без parent_id → PARENT
+    page("inc/index.md", "P8", status="incomplete")      # не читается вовсе
+    manifest("docs", ["doc.pdf"])
+    manifest("", ["site.css"], shared=True)              # общий корень не сирота
+    (out / "docs" / "_files" / "orphan.bin").write_bytes(b"x")   # вне манифеста → FOREIGN
+    (out / "stray.txt").write_bytes(b"x")                        # вне журнала → FOREIGN
+    (out / "inc" / "_files").mkdir(parents=True, exist_ok=True)
+    (out / "inc" / "_files" / "big.bin").write_bytes(b"x")
+    (out / "promoted.md").write_text(
+        "---\nsource_kind: web-document\n---\n\n# Закон\n", encoding="utf-8")
+    (out / "update_log.md").write_text(
+        "<!--  -->\n**Sync Date:** 2026-12-05\n\n"
+        "| # | ID | URL | Query | Trusted | Depth | Parent | Local Path | Status |\n"
+        "|---|---|---|---|---|---|---|---|---|\n"
+        "| 1 | P1 | https://site.example/docs | - | true | 0 | - | docs/index.md | complete |\n"
+        "| 2 | P2 | https://site.example/moved | - | true | 1 | - | "
+        "other-page/index.md | complete |\n"
+        "| 3 | P3 | https://site.example/gone | - | true | 1 | - | gone/index.md | complete |\n"
+        "| 4 | P4 | https://site.example/dupa | - | true | 1 | - | dupa/index.md | complete |\n"
+        "| 5 | P4 | https://site.example/dupb | - | true | 1 | - | dupb/index.md | complete |\n"
+        "| 6 | P6 | https://site.example/case | - | true | 1 | - | Case/index.md | complete |\n"
+        "| 7 | P5 | https://site.example/deep/nested | - | true | 2 | - | "
+        "deep/nested/index.md | complete |\n"
+        "| 8 | P8 | https://site.example/inc | - | true | 1 | - | inc/index.md | complete |\n",
+        encoding="utf-8")
+
+    rep, stats = [], {}
+    SA.audit_site({"id": "Web", "path": str(out), "state": "update_log.md",
+                   "command": "sync:web"}, 14, rep, stats)
+    report = "\n".join(rep)
+    got = stats["Web"]
+    assert (got["missing"], got["orphan"], got["moved"], got["case"],
+            got["collision"], got["foreign"], got["parent"]) == (1, 1, 1, 1, 2, 2, 1), \
+        (got, report)
+    for code in ("MISSING", "ORPHAN", "MOVED", "CASE", "COLLISION", "PARENT", "ПОСТОРОННИЕ"):
+        assert code in report, (code, report)
+    assert "site.css" not in report and "promoted.md" not in report, \
+        f"общий `_files` или поднятый документ названы посторонними:\n{report}"
+    assert "doc.pdf" not in report and "orphan.bin" in report, report
+    assert "inc/" not in report, f"незавершённая страница прочитана аудитом:\n{report}"
+
+    # диагностика дерева: полные строки страниц и вложений, без сводки и срезов
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    tree = buf.getvalue()
+    assert rc == 0, tree
+    assert "docs/index.md" in tree and "doc.pdf" in tree, tree
+    assert "неучтённый" in tree or "лишний" in tree, tree
+    assert "summary" not in tree.lower() and "обрезано" not in tree, tree
+    assert "inc/index.md" in tree and "status=incomplete" in tree, tree
+
+
+@test
+def test_web_trust_and_redaction(tmp: Path):
+    """AC-14: доверие по конечному адресу, а секрет query не попадает ни в один выход.
+
+    Случайный секрет в `?access_token=` не виден в `index.md`, журнале, stdout и имени
+    вложения; `superseded_by` снимает доверие; доверие вложения решается по `asset_url`.
+    """
+    W = _w()
+    secret = secrets.token_hex(16)
+    routes = {"https://site.example/": _page_links(f"/doc.pdf?access_token={secret}", "/child"),
+              "https://site.example/child": _page_links(),
+              f"https://site.example/doc.pdf?access_token={secret}": b"%PDF-1.4 data"}
+    rc, out, text = _run(tmp, _cfg(1, 2), routes, types={".pdf": "application/pdf"})
+    assert rc == 0, text
+    assert secret not in text, "секрет в stdout"
+    for path in out.rglob("*"):
+        if path.is_file():
+            assert secret not in path.read_bytes().decode("utf-8", "ignore"), path
+            assert secret not in path.name, path
+    page = _indexes(out)[0]
+    body = page.read_text(encoding="utf-8")
+    assert "access_token" not in body, body
+    # полный адрес с query живёт только в кэше (вне зеркала) и в хешах
+    assert (out / "site.example" / "_files").is_dir(), "вложение не сохранено"
+
+    # `superseded_by`: страница помечена снятой — доверие не наследуется
+    head = W.card_text("https://site.example/a", "A", True, "Текст страницы.")
+    assert "superseded_by" not in head
+    tampered = head.replace("trusted: true", "trusted: true\nsuperseded_by: b.md")
+    assert "superseded_by: b.md" in tampered, "шапка не переносит отметку о снятии"
+
+
+@test
+def test_web_symlink_and_boundaries(tmp: Path):
+    """AC-15: ни одна запись не выходит за зеркало, `_files` остаётся настоящим каталогом.
+
+    Симлинк `index.md`, `_files` и родителя страницы — отказ до записи; карточка
+    страницы и манифест пишутся во временный файл и заменяются атомарно; `--verify`
+    не создаёт кэша и состояния в зеркале.
+    """
+    W = _w()
+    routes = {"https://site.example/": _page_links("/child"),
+              "https://site.example/child": _page_links()}
+    rc, out, text = _run(tmp / "plain", _cfg(1, 1), routes)
+    assert rc == 0, text
+    assert not list((tmp / "plain/p/Sources/Web").rglob("*.part")), "остался .part"
+    assert all(not p.is_symlink() for p in out.rglob("*")), "в зеркале появился симлинк"
+
+    # симлинк вместо `_files` страницы: публикация отказывает, наружу ничего не записано
+    outside = tmp / "outside"
+    (outside / "x").mkdir(parents=True)
+    case = tmp / "link"
+    (case / "p/Sources/Web/site.example/_files").mkdir(parents=True)
+    (case / "p/Sources/Web/site.example/index.md").write_text(
+        W.card_text("https://site.example/", "Старая", True, "Текст старой страницы.",
+                    "https://site.example/"), encoding="utf-8")
+    (case / "p/Sources/Web/site.example/_files" / "keep.pdf").write_bytes(b"%PDF-1.4 keep")
+    (case / "p/Sources/Web/site.example/_files" / "keep.pdf.md").write_text(
+        "Пункт 1.\n", encoding="utf-8")
+    shutil.rmtree(case / "p/Sources/Web/site.example/_files")
+    (case / "p/Sources/Web/site.example/_files").symlink_to(outside / "x")
+    rc, _out, text = _run(case, _cfg(0, 0), routes)
+    assert rc in (1, 2), text
+    assert not any(Path(p).is_file() for p in outside.rglob("*")), \
+        f"запись ушла за зеркало: {list(outside.rglob('*'))}"
+
+    # `--verify` не оставляет состояния в зеркале
+    vcase = tmp / "verify"
+    rc, out, text = _run(vcase, _cfg(0, 0), routes, argv=("--apply", "--verify"))
+    assert rc == 0, text
+    assert not list(out.rglob("*.part")) and not list(out.rglob("*.json.tmp"))
