@@ -172,7 +172,7 @@ def audit_wiki(src: dict, stale_days: int, out: list, stats: dict) -> int:
         out.append(f"- зеркала {src['id']} нет ({root}/) — пропущено\n")
         return 0
     rows, truncated, state_date, bad = parse_wiki_state(root, state_name)
-    files = disk_files(root)
+    files = {rel: full for rel, full in disk_files(root).items() if not os.path.islink(full)}
     out.append(f"## {src['id']} ({root})\n")
     if not rows and not truncated:
         if not files:
@@ -416,7 +416,11 @@ def audit_board(src: dict, stale_days: int, out: list, stats: dict) -> int:
         out.append(f"- зеркала {src['id']} нет ({root}/) — пропущено\n")
         return 0
     rows, latest = parse_board_state(root, state_name)
-    files = disk_files(root)
+    # Ссылки за пределы зеркала не читаем и в инвентаре не показываем: тот же пропуск, что
+    # у `audit_wiki` (SEC-05/QA-06, AC-18). Здесь, а не в `disk_files`: обход и подсчёт
+    # файлов остаются полными, а чтение (`is_promoted_document`, `superseded_documents`)
+    # не доходит до цели ссылки.
+    files = {rel: full for rel, full in disk_files(root).items() if not os.path.islink(full)}
     # Вложения страниц и поднятые из них расшифровки документов — содержимое зеркала, но не
     # выгруженные страницы: строки в состоянии у них нет и быть не должно. Папка вложений у
     # веб-модуля — `_files/`, а `ASSET_DIR_RE` знает только `X_assets/` из Confluence; по

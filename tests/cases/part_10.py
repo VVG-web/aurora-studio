@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+from unittest import SkipTest
 
 from harness import (  # noqa: F401
     KIT,
@@ -2376,3 +2377,112 @@ def test_trust_header_forgery_does_not_depend_on_what_follows_the_forged_rule(tm
     roots = T.trusted_roots(str(kbc), [{"page_id": "77", "title": "Корень", "trusted": True},
                                        {"page_id": "99", "title": "Подмена", "trusted": True}])
     assert roots == [("Sources/Confluence/Root.md", "Корень")], roots
+
+
+@test
+def test_read_paths_do_not_open_a_symlink_outside_the_mirror(tmp: Path):
+    """SEC-05/QA-06 (AC-18): читатели доверия и инвентаря не открывают файл-ссылку за пределы зеркала.
+
+    Симлинк в зеркале обходил границу `real_inside`: `index.md` с `trusted: true`,
+    `source_kind: web`, `status: complete` — и цель где угодно, например Outside —
+    получала «доверие по определению» (`kb_trust.declared_trust` → True, `source_class` →
+    raw). План (`build_plan`), трассировка (`kb_trace_table`) и аудит зеркал
+    (`sync_audit`) читали цель так же. Теперь граница `link_escapes` стоит до чтения
+    шапки: файл-ссылка — не источник, не доверенный, не артефакт и не объект инвентаря.
+    Обычные файлы и ссылки внутри зеркала читаются как раньше.
+    """
+    import importlib
+    sys.path.insert(0, str(SCRIPTS))
+    T = importlib.import_module("kb_trust")
+    BP = importlib.import_module("build_plan")
+    TR = importlib.import_module("kb_trace_table")
+    SA = importlib.import_module("sync_audit")
+    empty = {"direct": {}, "indirect": {}}
+
+    root = make_project(tmp)
+    try:
+        outside = tmp / "outside"
+        outside.mkdir()
+        secret = '---\ntitle: "Утечка"\ntrusted: true\nsource_kind: web\nstatus: complete\n---\n\nсекрет\n'
+        (outside / "чужое.md").write_text(secret, encoding="utf-8")
+        (outside / "ключ").write_text("TOPSECRET\n", encoding="utf-8")
+        web = root / "Sources" / "Web"
+        conf = root / "Sources" / "Confluence"
+        (web / "page").mkdir(parents=True)
+        links = {web / "page" / "index.md": outside / "чужое.md",
+                 web / "link.md": outside / "чужое.md",
+                 web / "secret.md": outside / "ключ",
+                 conf / "Ссылка.md": outside / "чужое.md"}
+        for link, target in links.items():
+            link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink(target, link)
+            except OSError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                    raise SkipTest("Windows без права SeCreateSymbolicLinkPrivilege") from exc
+                raise
+        # контроль: настоящий файл зеркала читается и доверяется как раньше
+        (web / "ok.md").write_text('---\ntitle: "Закон"\nurl: https://x\ntrusted: true\n'
+                                   'source_kind: web\n---\n\nТекст.\n', encoding="utf-8")
+        (conf / "Настоящая.md").write_text("# Настоящая\n\n" + "слово " * 60 + "\n", encoding="utf-8")
+        (conf / "Внутренняя.md").symlink_to(conf / "Настоящая.md")
+    except (OSError, NotImplementedError):
+        return      # без прав на ссылки (Windows) проверять нечего
+
+    # 1. kb_trust: доверие и класс — до чтения шапки, по самой ссылке.
+    assert T.declared_trust(str(web / "page" / "index.md")) is False, \
+        "симлинк index.md объявил цель доверенной"
+    assert T.declared_trust(str(web / "secret.md")) is False
+    assert T.declared_trust(str(web / "ok.md")) is True, "обычный файл перестал читаться"
+    cwd = os.getcwd()
+    os.chdir(root)
+    try:
+        cls, why = T.source_class("Sources/Web/page/index.md", empty, {}, set(), set())
+        assert cls == "draft" and "ссылка" in why, (cls, why)
+        # контроль: обычный файл зеркала по-прежнему получает класс по правилам
+        assert T.source_class("Sources/Web/ok.md", empty, {}, set(), set())[0] == "raw"
+    finally:
+        os.chdir(cwd)
+
+    # 2. build_plan: файл-ссылка — не источник; ссылка внутри зеркала — источник.
+    assert BP.is_source_file(str(web / "link.md")) is False
+    assert BP.is_source_file(str(web / "secret.md")) is False
+    assert BP.is_source_file(str(conf / "Ссылка.md")) is False
+    assert BP.is_source_file(str(web / "ok.md")) is True
+    assert BP.is_source_file(str(conf / "Внутренняя.md")) is True, "ссылка внутри зеркала выпала из плана"
+
+    # 3. sync_audit: аудиты и обнаружение шапок не открывают цель ссылки.
+    out, stats = [], {}
+    SA.audit_wiki({"id": "Web", "path": str(web), "state": "update_log.md", "kind": "wiki"},
+                  30, out, stats)
+    text = "\n".join(out)
+    assert "чужое" not in text and "TOPSECRET" not in text, text
+    # доска: ссылка не попадает в инвентарь и не читается `superseded_documents`
+    board = tmp / "board"
+    board.mkdir()
+    (board / "update_log.md").write_text("| AB-1 | Задача | 2026-12-01 |\n", encoding="utf-8")
+    try:
+        os.symlink(outside / "чужое.md", board / "AB-2.md")
+    except OSError:
+        pass
+    bout, bstats = [], {}
+    SA.audit_board({"id": "Board", "path": str(board), "state": "update_log.md", "kind": "board"},
+                   30, bout, bstats)
+    btext = "\n".join(bout)
+    assert "чужое" not in btext and "AB-2" not in btext and "TOPSECRET" not in btext, btext
+    odd = dict(SA.odd_head_files(str(web)))
+    assert "link.md" not in odd and "secret.md" not in odd and "page/index.md" not in odd, odd
+    dup = dict(SA.duplicate_head_files(str(web)))
+    assert "link.md" not in dup and "secret.md" not in dup, dup
+
+    # 4. kb_trace_table: файл-ссылка в зеркале артефактов — не артефакт трассировки.
+    conf_m = root / "Sources" / "Confluence"
+    (conf_m / "Алгоритм.md").write_text('---\ntitle: "Алгоритм"\n---\n\nТело.\n', encoding="utf-8")
+    try:
+        os.symlink(outside / "чужое.md", conf_m / "Подмена.md")
+    except OSError:
+        pass
+    tasks, arts = TR.collect(str(root))
+    paths = {a["path"] for a in arts} | {t["path"] for t in tasks}
+    assert "Sources/Confluence/Подмена.md" not in paths, paths
+    assert "Sources/Confluence/Ссылка.md" not in paths, paths

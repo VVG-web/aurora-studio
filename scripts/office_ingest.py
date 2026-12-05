@@ -44,6 +44,8 @@ Confluence, а часть знания лежит в схемах draw.io и м�
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -518,13 +520,167 @@ def _streams(data: bytes):
         pos = end + len(b"endstream")
 
 
+def _pdf_active_verdict(data: bytes) -> str | None:
+    """Вердикт по буферу (сырому или распакованному): активное имя — `pdf-active-content`, словарь действия — `pdf-unverified`."""
+    for name in _PDF_ACTIVE:
+        if re.search(re.escape(name) + rb"(?=[\s<>\[\]()/{}%]|$)", data):
+            return "pdf-active-content"
+    if _PDF_ACTION_RE.search(data):
+        return "pdf-unverified"
+    return None
+
+
+def _pdf_decode_stream(chunk: bytes, filters: list) -> tuple:
+    """Распаковать поток по списку фильтров (применяются справа налево, как в PDF):
+    (распакованные данные, ошибка).
+
+    Поддержаны только фильтры, чей результат можно прочитать целиком: `FlateDecode` (zlib),
+    `LZWDecode`, `ASCII85Decode`, `RunLengthDecode`. Любой другой фильтр (`Crypt`, `DCTDecode`,
+    `JPXDecode`, `CCITTFaxDecode`, …) или недекодируемый поток — ошибка: вызывающий обязан
+    пометить документ `pdf-unverified`, иначе активное содержимое спряталось бы за фильтром,
+    который прескан не разбирает (SEC-07).
+    """
+    out = chunk
+    for name in reversed(filters):
+        if name not in (b"/FlateDecode", b"/LZWDecode", b"/ASCII85Decode", b"/RunLengthDecode"):
+            return b"", f"фильтр {name.decode('ascii', 'replace')} не разбирается пресканом"
+        decoded, err = _pdf_apply_filter(out, name)
+        if err:
+            return b"", err
+        if len(decoded) > MAX_UNPACKED_MB * 1024 * 1024:
+            return b"", "превышен предел распаковки"
+        out = decoded
+    return out, ""
+
+
+def _pdf_apply_filter(data: bytes, name: bytes) -> tuple:
+    """Один фильтр: (результат, ошибка)."""
+    if name == b"/FlateDecode":
+        try:
+            d = zlib.decompressobj()
+            out = d.decompress(data, MAX_UNPACKED_MB * 1024 * 1024 + 1)
+            if d.unconsumed_tail or len(out) > MAX_UNPACKED_MB * 1024 * 1024:
+                return b"", "превышен предел распаковки"
+            return out, ""
+        except zlib.error:
+            return b"", "поток не декодируется пресканом"
+    if name == b"/ASCII85Decode":
+        # `<~`…`~>` — обёртка PDF (adobe); без неё допустимы «голые» данные и хвост `~`.
+        stripped = data.strip()
+        for cand in ([stripped[2:-2]] if stripped.startswith(b"<~") and stripped.endswith(b"~>")
+                     else [stripped.rstrip(b"~"), stripped]):
+            try:
+                out = base64.a85decode(cand)
+                if len(out) > MAX_UNPACKED_MB * 1024 * 1024:
+                    return b"", "превышен предел распаковки"
+                return out, ""
+            except (ValueError, binascii.Error):
+                continue
+        return b"", "поток не декодируется пресканом"
+    if name == b"/LZWDecode":
+        try:
+            out = _pdf_lzw_decode(data)
+            if len(out) > MAX_UNPACKED_MB * 1024 * 1024:
+                return b"", "превышен предел распаковки"
+            return out, ""
+        except (ValueError, IndexError):
+            return b"", "поток не декодируется пресканом"
+    if name == b"/RunLengthDecode":
+        try:
+            out = _pdf_rle_unflatten(data)
+            if len(out) > MAX_UNPACKED_MB * 1024 * 1024:
+                return b"", "превышен предел распаковки"
+            return out, ""
+        except (ValueError, IndexError):
+            return b"", "поток не декодируется пресканом"
+    return b"", f"фильтр {name.decode('ascii', 'replace')} не разбирается пресканом"
+
+
+def _pdf_rle_unflatten(data: bytes) -> bytes:
+    """`RunLengthDecode`: байт 128 — конец; 0..127 — следующие b+1 байт литералы;
+    129..255 — повторить следующий байт (b-127) раз."""
+    out = bytearray()
+    i = 0
+    n = len(data)
+    while i < n:
+        b = data[i]
+        i += 1
+        if b == 128:
+            break
+        if i >= n:
+            raise ValueError("обрезанный RunLength")
+        if b < 128:
+            out += data[i:i + b + 1]
+            i += b + 1
+        else:
+            out += data[i:i + 1] * (b - 127)
+            i += 1
+    return bytes(out)
+
+
+_PDF_LZW_CLEAR = 256
+_PDF_LZW_EOD = 257
+
+
+def _pdf_lzw_decode(data: bytes) -> bytes:
+    """`LZWDecode` (PDF, предопределённый словарь, early change): поток кодов по 9 бит с ростом."""
+    out = bytearray()
+    table: list = [bytes([i]) for i in range(256)] + [b"", b""]
+    width = 9
+    prev: bytes | None = None
+    total_bits = len(data) * 8
+    whole = int.from_bytes(data, "big")
+    pos = 0
+    while pos + width <= total_bits:
+        code = (whole >> (total_bits - pos - width)) & ((1 << width) - 1)
+        pos += width
+        if code == _PDF_LZW_CLEAR:
+            table = [bytes([i]) for i in range(256)] + [b"", b""]
+            width = 9
+            prev = None
+            continue
+        if code == _PDF_LZW_EOD:
+            break
+        if code < len(table):
+            entry = table[code]
+        elif code == len(table) and prev is not None:
+            entry = prev + prev[:1]
+        else:
+            raise ValueError("LZW: код вне словаря")
+        out += entry
+        if prev is not None:
+            table.append(prev + entry[:1])
+        prev = entry
+        if len(table) + 1 >= (1 << width) and width < 12:
+            width += 1
+    return bytes(out)
+
+
+def _pdf_stream_filters(data: bytes, start: int, end: int) -> list:
+    """Значения `/Filter` потока: объект, массив или пусто. Синтаксис разбирается грубо —
+    важен сам факт фильтра, а не его точный состав: любой фильтр без поддержки = `unverified`."""
+    dict_start = data.rfind(b"<<", max(0, start - 4096), start)
+    if dict_start < 0:
+        return []
+    head = data[dict_start:start]
+    m = re.search(rb"/Filter\s*(\[[^\]]*\]|/\w+)", head)
+    if not m:
+        return []
+    val = m.group(1)
+    if val.startswith(b"["):
+        return re.findall(rb"/\w+", val)
+    return [val]
+
+
 def pdf_precheck(path: str) -> str:
     """`ok` | `pdf-active-content` | `pdf-unverified`.
 
     Читается не больше 50 МБ (хвост большего файла не проверить — значит, `unverified`).
-    Имена проверяются и в сыром виде, и после `#XX`; потоки распаковываются с пределом
-    200 МБ. Любой `/A`/`/AA`, `/Encrypt`, нераспакованный `/ObjStm` — `unverified`:
-    лучше пропустить документ, чем исполнить действие.
+    Имена проверяются и в сыром виде, и после `#XX`; потоки декодируются с пределом
+    200 МБ. Любой `/A`/`/AA`, `/Encrypt`, нераспакованный `/ObjStm`, поток с фильтром без
+    поддержки (`Crypt`, `DCTDecode`, …) или недекодируемый поток — `unverified`: лучше
+    пропустить документ, чем исполнить действие или пропустить активное содержимое,
+    спрятанное за фильтром (SEC-07).
     """
     try:
         size = os.path.getsize(path)
@@ -537,12 +693,10 @@ def pdf_precheck(path: str) -> str:
     if not data.startswith(b"%PDF"):
         return "pdf-unverified"
     plain = _PDF_HEX_RE.sub(lambda m: bytes([int(m.group(1), 16)]), data)
-    for name in _PDF_ACTIVE:
-        if re.search(re.escape(name) + rb"(?=[\s<>\[\]()/{}%]|$)", plain):
-            return "pdf-active-content"
+    verdict = _pdf_active_verdict(plain)
+    if verdict:
+        return verdict
     if b"/Encrypt" in plain:
-        return "pdf-unverified"
-    if _PDF_ACTION_RE.search(plain):
         return "pdf-unverified"
     object_streams = b"/ObjStm" in plain
     inflated_total = 0
@@ -551,24 +705,27 @@ def pdf_precheck(path: str) -> str:
         chunk = plain[start:end]
         if not chunk:
             continue
-        try:
-            d = zlib.decompressobj()
-            out = d.decompress(chunk, MAX_UNPACKED_MB * 1024 * 1024 + 1)
-            if d.unconsumed_tail or len(out) > MAX_UNPACKED_MB * 1024 * 1024:
+        filters = _pdf_stream_filters(plain, start, end)
+        if filters and not all(f in (b"/FlateDecode", b"/LZWDecode", b"/ASCII85Decode",
+                                     b"/RunLengthDecode") for f in filters):
+            # Фильтр, который прескан не разбирает (Crypt, изображение, fax, …): содержимое
+            # потока не проверено — документ не проходит.
+            return "pdf-unverified"
+        out = chunk
+        if filters:
+            decoded, err = _pdf_decode_stream(chunk, filters)
+            if err:
                 return "pdf-unverified"
+            out = decoded
             inflated_total += len(out)
             if inflated_total > MAX_UNPACKED_MB * 1024 * 1024:
                 return "pdf-unverified"
-        except zlib.error:
-            continue
         if not out:
             continue
         inflated_any = True
-        for name in _PDF_ACTIVE:
-            if re.search(re.escape(name) + rb"(?=[\s<>\[\]()/{}%]|$)", out):
-                return "pdf-active-content"
-        if _PDF_ACTION_RE.search(out):
-            return "pdf-unverified"
+        verdict = _pdf_active_verdict(out)
+        if verdict:
+            return verdict
     if object_streams and not inflated_any:
         # `/ObjStm` есть, а разрешить его нечем: активное содержимое могло быть внутри.
         return "pdf-unverified"

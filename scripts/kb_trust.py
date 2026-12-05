@@ -45,7 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aurora_common import (OWN_LIFECYCLE, card_type, is_meeting, branch_kind, LEGACY_TRUSTED_BRANCHES, ASSUMPTION_STATUSES_DEFAULT, SERVICE_STATUS,  # noqa: E402
                            TRUST_STATUSES_DEFAULT, TRUSTED_BRANCHES_DEFAULT,
                            TRUSTED_SOURCES_DEFAULT, card_sources, config_list, frontmatter,
-                           service_dirs, sync_roots,
+                           link_escapes, service_dirs, sync_roots,
                            is_placeholder, split_frontmatter,
                            walk_md, with_fields)
 
@@ -250,6 +250,10 @@ def declared_trust(src: str):
         return False
     if not os.path.isfile(src):
         return None
+    if link_escapes(src):
+        # Ссылка наружу или на секрет: шапку такого файла не читаем вовсе (SEC-05/QA-06,
+        # AC-18). Доверие выдаётся файлу зеркала, а не цели ссылки.
+        return False
     head, state = file_head(src)
     if state == "none":
         return None
@@ -279,6 +283,11 @@ def source_class(src: str, table: dict, statuses: dict, trust: set, draft: set,
     src = (src or "").replace("\\", "/")
     if web_page_blocked(src):
         return "draft", "публикация веб-страницы не подтверждена"
+    if link_escapes(src):
+        # Ссылка наружу или на секрет: файл вне зеркала не источник и не документ (SEC-05/QA-06,
+        # AC-18). Доверие по пути (`Raw/`, доверенный корень) тоже не выдаётся: путь ведёт
+        # не туда, куда показывает имя.
+        return "draft", "источник — ссылка за пределы проекта: доверие не выдаётся"
     if is_meeting(src):
         # Стенограмма лежит в `Raw/`, но это не подписанный документ: сказанное на встрече,
         # а не записанное. До 1.132.0 она шла общим правилом `Raw/` — и первый же разбор
