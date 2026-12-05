@@ -3660,6 +3660,16 @@ class TreeRun:
                 return False
             if not (known.get("etag") or known.get("modified")):
                 return False
+            if not url:
+                return False
+            # `cache_usable` — тот самый гейт условного запроса: конвертер, свежесть
+            # записи и совпадение настроек страницы (доверие, seed, лента). Без него
+            # решение зависело только от наличия etag, а просроченная или разошедшаяся
+            # с конфигом запись отвечала «не менялась».
+            if not cache_usable(known, self.mirror.out, bool(entry["trusted"]),
+                                entry["url"], bool(self._entry_feed(entry, url)),
+                                utc_today()):
+                return False
             return self._disk_ok(known, url)
         except Exception:
             return False
