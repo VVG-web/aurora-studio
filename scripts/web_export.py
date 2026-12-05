@@ -172,6 +172,12 @@ ABS_NETWORK_MB = 10_240        # сетевых МиБ на один прого�
 ABS_MINUTES = 360              # минут на один прогон
 ABS_REQUESTS = 1_000_000       # запросов на прогон: прежний hard cap 0019, настройка его не снимает
 
+# Допуск отчёта (RFC 0020 §4.2, AC-4, решение владельца 1A): 20 000 000 байт UTF-8 и
+# 100 000 строк данных — строгий предел допуска компактной записи независимо от геометрии.
+# Считаются оба устанавливаемых образа: с `Continuation` и с подтверждённым `Next`.
+REPORT_ROWS_MAX = 100_000
+REPORT_BYTES_MAX = 20_000_000
+
 
 # --------------------------------------------------------------- замеры прогона (timing)
 # Контракт v2: публичные сигнатуры не меняются, трассер живёт в приватном `_TRACER`,
@@ -1261,6 +1267,14 @@ class _DiskLimit(Stop):
         super().__init__("disk-budget")
 
 
+class _ReportRefusal(Stop):
+    """Отчёт не проходит допуск (RFC 0020 §4.2): прежний журнал и курсор неизменны, RC2."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class _DiskVolumeUnverified(OSError):
     """Том или его привязка не подтверждены: допуска нет, а не нулевой оценки."""
 
@@ -1452,6 +1466,244 @@ def verify_disk_admission(opt, out):
                           copies=[(temp_root, bound), (temp_root, bound)],
                           extra=[(temp_root, DISK_VERIFY_RESERVE_MIB)])
     return disk_admission_report(rows), rows
+
+
+# Разрядность, которой резервируются счётчики и номер строки: верхняя граница разряда
+# допустимого отчёта (RFC 0020 §4.2: «разрядность номеров и счётчиков»). В резерве номер
+# и счётчики считаются максимально широкими, фактический итог проверяется перед мутацией.
+REPORT_DIGITS = len(str(REPORT_ROWS_MAX))
+
+# Верхняя граница ячеек, неизвестных до конца единицы работы. Номер резервируется
+# максимально широким, `Next` — длиной предельного адреса, статус — длиной самого
+# длинного исхода вместе с причиной Stop. Резерв обязателен (RFC 0020 §4.2): он
+# покрывает все обязательные исходы единицы, а фактические значения сверяются перед
+# мутацией, поэтому завышение безопасно, а занижение — отказ.
+REPORT_STATUS_MAX = 64          # статус плюс « · причина Stop»
+REPORT_NEXT_MAX = 2048          # **Next:** — предельная длина seed-адреса
+# `Local Path` — путь внутри зеркала: (глубина + 1) папок по `path_budget.SITE_SLUG`
+# плюс `index.md`. Глубина ограничена геометрией `path_budget`, а не числом страниц.
+REPORT_LOCAL_MAX = 64 * (80 + 1) + len("index.md")
+REPORT_SKIP_MAX = 3 * 1024 * 1024   # блок пропущенных вложений одной страницы
+REPORT_HEAD_MAX = 4096              # **Stop:** с причиной и **Attachments:**
+
+
+class ReportBudget:
+    """Допуск отчёта (RFC 0020 §4.2, AC-4, решение владельца 1A).
+
+    Единственный источник правды для отчёта: те же строки, что считает допуск, пишет
+    `_write_journal`. Считает оба устанавливаемых образа: с `Continuation` и с
+    подтверждённым `Next`. Порог строгий и не зависит от геометрии: до 100 000 строк
+    данных и до 20 000 000 байт UTF-8 включительно в каждом образе, с учётом шапки,
+    LF, счётчиков, диагностических блоков и сохранённых `kept`/`stale`.
+
+    Дельты считаются по идентичности строки: сериализованный размер хранится на строку,
+    весь отчёт на страницу не сериализуется. Усечения и подстановки значения нет:
+    вместо них отказ. Резерв одной единицы работы берётся до её допуска верхней
+    границей, фактические значения сверяются перед мутацией.
+    """
+
+    def __init__(self, mirror, *, compact=False, rows_max=None, bytes_max=None, digits=None):
+        # Пороги читаются в момент вызова, а не в момент определения класса: тест сверяет
+        # отказ на малых границах, не переписывая класс и не подменяя сам допуск.
+        self.mirror = mirror
+        self.compact = compact
+        self.rows_max = REPORT_ROWS_MAX if rows_max is None else rows_max
+        self.bytes_max = REPORT_BYTES_MAX if bytes_max is None else bytes_max
+        self.digits = REPORT_DIGITS if digits is None else digits
+        self.columns = mirror.columns
+        self.rows: dict = {}      # идентичность строки -> байты сериализованной строки
+        self.row_total = 0        # байты всех строк данных: свёрка допуска за O(1)
+        self.head: list = []      # строки шапки (без счётчика страниц)
+        self.extra: list = []     # **Attachments**, **Stop**
+        self.skip_bytes = 0       # блоки пропущенных вложений
+        self._skip_reserve = 0    # резерв байтов пропущенных вложений незакрытых единиц
+        self._head_reserve = 0    # резерв строк вне таблицы, растущий с единицами работы
+        self.problem = ""
+        self.exact = 0            # точные байты худшей формы после финальной сверки
+
+    # ------------------------------------------------------------- сериализация
+    @staticmethod
+    def line_bytes(text) -> int:
+        """Байты строки вместе с LF: отчёт собирается построчно."""
+        return len(str(text).encode("utf-8")) + 1
+
+    def data_row(self, cells) -> str:
+        """Строка данных: сериализация зеркала, а не своя копия (см. `SiteMirror.data_row`)."""
+        return self.mirror.data_row(cells)
+
+    @staticmethod
+    def row_key(rec) -> str:
+        """Идентичность строки: та же, что у слияния журнала."""
+        return str(rec.get("id") or f"path:{rec.get('rel', '')}")
+
+    def unrepresentable(self, cells) -> bool:
+        """Строка непредставима, если ячейка разрушает таблицу: `|` или перевод строки.
+
+        Только компактный режим (RFC 0020 §4.2): в нём нет отбивки, поэтому ведущий или
+        замыкающий пробел ячейки был бы потерян при разборе. Обычный режим остаётся как есть.
+        """
+        for cell in cells:
+            text = str(cell)
+            if any(ch in text for ch in ("|", "\n", "\r")):
+                return True
+            if self.compact and text != text.strip():
+                return True
+        return False
+
+    def row_bytes(self, cells) -> int:
+        """Байты строки данных с номером максимальной ширины: резерв не зависит от позиции."""
+        return self.line_bytes(self.data_row(["9" * self.digits,
+                                               *[str(c) for c in cells]]))
+
+    def _set_row(self, key, nbytes):
+        self.row_total += nbytes - self.rows.get(key, 0)
+        self.rows[key] = nbytes
+
+    def _drop_row(self, key):
+        self.row_total -= self.rows.pop(key, 0)
+
+    # --------------------------------------------------------------- резерв
+    def add(self, rec):
+        """Фактическая строка: байты по её реальным ячейкам. Возвращает причину отказа.
+
+        Ячейка, разрушающая таблицу, не станет представимой ни какой остановкой прогона,
+        поэтому она отказ сразу (`problem`); перерасход объёма — только признак, его
+        решает `final_check`.
+        """
+        cells = self.mirror.row_cells(rec)
+        if self.unrepresentable(cells):
+            self.problem = self.problem or "report-row-unrepresentable"
+        else:
+            self._set_row(self.row_key(rec), self.row_bytes(cells))
+        return self.check()
+
+    def reserve(self, *, url, rel_max=None, status_max=None, depth="", parent=""):
+        """Верхняя граница строк и байтов одной единицы работы до её допуска.
+
+        Ячейки, неизвестные до конца единицы (итоговый адрес, путь, статус), резервируются
+        верхней границей, поэтому резерв не зависит от исхода и не уменьшается при росте
+        счётчика. Границы берутся из модульных констант в момент вызова, а не в момент
+        определения: тест сверяет остановку на малых границах, не переписывая класс.
+        Рядом резервируются байты вне таблицы, которые единица может добавить: блок
+        пропущенных вложений и строку `Stop` с причиной. Возвращает причину перерасхода
+        или пустую строку.
+        """
+        rel_max = REPORT_LOCAL_MAX if rel_max is None else rel_max
+        status_max = REPORT_STATUS_MAX if status_max is None else status_max
+        cells = ["9" * 64, str(url), "9" * 16, "yes", str(depth), parent or "-",
+                 "x" * rel_max, "x" * status_max]
+        if self.unrepresentable(cells):
+            self.problem = self.problem or "report-row-unrepresentable"
+            return self.problem
+        self._set_row(f"reserve:{url}", self.row_bytes(cells))
+        self._skip_reserve += REPORT_SKIP_MAX
+        self._head_reserve += REPORT_HEAD_MAX
+        return self.check()
+
+    def release(self, url):
+        self._drop_row(f"reserve:{url}")
+        self._skip_reserve = max(0, self._skip_reserve - REPORT_SKIP_MAX)
+        self._head_reserve = max(0, self._head_reserve - REPORT_HEAD_MAX)
+
+    def skip_add(self, member):
+        """Байты блока пропущенных вложений: в отчёт входит расжатое содержимое."""
+        self.skip_bytes += int(member)
+
+    def clear_reserves(self):
+        """Снять незакрытые резервы: фактические значения уже посчитаны построчно."""
+        for key in [k for k in self.rows if k.startswith("reserve:")]:
+            self._drop_row(key)
+        self._skip_reserve = self._head_reserve = 0
+
+    def load_previous(self):
+        """Начальный образ: строки прошлого журнала (`kept`/`stale` включительно).
+
+        Непроверяемое чтение — `report-read-failed`: нулевая оценка прошлого отчёта
+        означала бы допуск без знания объёма. Превышение прошлого журнала — отказ
+        сразу: работа ещё не начиналась, мутаций нет.
+        """
+        try:
+            cells = self.mirror.previous()
+        except OSError:
+            self.problem = "report-read-failed"
+            return self.problem
+        for rec in cells.values():
+            reason = self.add(rec)
+            if reason:
+                self.problem = reason
+                return self.problem
+        return ""
+
+    # ------------------------------------------------------------- образы
+    def continuation_tail(self, requests=0, confirmed=0, robots=0, response="") -> list:
+        # Счётчики резервируются максимально широими разрядами: `requests` — число запросов,
+        # байтные счётчики — на 12 разрядов шире (терабайты). Умножать строку на `10**12`
+        # нельзя: это попытка построить терабайтный текст, а не граница его длины.
+        n = "9" * self.digits
+        wide = "9" * (self.digits + 12)
+        return ["**Continuation:** не подтверждено этим отчётом",
+                f"**Requests:** {requests or n}",
+                f"**Confirmed bytes:** {confirmed or wide}",
+                f"**Robots bytes:** {robots or wide}",
+                f"**Network response:** {response or 'x' * 8} · {_UNKNOWN_RESPONSE}"]
+
+    def next_tail(self, next_seed="") -> list:
+        return [f"**Next:** {next_seed or 'x' * REPORT_NEXT_MAX}"]
+
+    def table_frame(self) -> list:
+        return ["", "| " + " | ".join(self.columns) + " |", "|" + "---|" * len(self.columns)]
+
+    def head_lines(self, count) -> list:
+        return self.mirror.state_head(count)
+
+    def final_check(self, *, head, extra, table, skip_bytes, tails) -> str:
+        """Точный итог обеих устанавливаемых форм перед мутацией.
+
+        Резерв консервативен, поэтому финальная сверка обязана сравнить фактические байты
+        с порогом: пустая строка — обе формы помещаются, отказ выносится до записи.
+        """
+        rows = max(0, len(table) - 3)      # пустая строка, шапка колонок, разделитель
+        fixed = (sum(self.line_bytes(line) for line in chain(head, extra, table))
+                 + int(skip_bytes))
+        self.exact = max(fixed + sum(self.line_bytes(line) for line in tail) for tail in tails)
+        if rows > self.rows_max or self.exact > self.bytes_max:
+            self.problem = self.problem or "report-too-large"
+        return self.problem
+
+    def form_bytes(self, tail) -> int:
+        fixed = sum(self.line_bytes(line) for line in
+                    chain(self.head_lines(len(self.rows)), self.extra, tail,
+                          self.table_frame()))
+        return (fixed + self.row_total + self.skip_bytes + self._skip_reserve
+                + self._head_reserve)
+
+    def forms(self) -> tuple:
+        """Байты обоих устанавливаемых образов: (с `Continuation`, с подтверждённым `Next`)."""
+        return (self.form_bytes(self.continuation_tail()),
+                self.form_bytes(self.next_tail()))
+
+    def check(self):
+        """Признак перерасхода: пустая строка — оба образа помещаются.
+
+        Это консервативная граница по ходу прогона, а не отказ: резерв завышен
+        намеренно, поэтому перерасход резерва останавливает обход (`Stop`), а решение
+        об отказе выносит только точная сверка `final_check` перед мутацией. Исключение
+        — разрушающая таблица ячейка: её не исправит остановка, её помечает `add`.
+        """
+        if len(self.rows) > self.rows_max or (self.rows and max(self.forms()) > self.bytes_max):
+            return "report-too-large"
+        return self.problem
+
+    def report(self) -> str:
+        """Что сообщить: исход и числа. Причина одна, исходный значение не раскрывается."""
+        if self.problem == "report-row-unrepresentable":
+            return self.problem
+        if self.problem == "report-read-failed":
+            return self.problem
+        cont, nxt = self.forms()
+        return (f"{self.problem}: строк {len(self.rows)} из {self.rows_max}, "
+                f"байт {max(cont, nxt)} из {self.bytes_max} "
+                f"(образы: Continuation {cont}, Next {nxt})")
 
 
 @lru_cache(maxsize=1)
@@ -3290,6 +3542,7 @@ class TreeRun:
         self.robots = Robots()
         self.rows = []
         self.skipped_assets = []
+        self.report = None        # допуск отчёта (RFC 0020 §4.2); штатный Apply задаёт его
         self.tree = {}
         self.asset_seen = {}
         self.asset_index = {}
@@ -3365,8 +3618,25 @@ class TreeRun:
         if not operation.pause(delay):
             raise _RobotsDeferred("robots-crawl-delay")
 
+    def _journal_rec(self, rec):
+        """Как запись попадёт в журнал, либо `None`, если страница в него нейдёт.
+
+        Допуск обязан считать ровно те байты, что потом пишутся, иначе он расходится с
+        итоговой заменой. Путь страницы известен только дереву, поэтому подставляется
+        здесь. Строка без узла дерева в журнале не держится (`state_merge` сверяет файл),
+        и резерв под неё был бы ложной остановкой прогона.
+        """
+        node = self.tree.get(rec.get("id") or "")
+        if not node:
+            return None
+        return dict(rec, rel=node.get("rel", "—"))
+
     def _status(self, rec):
         self.rows.append(rec)
+        if self.report is not None:
+            journal_rec = self._journal_rec(rec)
+            if journal_rec is not None:
+                self.report.add(journal_rec)
         return rec
 
     def _load_disk_usage(self, root):
@@ -3471,6 +3741,10 @@ class TreeRun:
                 self.budget.new_source(entry["limits"])
                 self.budget.time_check()
                 self._seed(entry, by_id)
+                if self.report is not None and (self.report.problem or self.report.check()):
+                    # Строка seed уже разрушает таблицу или превышает порог: обход не начинается.
+                    self.stop = self.stop or self.report.problem or "report-budget"
+                    break
                 self.attempted += 1
                 nxt = (idx + 1) % n
                 self.next_seed = redact_url(pages[nxt]["url"]) if nxt else ""
@@ -3553,7 +3827,23 @@ class TreeRun:
             try:
                 url, depth, parent_id = queue.pop(0)
                 self.budget.time_check()
-                rec = self._page(url, depth, parent_id, entry, by_id)
+                # Резерв единицы работы (RFC 0020 §4.2): верхняя граница строк и байтов всех
+                # обязательных исходов страницы — до сети, до стадии и до записи журнала.
+                red = redact_url(url)
+                if self.report is not None and self.report.reserve(url=red):
+                    # Первая причина сохраняется: `report-budget` только как первая.
+                    self.stop = self.stop or self.report.problem or "report-budget"
+                    break
+                try:
+                    rec = self._page(url, depth, parent_id, entry, by_id)
+                finally:
+                    if self.report is not None:
+                        self.report.release(red)
+                        # `break` из `finally` проглотил бы идущее исключение: только признак,
+                        # а цикл прервётся на его условии `if self.stop`.
+                        if self.report.problem or self.report.check():
+                            self.stop = (self.stop or self.report.problem
+                                         or "report-budget")
                 if parent_id:
                     lvl = levels.setdefault(depth, {"accepted": 0, "inflight": 0})
                     lvl["inflight"] = max(0, lvl["inflight"] - 1)
@@ -3763,13 +4053,14 @@ class TreeRun:
             note = "new" if rec.get("_new") else "updated"
             if rec.get("_charset_unknown"):
                 note += " · кодировка не определена"
-            self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
-                                   rec["parent_id"], note))
+            # Дерево раньше строки: допуск берёт `Local Path` из дерева, как `state_merge`.
             self.tree[rec["id"]] = {"id": rec["id"], "dir": page_dir, "rel": idx_rel,
                                     "url": rec["url"], "trusted": rec["trusted"],
                                     "status": note, "title": rec["title"],
                                     "depth": rec["depth"], "parent": rec["parent_id"],
                                     "query": rec["query_sha256"] or rec["seed_query_sha256"]}
+            self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
+                                   rec["parent_id"], note))
             print(f"  · {rec['url']} → {idx_rel} (dry-run)")
             return True
         seed = (rec["seed"], rec["seed_query_sha256"])
@@ -3809,6 +4100,10 @@ class TreeRun:
         skipped = rec2.pop("_skipped_assets", b"")
         if skipped:
             self.skipped_assets.append(skipped)
+            # В журнал входит расжатое содержимое блока, его и считает допуск отчёта.
+            if self.report is not None:
+                self.report.skip_add(rec2.pop("_skipped_raw", 0))
+        rec2.pop("_skipped_raw", None)
         rec.update(rec2)
         rec["_assets"] = sorted(saved_entries)
         self.tree[rec["id"]] = {"id": rec["id"], "dir": page_dir, "rel": idx_rel,
@@ -3898,6 +4193,7 @@ class TreeRun:
                                            "page": rec["id"], "entry": dict(ent)}
         if skipped is not None:
             rec2["_skipped_assets"] = skipped.finish()
+            rec2["_skipped_raw"] = skipped.raw
         return rec2, saved_entries
 
     @staticmethod
@@ -5266,10 +5562,13 @@ class _SkippedAssetLines:
     def __init__(self):
         self.data = io.BytesIO()
         self.compressor = zlib.compressobj(wbits=31)  # gzip member, read in bounded blocks
+        self.raw = 0      # байты расжатого содержимого: в журнал входит именно оно
 
     def add(self, redacted_url):
         url = urllib.parse.quote(redacted_url, safe=":/%@!$&'()*+,;=-._~[]")
-        self.data.write(self.compressor.compress(f"- вложение пропущено: <{url}>\n".encode("utf-8")))
+        line = f"- вложение пропущено: <{url}>\n".encode("utf-8")
+        self.raw += len(line)
+        self.data.write(self.compressor.compress(line))
 
     def finish(self):
         self.data.write(self.compressor.flush())
@@ -5282,7 +5581,7 @@ def _skip_blocks(members):
             yield from iter(lambda: stream.read(_CHUNK), b"")
 
 
-def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False):
+def _journal_parts(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False):
     extra = []
     if attachments:
         extra.append(f"**Attachments:** {attachments}")
@@ -5297,6 +5596,23 @@ def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continu
     elif next_seed:
         tail.append(f"**Next:** {next_seed}")
     head, table = mirror.state_parts()
+    return head, extra, table, tail
+
+
+def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False):
+    head, extra, table, tail = _journal_parts(mirror, run, stop, next_seed, attachments,
+                                              continuation=continuation)
+    if run.report is not None:
+        # Точная сверка обеих устанавливаемых форм до мутации (RFC 0020 §4.2): резерв
+        # консервативен, поэтому финальная сверка обязана сравнить фактические байты
+        # с порогом. В журнал входит расжатое содержимое пропущенных вложений.
+        # Кроме фактического окончания сверяются оба канонических образа: прерванный
+        # сетью прогон устанавливает `Continuation`, а не тот хвост, что пишется сейчас.
+        run.report.clear_reserves()
+        tails = [tail, run.report.continuation_tail(), run.report.next_tail()]
+        if run.report.final_check(head=head, extra=extra, table=table,
+                                  skip_bytes=run.report.skip_bytes, tails=tails):
+            raise _ReportRefusal(run.report.report())
     prefix = (f"{line}\n".encode("utf-8") for line in chain(head, extra))
     suffix = (f"{line}\n".encode("utf-8") for line in chain(tail, table))
     with closing(_skip_blocks(run.skipped_assets)) as skips:
@@ -5320,6 +5636,10 @@ def _finish_unknown_response(run, rc):
                     print("⏹ Stop: interrupted")
                 print("web_export: прервано (SIGINT)")
             return 130
+        except _ReportRefusal as exc:
+            # Допуск отчёта (RFC 0020 §4.2): прежний журнал остаётся, RC2.
+            print(f"web_export: {exc.reason}: прежний журнал и курсор сохранены")
+            return 2
         except Stop:
             print("web_export: промежуточный отчёт не подтверждён")
             return 130 if rc == 130 else 2
@@ -5760,6 +6080,16 @@ def _run_impl(a) -> int:
             hosts = trusted_hosts("WEB")
         mirror = SiteMirror(a.out)
         run = TreeRun(a, opt, mirror, key, seeds, token, env, hosts, learn, area=area)
+        if a.apply and not _VERIFY:
+            # Допуск отчёта (RFC 0020 §4.2, решение владельца 1A): полный начальный образ
+            # сверяется под правом записи до обхода — до сети, стадии, отчёта, кэша и курсора.
+            # Превышение или непредставимая строка прежнего журнала прекращают работу с RC2.
+            mirror.compact = bool(getattr(a, "compact_report", False))
+            run.report = ReportBudget(mirror, compact=mirror.compact)
+            if run.report.load_previous():
+                print(f"web_export: {run.report.report()}")
+                primary_rc = 2
+                return primary_rc
         if area and not area.win:
             run.admit_prune()
         if _VERIFY:
@@ -5821,6 +6151,11 @@ def _run_impl(a) -> int:
                     run.stop = exc.reason
                     print(f"\n⏹ Stop: {run.stop}")
                 print("web_export: прежний журнал сохранён: новая версия не помещается в бюджет")
+            except _ReportRefusal as exc:
+                # Отказ допуска до мутации: прежний образ, кэш и курсор неизменны, RC2.
+                print(f"web_export: {exc.reason}: прежний журнал и курсор сохранены")
+                primary_rc = 2
+                return primary_rc
             merged = dict(run.old_cache.get("pages") or {})
             merged.update(run.cache.get("pages") or {})
             run.cache["pages"] = merged
@@ -6126,7 +6461,17 @@ def main() -> int:
                     help="откат переноса по карте (--migrate-layout --rollback)")
     ap.add_argument("--diagnose-tree", action="store_true",
                     help="read-only: показать дерево страниц, вложений и сирот")
+    ap.add_argument("--compact-report", action="store_true",
+                    help="компактная отбивка разделителей в строках данных отчёта "
+                         "(только обычный Apply; RFC 0020 §4.2)")
     a = ap.parse_args()
+    # Компактная отбивка меняет записанный журнал, а dry-run журнал не пишет: режим без
+    # действия объявляется прямо, а не молча.
+    if a.compact_report and (not a.apply or a.prune or a.migrate_layout or a.rollback
+                             or a.verify):
+        print("web_export: --compact-report только для обычного Apply: не с dry-run, prune, "
+              "migrate, rollback или --verify")
+        return 2
     if a.migrate_layout:
         return migrate_layout(a)
     if a.diagnose_tree:
