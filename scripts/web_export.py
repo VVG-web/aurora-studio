@@ -113,6 +113,13 @@ ASSET_TIMEOUT = 180
 PAGE_MAX_BYTES = 5 * 1024 * 1024
 ASSET_MAX_BYTES = 50 * 1024 * 1024
 ROBOTS_MAX_BYTES = 512 * 1024
+# Кэш страниц (PERF-002). Ссылок на живой странице списка бывает десять тысяч, а кэш
+# перечитывается каждым прогоном целиком: полный список в нём стоил десятков мегабайт и
+# секунд на разбор. В кэш пишется не больше `CACHE_LINKS_MAX` ссылок на страницу, а
+# `links_truncated` честно говорит, что список урезан. Весь файл кэша ограничен
+# `CACHE_MAX_BYTES`: при превышении убираются самые старые записи, и прогон это говорит.
+CACHE_LINKS_MAX = 2000
+CACHE_MAX_BYTES = 100 * 1024 * 1024
 # Единый allowlist вложений (RFC §3.5). Расширение решает ДО запроса, Content-Type — после.
 ASSET_ALLOWED = frozenset((
     ".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".csv", ".doc", ".xls", ".ppt", ".odt",
@@ -3039,11 +3046,48 @@ def load_cache() -> dict:
 
 
 def save_cache(data: dict, *, area=None) -> None:
+    """Кэш страниц целиком; перед записью — границы PERF-002.
+
+    Ссылок на странице не больше `CACHE_LINKS_MAX`, а весь файл — `CACHE_MAX_BYTES`.
+    По байтовому лимиту снимаются самые давние записи, и прогон называет снятое
+    число: молча потерять доверие к странице хуже, чем сказать, что кэш ужат.
+    """
+    dropped = _clamp_cache(data)
+    if dropped:
+        print(f"     ! кэш страниц ужат по лимиту {CACHE_MAX_BYTES / 1048576:g} МБ: "
+              f"снято самых давних записей {dropped}")
     try:
         with _local_state_write(PAGE_CACHE, area=area) as f:
             json.dump(data, f, ensure_ascii=False)
     except OSError as exc:
         _local_state_error(exc, area)
+
+
+def _clamp_cache(data: dict) -> int:
+    """Границы PERF-002 над кэшем в памяти. → снято записей по байтовому лимиту.
+
+    Снимаются самые давние записи: по `at`, при равенстве или пустоте — по имени.
+    Запись без даты считается самой давней: она не должна пережить вчерашнюю.
+    """
+    pages = data.get("pages")
+    if not isinstance(pages, dict):
+        return 0
+    for page in pages.values():
+        links = page.get("links") if isinstance(page, dict) else None
+        if not isinstance(links, list):
+            continue
+        if len(links) > CACHE_LINKS_MAX:
+            page["links"] = links[:CACHE_LINKS_MAX]
+            page["links_truncated"] = True
+        else:
+            page["links_truncated"] = bool(page.get("links_truncated"))
+    dropped = 0
+    while len(pages) > 1 and len(json.dumps(data, ensure_ascii=False)) > CACHE_MAX_BYTES:
+        oldest = min(pages, key=lambda k: (str(pages[k].get("at") or "")
+                                           if isinstance(pages[k], dict) else "", str(k)))
+        pages.pop(oldest)
+        dropped += 1
+    return dropped
 
 
 def tree_usage(root: str) -> int:
@@ -3860,7 +3904,8 @@ class TreeRun:
                 "parent_id": rec["parent_id"], "depth": rec["depth"],
                 "seed": entry["url"], "etag": rec.get("_etag") or "",
                 "modified": rec.get("_modified") or "",
-                "links": rec.get("_links") or [], "links_truncated": False,
+                "links": (rec.get("_links") or [])[:CACHE_LINKS_MAX],
+                "links_truncated": len(rec.get("_links") or []) > CACHE_LINKS_MAX,
                 "assets": sorted(saved_entries),
                 "content_sha256": rec["content_sha256"], "conv": CONVERTER,
                 "at": utc_today(), "id_scheme": "1", "status": "complete"}
