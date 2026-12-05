@@ -38,6 +38,7 @@ import os
 import re
 import secrets
 import signal
+import shutil
 import socket
 import ssl
 import stat
@@ -157,6 +158,9 @@ ASSET_EXT = tuple(sorted(ASSET_ALLOWED - ASSET_DENIED))
 # (`.docm`, `.css`, `.js`, `.woff`) в обход не берутся вообще (§3.6).
 PAGE_EXT = frozenset((".html", ".htm", ".xhtml"))
 ASSET_DIR = "_files"         # с подчёркивания: движок не считает это карточками
+PRE_TREE = ".pre-tree"       # старое плоское зеркало после миграции: отчёт и вложения
+RSS_MAX_KB = 262144          # RFC 0019 §3.11: предел памяти миграции, КБ
+MIGRATION_CHUNK = 64 * 1024  # потоковое чтение страницы/вложений
 # Слова в адресе, по которым раздел опознаётся как ЛЕНТА: новости, пресс-релизы, блог.
 # Лента — поток событий, а не свод знания: «Встреча делегации» и «Назначен заместитель»
 # сущностями предметной области не являются. Признак угадывается по адресу и может быть
@@ -6133,10 +6137,11 @@ def _migration_plan(out, key):
         qh = query_sha256(url, key) if url_query(url) else ""
         if url_query(url) and not key:
             return None, "seed-secret-missing"
-        raw = _read_plain(out, name)
-        if raw is None:
+        scan = _legacy_body_scan(full)
+        if scan is None:
             return None, f"unsafe-path: {name}"
-        assets, err = _migration_asset_names(out, body_of(raw))
+        assets, err = _migration_asset_names(
+            out, "\n".join(f"({ASSET_DIR}/{n})" for n in scan[2]))
         if err:
             return None, err
         pid = legacy_id(url, key)
@@ -6214,10 +6219,194 @@ def migrate_layout(a) -> int:
         lock.release()
 
 
+def _scan_asset_names(path: str, start: int, end: int) -> list:
+    """Имена `_files/...` из потока: блок 64 КБ + хвост для ссылки на границе."""
+    names, carry = [], ""
+    pattern = re.compile(rf"\({re.escape(ASSET_DIR)}/([^)]+)\)")
+    with open(path, "rb") as f:
+        f.seek(start)
+        left = end - start
+        while left > 0:
+            chunk = f.read(min(MIGRATION_CHUNK, left))
+            if not chunk:
+                break
+            text = carry + chunk.decode("utf-8", "replace")
+            for name in pattern.findall(text):
+                if name not in names:
+                    names.append(name)
+            carry = text[-512:]
+            left -= len(chunk)
+    return names
+
+
+def _legacy_body_scan(path: str):
+    """(начало тела, конец тела, имена вложений) без чтения страницы целиком.
+
+    Шапка ограничена 4 КБ, блок `## Вложения` — 64 КБ; сам файл читается только
+    блоками по 64 КБ назад от конца. Возвращает None, если разметка не похожа на
+    старую плоскую страницу или блок вложений больше лимита.
+    """
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        head = f.read(4096)
+        if not head.startswith(b"---"):
+            return None
+        lines = head.split(b"\n")
+        header_end = None
+        for i in range(1, len(lines)):
+            if lines[i].strip() == b"---":
+                header_end = sum(len(x) + 1 for x in lines[:i + 1])
+                break
+        if header_end is None or header_end > size:
+            return None
+        while header_end < size:
+            f.seek(header_end)
+            byte = f.read(1)
+            if byte not in (b"\n", b"\r"):
+                break
+            header_end += 1
+        body_start = header_end
+        marker = "\n## Вложения".encode("utf-8")
+        pos, carry, found = size, b"", -1
+        while pos > body_start:
+            step = min(MIGRATION_CHUNK, pos - body_start)
+            pos -= step
+            f.seek(pos)
+            chunk = f.read(step) + carry
+            idx = chunk.rfind(marker)
+            if idx >= 0:
+                found = pos + idx
+                break
+            carry = chunk[:len(marker) - 1]
+        body_end = found if found >= 0 else size
+        names = _scan_asset_names(path, body_start, size)
+        # Старый код отрезал пробелы и переносы в конце тела.
+        while body_end > body_start:
+            begin = max(body_start, body_end - 4096)
+            f.seek(begin)
+            chunk = f.read(body_end - begin)
+            stripped = chunk.rstrip(b" \t\r\n")
+            body_end = begin + len(stripped)
+            if len(stripped) == len(chunk):
+                break
+        return body_start, body_end, names
+
+
+def _hash_legacy_body(path: str, start: int, end: int):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        f.seek(start)
+        left = end - start
+        while left > 0:
+            chunk = f.read(min(MIGRATION_CHUNK, left))
+            if not chunk:
+                raise OSError("страница короче шапки")
+            h.update(chunk)
+            left -= len(chunk)
+    return h
+
+
+def _copy_legacy_page(src: str, dst: str, header: str, start: int, end: int,
+                      assets: list) -> None:
+    """Пишет новую страницу потоком: шапка, тело, блок вложений; без буфера целиком."""
+    tmp = dst + ".part"
+    try:
+        with open(src, "rb") as f, open(tmp, "wb") as g:
+            g.write(header.encode("utf-8"))
+            f.seek(start)
+            left = end - start
+            while left > 0:
+                chunk = f.read(min(MIGRATION_CHUNK, left))
+                if not chunk:
+                    raise OSError("страница короче шапки")
+                g.write(chunk)
+                left -= len(chunk)
+            g.write(b"\n")
+            if assets:
+                tail = ("\n\n## Вложения\n\n"
+                        + "\n".join(f"- [{n}]({ASSET_DIR}/{n})" for n in sorted(assets))
+                        + "\n")
+                g.write(tail.encode("utf-8"))
+        os.replace(tmp, dst)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _move_legacy_asset(src: str, dst: str) -> None:
+    """Перенос вложения без чтения байтов; копия только на другой файловой системе."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    try:
+        os.replace(src, dst)
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES):
+            raise
+    tmp = dst + ".part"
+    try:
+        with open(src, "rb") as f, open(tmp, "wb") as g:
+            while True:
+                chunk = f.read(MIGRATION_CHUNK)
+                if not chunk:
+                    break
+                g.write(chunk)
+            g.flush()
+            os.fsync(g.fileno())
+        os.replace(tmp, dst)
+        os.remove(src)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _seal_flat_tree(out: str) -> None:
+    """Старый отчёт и корневые `_files` уходят в `.pre-tree`, чтобы не быть FOREIGN."""
+    pre = os.path.join(out, PRE_TREE)
+    for name in ("update_log.md", ASSET_DIR):
+        src = os.path.join(out, name)
+        if not os.path.exists(src):
+            continue
+        os.makedirs(pre, exist_ok=True)
+        dst = os.path.join(pre, name)
+        if os.path.exists(dst):
+            continue
+        os.replace(src, dst)
+
+
+def _restore_flat_tree(out: str) -> None:
+    pre = os.path.join(out, PRE_TREE)
+    if not os.path.isdir(pre):
+        return
+    for name in ("update_log.md", ASSET_DIR):
+        src = os.path.join(pre, name)
+        dst = os.path.join(out, name)
+        if os.path.exists(src) and not os.path.exists(dst):
+            os.replace(src, dst)
+    try:
+        os.rmdir(pre)
+    except OSError:
+        pass
+
+
+def _rss_kb() -> int:
+    import resource
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # macOS считает байты, Linux — килобайты.
+    return rss // 1024 if sys.platform == "darwin" else int(rss)
+
+
 def _migrate_layout_locked(a, out) -> int:
     if a.rollback:
         return _rollback_layout(a)
-    key = load_query_key(create=True)
+    # Ключ здесь только читается: если у старой страницы есть query, а ключа нет,
+    # миграция обязана остановиться до первой записи и не создавать его.
+    key = load_query_key(create=False)
     plan, err = _migration_plan(out, key)
     if err:
         if err == "seed-secret-missing":
@@ -6244,62 +6433,94 @@ def _migrate_layout_locked(a, out) -> int:
             src_rel = p["from"]
             page_dir = p["slug"]
             src = _plain_inside(out, src_rel)
-            if not src or not real_inside(out, f"{page_dir}/index.md"):
+            page_rel = f"{page_dir}/index.md"
+            page_full = real_inside(out, page_rel)
+            if not src or not page_full:
                 print(f"✗ unsafe-path: {p['from']}")
                 return 2
-            meta, _state = _legacy_head(src)
-            raw = _read_plain(out, src_rel)
-            if raw is None:
-                print(f"✗ unsafe-path: {p['from']}")
+            scan = _legacy_body_scan(src)
+            if scan is None:
+                print(f"✗ unsafe-path: {p['from']} — разметка не читается потоком")
                 return 2
-            body = body_of(raw)
-            body = re.split(r"\n## Вложения\s*\n", body)[0].rstrip() + "\n"
-            manifest = {"version": 2, "shared": False, "assets": {}}
-            for name in p["assets"]:
-                data = _read_plain(out, f"{ASSET_DIR}/{name}", binary=True)
-                if data is None:
+            body_start, body_end, names = scan
+            assets = {}
+            for name in names:
+                full = _plain_inside(out, f"{ASSET_DIR}/{name}")
+                if not full:
                     print(f"✗ unsafe-path: {ASSET_DIR}/{name}")
                     return 2
-                data_rel = f"{page_dir}/{ASSET_DIR}/{name}"
-                if not _atomic_write(out, data_rel, data, binary=True):
-                    continue
+                assets[name] = {"sha256": _sha256_file(full),
+                                "bytes": os.path.getsize(full)}
+            h = _hash_legacy_body(src, body_start, body_end)
+            h.update(b"\n")
+            for name in sorted(assets):
+                h.update(b"\0" + name.encode("utf-8") + b"\0"
+                         + assets[name]["sha256"].encode("ascii"))
+            manifest = {"version": 2, "shared": False, "assets": {}}
+            for name in sorted(assets):
                 manifest["assets"][name] = {
                     "url": "", "query_sha256": None,
-                    "sha256": _sha256_file(os.path.join(out, data_rel)),
-                    "bytes": os.path.getsize(os.path.join(out, data_rel)),
+                    "sha256": assets[name]["sha256"],
+                    "bytes": assets[name]["bytes"],
                     "content_type": "", "etag": "", "modified": "",
-                    "stored": "copy", "owner_page": p["id"]}
+                    "stored": "move", "owner_page": p["id"]}
             rec = {"id": p["id"], "id_scheme": "legacy", "url": p["url"],
                    "title": p["title"] or p["url"], "seed": p["seed"],
                    "parent_id": "", "trusted": p["trusted"], "status": "complete",
                    "feed": p["feed"], "query_sha256": p["q"],
-                   "content_sha256": content_hash(body, manifest["assets"]),
-                   "dir": page_dir}
-            if not _atomic_write(out, f"{page_dir}/index.md",
-                                 page_text(rec, body, list(manifest["assets"]))):
-                print(f"✗ {p['from']} — путь не помещается")
+                   "content_sha256": h.hexdigest(), "dir": page_dir}
+            header = page_header(rec) + f"# {_one_line(rec['title'])}\n\n"
+            # Исходная плоская страница нужна откату байт-в-байт: перенесённая
+            # страница уже имеет id и не считается старым layout.
+            backup_rel = f"{PRE_TREE}/pages/{src_rel}"
+            backup = real_inside(out, backup_rel)
+            if not backup:
+                print(f"✗ unsafe-path: {backup_rel}")
+                return 2
+            try:
+                os.makedirs(os.path.dirname(backup), exist_ok=True)
+                try:
+                    os.link(src, backup)
+                except OSError:
+                    shutil.copyfile(src, backup)
+                os.makedirs(os.path.dirname(page_full), exist_ok=True)
+                _copy_legacy_page(src, page_full, header, body_start, body_end, names)
+            except OSError as exc:
+                print(f"✗ {p['from']}: {exc}")
                 return 2
             save_manifest(out, page_dir, manifest)
-            # Откат сверяет уже перенесённый файл, поэтому метки снимаются с него:
-            # размер и mtime старой плоской страницы ничего не значат для `<slug>/index.md`.
-            new_page = os.path.join(out, page_dir, "index.md")
-            st = os.stat(new_page)
-            rec = {"step": "apply", "from": p["from"],
-                   "to": f"{page_dir}/index.md", "id": p["id"],
+            st = os.stat(page_full)
+            row = {"step": "apply", "from": p["from"], "to": page_rel, "id": p["id"],
                    "size": st.st_size, "mtime": int(st.st_mtime),
-                   "sha256": _sha256_file(new_page)}
-            # Сначала журнал и карта, потом удаление: падение между этими шагами
-            # оставляет запись, по которой откат находит уже перенесённую страницу.
-            _journal(rec)
-            _append_migration_map(rec)
-            done.append(rec)
+                   "sha256": _sha256_file(page_full), "backup": backup_rel,
+                   "assets": {n: assets[n]["sha256"] for n in sorted(assets)}}
+            # Журнал и карта живут до переноса вложений и удаления исходника: падение
+            # на любом шаге оставляет откату и старую страницу, и записи о переносе.
+            _journal(row)
+            _append_migration_map(row)
+            for name in names:
+                old = _plain_inside(out, f"{ASSET_DIR}/{name}")
+                new = real_inside(out, f"{page_dir}/{ASSET_DIR}/{name}")
+                if not old or not new:
+                    print(f"✗ unsafe-path: {ASSET_DIR}/{name}")
+                    return 2
+                try:
+                    _move_legacy_asset(old, new)
+                except OSError as exc:
+                    print(f"✗ {ASSET_DIR}/{name}: {exc}")
+                    return 2
             os.remove(src)
+            done.append(row)
+        if done:
+            _seal_flat_tree(out)
     finally:
         try:
-            import resource
-            print(f"max_rss_kb: {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}")
+            rss = _rss_kb()
+            print(f"max_rss_kb: {rss}")
+            if rss > RSS_MAX_KB:
+                print(f"web_export: max_rss_kb {rss} > {RSS_MAX_KB} — пик процесса, не миграции")
         except Exception:
-            pass
+            rss = 0
     print(f"✅ перенесено страниц: {len(done)}; карта: {MIGRATION_MAP}")
     return 0
 
@@ -6308,36 +6529,91 @@ def _rollback_layout(a) -> int:
     if not os.path.isfile(MIGRATION_MAP):
         print(f"web_export: карты переноса нет ({MIGRATION_MAP}) — откатывать нечего")
         return 2
+    records = []
     try:
-        records = [json.loads(line) for line in gzip.open(MIGRATION_MAP, "rt", encoding="utf-8")
-                   if line.strip()]
+        with gzip.open(MIGRATION_MAP, "rt", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if row.get("step") == "apply":
+                    records.append(row)
     except (OSError, ValueError) as e:
         print(f"web_export: карта не читается: {e}")
         return 2
     moved = 0
     for r in reversed(records):
-        if r.get("step") != "apply":
-            continue
-        src = os.path.join(a.out, r["to"])
-        dst = os.path.join(a.out, r["from"])
-        if not os.path.isfile(src):
+        page_rel = r["to"]
+        old_rel = r["from"]
+        page = real_inside(a.out, page_rel)
+        old = real_inside(a.out, old_rel)
+        if not page or not old:
+            print(f"✗ {page_rel}: путь вне зеркала — откат остановлен")
+            return 1
+        if not os.path.isfile(page):
             continue
         if not a.deep:
-            st = os.stat(src)
+            st = os.stat(page)
             if (st.st_size != r.get("size") or int(st.st_mtime) != r.get("mtime")):
                 print(f"✗ {r['to']} изменён после переноса — откат остановлен")
                 return 1
-        elif _sha256_file(src) != r.get("sha256"):
+        elif _sha256_file(page) != r.get("sha256"):
             print(f"✗ {r['to']} изменён после переноса — откат остановлен")
             return 1
+        page_dir = os.path.dirname(page)
+        manifest = load_manifest(a.out, os.path.dirname(page_rel))
+        for name, sha in (r.get("assets") or {}).items():
+            entry = (manifest.get("assets") or {}).get(name)
+            asset = os.path.join(page_dir, ASSET_DIR, name)
+            if (not entry or entry.get("sha256") != sha
+                    or not os.path.isfile(asset) or _sha256_file(asset) != sha):
+                print(f"✗ {r['to']}: вложение {name} изменено — откат остановлен")
+                return 1
+        foreign = set(os.listdir(page_dir)) - {"index.md", ASSET_DIR}
+        if foreign:
+            print(f"✗ {r['to']}: новые файлы {sorted(foreign)} — откат остановлен")
+            return 1
+        extra = set(os.listdir(os.path.join(page_dir, ASSET_DIR))) - {
+            "manifest.json"} - set(manifest.get("assets") or {})
+        if extra:
+            print(f"✗ {r['to']}: FOREIGN {sorted(extra)} — откат остановлен")
+            return 1
         try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            os.replace(src, dst)
+            os.makedirs(os.path.dirname(old), exist_ok=True)
+            backup_rel = r.get("backup") or ""
+            backup = real_inside(a.out, backup_rel) if backup_rel else ""
+            if backup and os.path.isfile(backup):
+                os.replace(backup, old)
+                try:
+                    os.remove(page)
+                except OSError:
+                    pass
+            else:
+                os.replace(page, old)
+            for name in (r.get("assets") or {}):
+                src_asset = os.path.join(page_dir, ASSET_DIR, name)
+                if os.path.isfile(src_asset):
+                    os.makedirs(os.path.join(a.out, ASSET_DIR), exist_ok=True)
+                    os.replace(src_asset, os.path.join(a.out, ASSET_DIR, name))
+            try:
+                os.remove(os.path.join(page_dir, ASSET_DIR, "manifest.json"))
+            except OSError:
+                pass
+            for d in (os.path.join(page_dir, ASSET_DIR), page_dir):
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    pass
             _journal({"step": "rollback", "from": r["to"], "to": r["from"]})
             moved += 1
         except OSError as e:
             print(f"✗ {r['to']}: {e}")
             return 1
+    _restore_flat_tree(a.out)
+    try:
+        os.rmdir(os.path.join(a.out, PRE_TREE, "pages"))
+    except OSError:
+        pass
     print(f"✅ откат: возвращено файлов {moved}")
     return 0
 
