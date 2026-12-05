@@ -1495,6 +1495,51 @@ def test_web_unknown_psl_host_narrows_to_exact_host(tmp: Path):
 
 
 @test
+def test_web_query_secret_never_reaches_the_mirror(tmp: Path):
+    """SEC-03 / QA-02 (§3.4, AC-14): query живёт только в `.aurora/cache` хешем.
+
+    `redact_markdown` чистил только цели вида `[x](http…)`. Автоссылки, голые URL,
+    относительные `href`/`src`, `poster`, `srcset`, `<source>`, `<video>` давали
+    файл в git с секретом в теле.
+    """
+    secrets = {"poster": "POSTER" + "A" * 26, "video": "VIDEO" + "B" * 25,
+               "source": "SOURCE" + "C" * 24, "img": "IMG" + "D" * 27,
+               "srcset": "SRCSET" + "E" * 24, "doc": "DOC" + "F" * 27,
+               "auto": "AUTO" + "G" * 27, "bare": "BARE" + "H" * 26}
+    s = secrets
+    body = (f'<p>Текст страницы достаточно длинный.</p>'
+            f'<video poster="/poster.jpg?token={s["poster"]}" src="/v.mp4?token={s["video"]}">'
+            f'<source src="/v.webm?token={s["source"]}"></video>'
+            f'<img src="/pic.png?token={s["img"]}" srcset="/pic2.png?token={s["srcset"]} 2x" alt="с">'
+            f'<a href="/doc.pdf?token={s["doc"]}">Приказ</a>'
+            f'<p>Авто <a href="https://site.example/x?access_token={s["auto"]}">ссылка</a> '
+            f'и голый https://site.example/y?jwt={s["bare"]} текст.</p>')
+    routes = {"https://site.example/": _html("Главная", body)}
+    for path in (f"/poster.jpg?token={s['poster']}", f"/v.mp4?token={s['video']}",
+                 f"/v.webm?token={s['source']}", f"/pic.png?token={s['img']}",
+                 f"/pic2.png?token={s['srcset']}", f"/doc.pdf?token={s['doc']}"):
+        routes["https://site.example" + path] = b"%PDF-1.4 data"
+    routes["https://site.example/x?access_token=" + s["auto"]] = _page_links()
+    routes["https://site.example/y?jwt=" + s["bare"]] = _page_links()
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0, text
+    blob = ""
+    for p in out.rglob("*"):
+        if p.is_file():
+            blob += p.read_text(encoding="utf-8", errors="ignore")
+    blob += text
+    for name, secret in secrets.items():
+        assert secret not in blob, f"{name}: секрет в теле зеркала или отчёте"
+    page = (out / "site.example" / "index.md").read_text(encoding="utf-8")
+    assert "?" not in page.split("---")[2], page
+    man = json.loads((out / "site.example" / "_files" / "manifest.json").read_text())
+    assert man["assets"], man
+    for name, entry in man["assets"].items():
+        assert "?" not in entry["url"], (name, entry)
+        assert entry["query_sha256"], (name, entry)
+
+
+@test
 def test_web_width_per_level(tmp: Path):
     """AC-2: ширина 0/1/3 и 404 не занимает место успешно записанной страницы."""
     routes = {"https://site.example/": _page_links("/bad", "/ok1", "/ok2", "/ok3")}
