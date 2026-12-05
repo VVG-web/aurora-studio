@@ -1368,6 +1368,78 @@ def test_web_depth_zero_one_n(tmp: Path):
     assert rc in (0, 1) and len(_indexes(out)) == 10, (len(_indexes(out)), text)
 
 
+def _head(path: Path) -> dict:
+    """Поля шапки сохранённой страницы плоским словарём."""
+    raw = path.read_text(encoding="utf-8").split("---")
+    out = {}
+    for line in raw[1].splitlines() if len(raw) > 1 else []:
+        if ":" in line:
+            key, _, val = line.partition(":")
+            out[key.strip()] = val.strip()
+    return out
+
+
+@test
+def test_web_cross_domain_page_loses_trust_and_feed(tmp: Path):
+    """SEC-01 (ADR-071 §4): страница чужого registrable domain не наследует `trusted`
+    и `feed`, даже когда `domain: any` разрешает её скачать."""
+    routes = {"https://site.example/": _page_links("/child", "https://other.example/news/x",
+                                                   "https://sub.site.example/news/y")}
+    routes["https://site.example/child"] = _page_links()
+    routes["https://other.example/news/x"] = _page_links()
+    routes["https://sub.site.example/news/y"] = _page_links()
+    cfg = ("web:\n  schema: 2\n  pages:\n    - url: https://site.example/\n"
+           "      trusted: true\n      feed: true\n      depth: 1\n      width: 3\n"
+           "      domain: any\n")
+    rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    heads = {p.parent.name: _head(p) for p in _indexes(out)}
+    assert len(heads) == 4, (sorted(heads), text)
+    assert heads["site.example"]["trusted"] == "true", heads["site.example"]
+    assert heads["child"]["trusted"] == "true", heads["child"]
+    # свой registrable domain — доверие и отметка ленты остаются
+    assert heads["y"]["trusted"] == "true", heads["y"]
+    assert heads["y"].get("feed") == "true", heads["y"]
+    # чужой registrable domain — ни доверия, ни ленты
+    assert heads["x"]["trusted"] == "false", heads["x"]
+    assert "feed" not in heads["x"], heads["x"]
+    assert heads["x"]["url"] == "https://other.example/news/x", heads["x"]
+
+
+@test
+def test_web_cross_domain_asset_loses_trust(tmp: Path):
+    """SEC-01 (ADR-071 §5): расшифровка вложения доверена только когда конечный адрес
+    вложения в registrable domain seed. Хост брали из адресной строки целиком, и
+    `registrable_domain` на `https://host/path` возвращал пусто — два разных домена
+    оказывались «равными», и чужой документ наследовал доверие страницы."""
+    W = _w()
+
+    def build(root: Path, asset_url: str):
+        out = root / "Sources" / "Web"
+        page = out / "site.example"
+        (page / "_files").mkdir(parents=True)
+        (page / "index.md").write_text(
+            W.card_text("https://site.example/", "Приказ", True,
+                        "[Приказ](_files/doc-11111111.pdf)", "https://site.example/",
+                        ["doc-11111111.pdf"]), encoding="utf-8")
+        (page / "_files" / "doc-11111111.pdf").write_bytes(b"%PDF-1.4")
+        (page / "_files" / "doc-11111111.md").write_text("Пункт 1.\n", encoding="utf-8")
+        (page / "_files" / "manifest.json").write_text(json.dumps(
+            {"version": 2, "shared": False,
+             "assets": {"doc-11111111.pdf": {"url": asset_url, "stored": "copy"}}}),
+            encoding="utf-8")
+        made = W.promote_documents(str(out), apply=True)
+        head = (out / "doc-11111111.md").read_text(encoding="utf-8").split("---")[1]
+        return made, head
+
+    made, head = build(tmp / "cross", "https://other.example/doc.pdf")
+    assert made == 1, head
+    assert "trusted: false" in head, head
+    made, head = build(tmp / "same", "https://site.example/doc.pdf")
+    assert made == 1, head
+    assert "trusted: true" in head, head
+
+
 @test
 def test_web_width_per_level(tmp: Path):
     """AC-2: ширина 0/1/3 и 404 не занимает место успешно записанной страницы."""

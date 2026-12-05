@@ -2996,8 +2996,30 @@ def _status_for_error(err: str) -> str:
     return "error"
 
 
-def _domain_policy(seed_full: str, mode: str):
-    """Функция `host, port -> bool` для источника; `registrable` считает PSL."""
+class _DomainPolicy:
+    """Граница источника: вызывать как `policy(host, port)` для обхода, `policy.trusts(...)`
+    для доверия; `registrable` считает PSL.
+
+    Первая функция отвечает, ходить ли на хост (`domain: any` разрешает всё). Вторая —
+    свой ли хост для доверия: `trusted` и `feed` ставятся только когда registrable domain
+    страницы совпадает с seed (ADR-071 §4). Для `same_origin` и `registrable` границы
+    совпадают; для `any` доверие остаётся узкой, иначе один чужой сайт, на который
+    сослалась доверенная страница, становится доверенным источником знания.
+    """
+
+    def __init__(self, allow, trust):
+        self._allow = allow
+        self._trust = trust
+
+    def __call__(self, host: str, port: int = 0) -> bool:
+        return self._allow(host, port)
+
+    def trusts(self, host: str, port: int = 0) -> bool:
+        return self._trust(host, port)
+
+
+def _domain_policy(seed_full: str, mode: str) -> "_DomainPolicy":
+    """Граница домена источника: обход и доверие считаются раздельно."""
     seed_host = (urllib.parse.urlsplit(seed_full).hostname or "").lower()
     seed_suffix = public_suffix(seed_host)
     exact = bool(seed_suffix) and is_public_suffix(seed_host)
@@ -3019,7 +3041,18 @@ def _domain_policy(seed_full: str, mode: str):
         if exact:
             return h == seed_host
         return bool(seed_reg and registrable_domain(h) == seed_reg)
-    return ok
+
+    def trusted_host(host: str, port: int = 0) -> bool:
+        if mode != "any":
+            return ok(host, port)
+        h = (host or "").lower().rstrip(".")
+        if not h:
+            return False
+        if exact or not seed_reg:
+            return h == seed_host
+        return registrable_domain(h) == seed_reg
+
+    return _DomainPolicy(ok, trusted_host)
 
 
 def _make_resolve(policy):
@@ -3097,7 +3130,7 @@ class TreeRun:
             raw = entry["url"]
             seed = (redact_url(raw), entry.get("extra", {}).get("seed_query_sha256") or query_sha256(raw, key))
             self.disk_limits[seed] = entry["limits"]["max_disk_mb"]
-        self.policy = lambda host, port=0: True
+        self.policy = _DomainPolicy(lambda host, port=0: True, lambda host, port=0: True)
         self._resolve = None
 
     def _network(self, timeout, *, robots=False, parent=None):
@@ -3437,7 +3470,7 @@ class TreeRun:
             pid = known.get("id") or page_id(final)
             rec = dict(known)
             rec.update({"id": pid, "url": redact_url(final), "parent_id": parent_id,
-                        "depth": depth, "trusted": entry["trusted"] and rec.get("trusted", True),
+                        "depth": depth, "trusted": self._entry_trust(entry, final),
                         "status": "unchanged", "_new": False,
                         "_links": known.get("links") or []})
             self.unchanged += 1
@@ -3483,10 +3516,8 @@ class TreeRun:
             "query_sha256": query_sha256(final, self.key),
             "requested_query_sha256": query_sha256(url, self.key) if url != final else "",
             "parent_id": parent_id, "depth": depth,
-            "trusted": bool(entry["trusted"] and self.policy(
-                urllib.parse.urlsplit(final).hostname or "",
-                urllib.parse.urlsplit(final).port or 0)),
-            "feed": bool(entry["feed"]) if entry["feed"] is not None else is_feed(final),
+            "trusted": self._entry_trust(entry, final),
+            "feed": bool(self._entry_feed(entry, final)),
             "status": "incomplete", "id_scheme": "1", "content_sha256": "pending",
             "_links": links, "_new": existing is None, "_assets": assets,
             "_etag": meta.get("etag") or "", "_modified": meta.get("modified") or "",
@@ -3495,6 +3526,26 @@ class TreeRun:
         if not self._write_page(rec, body, assets, entry):
             return None
         return rec
+
+    def _entry_trust(self, entry, url: str) -> bool:
+        """Доверие страницы: галочка seed только для своего registrable domain (ADR-071 §4).
+
+        `domain: any` разрешает скачать чужой сайт, но не переносит на него доверие:
+        иначе одна ссылка доверенной страницы делает доверенным источником весь чужой
+        домен, а `kb:trust` читает это поле как решение человека.
+        """
+        if not entry["trusted"]:
+            return False
+        sp = urllib.parse.urlsplit(url)
+        return bool(self.policy.trusts(sp.hostname or "", sp.port or 0))
+
+    def _entry_feed(self, entry, url: str):
+        """Отметка ленты: вне домена seed её не ставим (ADR-071 §4, `feed: false`)."""
+        if not self._entry_trust(entry, url):
+            return False
+        if entry["feed"] is not None:
+            return bool(entry["feed"])
+        return is_feed(url)
 
     def _siblings(self, parent_dir, by_id):
         taken = {"_files", "index.md", "manifest.json"}
@@ -3693,7 +3744,7 @@ class TreeRun:
     def _row(self, url, pid, entry, depth, parent, status):
         return {"id": pid, "url": redact_url(url), "query": (
             query_sha256(url, self.key)[:16] if self.key and url_query(url) else "-"),
-            "trusted": bool(entry["trusted"]), "depth": depth,
+            "trusted": self._entry_trust(entry, url), "depth": depth,
             "parent": parent, "rel": "", "status": status}
 
     def _asset(self, url, label, rec, manifest):
@@ -4802,6 +4853,16 @@ SUPERSEDED: list = []          # (старая расшифровка, нова�
 VERSION_TAIL_RE = re.compile(r"-[0-9a-f]{8}$")
 
 
+def _host_of(url: str) -> str:
+    """Хост из URL для сравнения registrable domain.
+
+    `registrable_domain` разбирает ХОСТ, а не адрес: на `https://host/path` он спотыкается
+    о `idna` и честно возвращает пусто, из-за чего два разных домена оказывались «равными»
+    и cross-domain вложение наследовало доверие страницы (ADR-071 §5).
+    """
+    return (urllib.parse.urlsplit(url or "").hostname or "").lower()
+
+
 def convert_documents(out_dir: str, apply: bool, max_files: int = 500,
                       max_minutes: int = 30, *, store=None) -> int:
     """Скачанный документ сразу получает текст. → сколько переведено (или будет).
@@ -4934,7 +4995,8 @@ def promote_documents(out_dir: str, apply: bool, *, store=None) -> int:
             if binary in owner:
                 trusted, page_url, asset_url, page_seed = owner[binary]
                 if (trusted and asset_url and page_seed
-                        and registrable_domain(asset_url) != registrable_domain(page_seed)):
+                        and registrable_domain(_host_of(asset_url))
+                        != registrable_domain(_host_of(page_seed))):
                     trusted = False
             else:
                 # Страница больше не ссылается на этот файл. Чаще всего это новая версия: сайт
@@ -4955,7 +5017,8 @@ def promote_documents(out_dir: str, apply: bool, *, store=None) -> int:
                 if newer:
                     trusted, page_url, asset_url, page_seed = owner[newer[-1]]
                     if (trusted and asset_url and page_seed
-                            and registrable_domain(asset_url) != registrable_domain(page_seed)):
+                            and registrable_domain(_host_of(asset_url))
+                            != registrable_domain(_host_of(page_seed))):
                         trusted = False
                     superseded = os.path.splitext(newer[-1])[0] + ".md"
                     SUPERSEDED.append((f"{stem}.md", superseded))
