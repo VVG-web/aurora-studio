@@ -1954,6 +1954,20 @@ def canon_domain(host: str) -> str:
     return ".".join(labels)
 
 
+@functools.lru_cache(maxsize=100000)
+def _canon_cached(host: str) -> str:
+    """`canon_domain` под LRU (PERF-001): NFC/lower/IDNA по меткам на каждый вызов
+    обхода стоили дороже самого PSL. Уже канонический хост (ascii, нижний регистр,
+    без скобок IPv6 и хвостовой точки) проходит без NFC и без IDNA: IDNA нужен
+    только не-ascii меткам.
+    """
+    h = str(host or "")
+    if (h and h == h.strip() and h == h.lower() and h.isascii()
+            and not h.startswith("[") and not h.endswith("]") and not h.endswith(".")):
+        return h
+    return canon_domain(h)
+
+
 def psl_rules() -> tuple:
     """(точные, подстановочные, исключения) из PSL. Один раз на процесс.
 
@@ -2091,7 +2105,7 @@ def registrable_domain(host: str) -> str:
     (вызывающий добавляет предупреждение).
     """
     try:
-        h = canon_domain(host)
+        h = _canon_cached(host)
     except ValueError:
         return ""
     return _registrable(h) if h else ""
