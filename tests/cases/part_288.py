@@ -17,6 +17,7 @@ import importlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -5676,6 +5677,7 @@ def test_web_migrate_flat_layout(tmp: Path):
     case = tmp / "plain"
     (case / "p/Sources/Web/_files").mkdir(parents=True)
     (case / "p/Sources/Web/_files/doc.pdf").write_bytes(b"%PDF-1.4 plain")
+    (case / "p/Sources/Web/update_log.md").write_text("старый журнал\n", encoding="utf-8")
     _legacy_page(case / "p/Sources/Web/old.md", "Текст страницы. [x](_files/doc.pdf)")
     rc, out, text = _migrate(case, ("--migrate-layout",))
     assert rc == 0 and "old.md → old/index.md" in text, text
@@ -5696,6 +5698,9 @@ def test_web_migrate_flat_layout(tmp: Path):
     assert head["status"] == "complete" and head["content_sha256"] != "pending", head
     man = json.loads((out / "old/_files/manifest.json").read_text())
     assert list(man["assets"]) == ["doc.pdf"], man
+    assert not (out / "update_log.md").exists()
+    assert (out / ".pre-tree/update_log.md").read_text(encoding="utf-8") == "старый журнал\n"
+    assert (out / ".pre-tree/_files").is_dir()
     # перенесённое зеркало читается аудитом как дерево: плоским оно больше не считается,
     # вложения перенесённой страницы не названы посторонними
     rep, stats = [], {}
@@ -5796,20 +5801,49 @@ def test_web_legacy_adapter(tmp: Path):
     (qcase / "p/Sources/Web").mkdir(parents=True)
     _legacy_page(qcase / "p/Sources/Web/old.md", "Текст страницы.",
                  url="https://site.example/old?token=TOPSECRET")
-    with patch.object(W, "load_query_key", return_value=b""):
+    key_path = qcase / "p" / ".aurora" / "state" / "web_query.key"
+    assert not key_path.exists()
+    saved_key = W.QUERY_KEY
+    W.QUERY_KEY = str(key_path)
+    try:
         rc, out, text = _migrate(qcase, ("--migrate-layout",))
-        assert rc == 2 and "seed-secret-missing" in text, text
-        assert "TOPSECRET" not in text, "секрет из query попал в отчёт"
-        assert not (out / "old").exists(), "отказ создал дерево"
-        assert (out / "old.md").is_file(), "отказ тронул исходник"
+    finally:
+        W.QUERY_KEY = saved_key
+    assert rc == 2 and "seed-secret-missing" in text, text
+    assert "TOPSECRET" not in text, "секрет из query попал в отчёт"
+    assert not (out / "old").exists(), "отказ создал дерево"
+    assert (out / "old.md").is_file(), "отказ тронул исходник"
+    assert not key_path.exists(), "отказ создал ключ"
     # страница без query переносится и без ключа
     nq = tmp / "nokey"
     (nq / "p/Sources/Web").mkdir(parents=True)
     _legacy_page(nq / "p/Sources/Web/old.md", "Текст страницы.")
-    with patch.object(W, "load_query_key", return_value=b""):
-        rc, out, text = _migrate(nq)
+    rc, out, text = _migrate(nq)
     assert rc == 0, text
     assert _head(out / "old/index.md")["id"].startswith("legacy:"), text
+    assert re.search(r"max_rss_kb: \d+", text), "миграция не сообщила RSS"
+
+    # страница читается потоком: полного `_read_plain` на неё нет
+    big = tmp / "big"
+    (big / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(big / "p/Sources/Web/old.md", "строка тела\n" * 120000)
+    with patch.object(W, "_read_plain", side_effect=AssertionError("страница прочитана целиком")):
+        rc, out, text = _migrate(big)
+    assert rc == 0 and (out / "old/index.md").is_file(), text
+
+    # откат отказывает на изменённом вложении и на новом ребёнке
+    for name, mutate, needle in (
+            ("asset", lambda o: (o / "old/_files/doc.pdf").write_bytes(b"changed"), "вложение"),
+            ("child", lambda o: (o / "old/child").mkdir(), "новые файлы")):
+        case = tmp / name
+        (case / "p/Sources/Web/_files").mkdir(parents=True)
+        (case / "p/Sources/Web/_files/doc.pdf").write_bytes(b"%PDF-1.4 plain")
+        _legacy_page(case / "p/Sources/Web/old.md", "[x](_files/doc.pdf)")
+        rc, out, text = _migrate(case)
+        assert rc == 0, text
+        mutate(out)
+        rc, _out, text = _migrate(case, ("--migrate-layout", "--rollback"))
+        assert rc == 1 and needle in text, text
 
     # две страницы с одним путём и разным query: разные id и разные папки
     both = tmp / "twoq"
@@ -5834,6 +5868,27 @@ def test_web_legacy_adapter(tmp: Path):
         assert _bundle(out) == snapshot, "повторный план изменил зеркало"
     finally:
         W.QUERY_KEY = os.path.join(".aurora", "state", "web_query.key")
+
+
+@test
+def test_web_migration_rss_budget(tmp: Path):
+    """PERF-004: миграция в отдельном процессе укладывается в 262144 КБ."""
+    case = tmp / "rss"
+    web = case / "p/Sources/Web"
+    (web / "_files").mkdir(parents=True)
+    (web / "_files/doc.pdf").write_bytes(b"%PDF-1.4 rss")
+    _legacy_page(web / "old.md", "[x](_files/doc.pdf)")
+    (case / "p/.aurora").mkdir(parents=True)
+    (case / "p/aurora.config.yaml").write_text(
+        "web:\n  schema: 2\n  pages: []\n", encoding="utf-8")
+    cp = subprocess.run(
+        [sys.executable, str(SCRIPTS / "web_export.py"),
+         "--out", str(web), "--migrate-layout", "--apply"],
+        cwd=case / "p", capture_output=True, text=True, encoding="utf-8",
+        errors="replace", env={**os.environ, "AURORA_TESTS_ISOLATED": "1"})
+    assert cp.returncode == 0, cp.stdout + cp.stderr
+    m = re.search(r"max_rss_kb: (\d+)", cp.stdout)
+    assert m and int(m.group(1)) <= 262144, cp.stdout
 
 
 @test
