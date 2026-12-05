@@ -5069,3 +5069,59 @@ def test_web_migrate_retrusts_by_seed_domain(tmp: Path):
     foreign = (out / "page" / "index.md").read_text(encoding="utf-8")
     assert "trusted: false" in foreign, foreign
     assert "feed: true" not in foreign, foreign
+
+
+@test
+def test_web_migrate_holds_the_lock(tmp: Path):
+    """SEC-12 (§4.6, AC-16): перенос и откат берут общий `web-sync.lock`.
+
+    Миграция — разрушительная операция над git-деревом, но lock не брала: параллельный
+    sync мог писать в то же зеркало.
+    """
+    W = _w()
+    (tmp / "p/Sources/Web").mkdir(parents=True, exist_ok=True)
+    _legacy_page(tmp / "p/Sources/Web/own.md", "Текст страницы.",
+                 url="https://site.example/own")
+    state = tmp / "p" / ".aurora" / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "web-sync.lock").write_text('{"pid": 1}', encoding="utf-8")
+    for argv in (("--migrate-layout",), ("--migrate-layout", "--apply"),
+                 ("--migrate-layout", "--rollback")):
+        with patch.object(W.Lock, "acquire", return_value=False):
+            rc, out, text = _migrate(tmp, argv)
+        assert rc == 2 and "lock" in text.lower(), (argv, rc, text)
+        assert (out / "own.md").is_file(), f"{argv}: отказ тронул файлы"
+
+
+@test
+def test_web_migrate_map_survives_a_crash_before_the_end(tmp: Path):
+    """SEC-12 (AC-16): карта переноса дописывается до удаления, откат работает после падения.
+
+    Карта писалась один раз в конце, после удаления всех исходников. Падение между
+    `os.remove` и картой оставляло перенесённые страницы без отката.
+    """
+    W = _w()
+    (tmp / "p/Sources/Web").mkdir(parents=True, exist_ok=True)
+    for name, url in (("own.md", "https://site.example/own"),
+                      ("two.md", "https://site.example/two")):
+        _legacy_page(tmp / "p/Sources/Web" / name, "Текст страницы.", url=url)
+    real_journal = W._journal
+    calls = []
+
+    def crash(record):
+        calls.append(record)
+        if len(calls) == 2:
+            raise KeyboardInterrupt()
+        real_journal(record)
+
+    with patch.object(W, "_journal", crash):
+        try:
+            rc, out, text = _migrate(tmp)
+        except KeyboardInterrupt:
+            rc, out, text = 1, tmp / "p/Sources/Web", "упал посреди переноса"
+    assert rc != 0, text
+    assert (out / "own" / "index.md").is_file(), text
+    assert (out / "two.md").is_file(), "вторая страница успела перенестись"
+    rc, out, text = _migrate(tmp, ("--migrate-layout", "--rollback"))
+    assert rc == 0, text
+    assert (out / "own.md").is_file(), f"откат не вернул перенесённую страницу: {text}"

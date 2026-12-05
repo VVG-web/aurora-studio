@@ -1180,11 +1180,24 @@ class Lock:
         else:
             if time.time() - before.st_mtime < 6 * 3600:
                 return False
-            if not self.area.unlink(path, expected=_file_identity(before)):
-                return False
-        self.area.ensure_dir(os.path.dirname(path))
+            if self.area:
+                if not self.area.unlink(path, expected=_file_identity(before)):
+                    return False
+            else:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    return False
+        if self.area:
+            self.area.ensure_dir(os.path.dirname(path))
+            open_flag = self.area.open
+        else:
+            # Вне конвейера публикации (перенос зеркала) staging-обвязки нет:
+            # тот же lock, но обычным атомарным create.
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open_flag = os.open
         try:
-            fd = self.area.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fd = open_flag(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             return False
         self._write_lock(fd)
@@ -1192,7 +1205,7 @@ class Lock:
 
     def _write_lock(self, fd):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            self.identity = (self.area.win.fd_identity(f.fileno()) if self.area.win
+            self.identity = (self.area.win.fd_identity(f.fileno()) if self.area and self.area.win
                              else _file_identity(os.fstat(f.fileno()))[:2])
             self.held = True
             json.dump({"pid": os.getpid(), "host": socket.gethostname(),
@@ -1202,10 +1215,19 @@ class Lock:
     def release(self) -> None:
         if self.held:
             path = os.path.abspath(self.path)
-            removed = (self.area._win_unlink(path, None, None, native_id=self.identity) if self.area.win
-                       else self.area.unlink(path, expected=self.identity))
-            if not removed:
-                raise _UnsafePublicationPath("изменился ID файла lock")
+            if self.area:
+                removed = (self.area._win_unlink(path, None, None, native_id=self.identity)
+                           if self.area.win
+                           else self.area.unlink(path, expected=self.identity))
+                if not removed:
+                    raise _UnsafePublicationPath("изменился ID файла lock")
+            else:
+                try:
+                    if _file_identity(os.lstat(path))[:2] != self.identity:
+                        raise _UnsafePublicationPath("изменился ID файла lock")
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
             self.held = False
 
 
@@ -6053,15 +6075,45 @@ def _write_migration_map(records):
     os.replace(tmp, MIGRATION_MAP)
 
 
+def _append_migration_map(record) -> None:
+    """Дописать одну запись переноса в карту и столкнуть её на диск.
+
+    Карта писалась один раз в конце, после удаления всех исходников: падение между
+    `os.remove` и картой оставляло перенесённые страницы без отката. Запись обязана
+    пережить падение процесса, поэтому fsync до удаления исходника.
+    """
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with gzip.open(MIGRATION_MAP, "at", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def _journal(record):
     os.makedirs(STATE_DIR, exist_ok=True)
     with open(MIGRATION_JOURNAL, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def migrate_layout(a) -> int:
     """План/apply/rollback старого плоского зеркала (RFC §3.9, AC-16)."""
     out = a.out
+    # Перенос перекраивает всё дерево зеркала сразу, поэтому берёт тот же
+    # `web-sync.lock`, что и публикация: иначе параллельный sync успевает дописать
+    # страницу между планом и переездом, и её данные теряются при удалении.
+    lock = Lock()
+    if not lock.acquire():
+        print(f"web_export: lock — другой прогон держит {LOCK_FILE}")
+        return 2
+    try:
+        return _migrate_layout_locked(a, out)
+    finally:
+        lock.release()
+
+
+def _migrate_layout_locked(a, out) -> int:
     if a.rollback:
         return _rollback_layout(a)
     key = load_query_key(create=True)
@@ -6127,15 +6179,20 @@ def migrate_layout(a) -> int:
                 print(f"✗ {p['from']} — путь не помещается")
                 return 2
             save_manifest(out, page_dir, manifest)
-            st = os.stat(src)
-            _journal({"step": "apply", "from": p["from"],
-                      "to": f"{page_dir}/index.md", "id": p["id"]})
-            done.append({"step": "apply", "from": p["from"],
-                         "to": f"{page_dir}/index.md", "id": p["id"],
-                         "size": st.st_size, "mtime": int(st.st_mtime),
-                         "sha256": _sha256_file(src)})
+            # Откат сверяет уже перенесённый файл, поэтому метки снимаются с него:
+            # размер и mtime старой плоской страницы ничего не значат для `<slug>/index.md`.
+            new_page = os.path.join(out, page_dir, "index.md")
+            st = os.stat(new_page)
+            rec = {"step": "apply", "from": p["from"],
+                   "to": f"{page_dir}/index.md", "id": p["id"],
+                   "size": st.st_size, "mtime": int(st.st_mtime),
+                   "sha256": _sha256_file(new_page)}
+            # Сначала журнал и карта, потом удаление: падение между этими шагами
+            # оставляет запись, по которой откат находит уже перенесённую страницу.
+            _journal(rec)
+            _append_migration_map(rec)
+            done.append(rec)
             os.remove(src)
-        _write_migration_map(done)
     finally:
         try:
             import resource
