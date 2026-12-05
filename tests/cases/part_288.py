@@ -5153,3 +5153,109 @@ def test_web_config_null_seed_hash_is_no_query(tmp: Path):
         rc2, _out, text2 = _run(tmp / name, f"{cfg}\n{line}\n", routes)
         assert rc2 == want_rc, (name, rc2, text2)
         assert ("seed-secret-missing" in text2) == (want_rc == 1), (name, text2)
+
+
+@test
+def test_web_prune_accepts_a_plain_tree(tmp: Path):
+    """QA-03 (AC-4, AC-5, AC-13, AC-18): `--prune` проходит на обычном дереве.
+
+    `manifest.json` каждой страницы попадал в `unaccounted` (условие было
+    `f == "manifest.json" or f not in assets`), а расшифровка вложения из
+    конвертации — тем же путём. Из-за этого `--prune` отказывал на любом дереве
+    с вложениями, а тест `test_web_foreign_and_read_paths` был зелёным именно
+    благодаря manifests.
+    """
+    routes = {"https://site.example/": _page_links("/doc.pdf", "/child"),
+              "https://site.example/doc.pdf": b"%PDF-1.4\n",
+              "https://site.example/child": _page_links()}
+    rc, out, text = _run(tmp, _cfg(1, 1), routes)
+    assert rc == 0, text
+    page = out / "site.example"
+    assert (page / "_files" / "manifest.json").is_file()
+    transcripts = [p for p in (page / "_files").iterdir() if p.suffix == ".md"]
+    assert transcripts, "расшифровка PDF не поднята — проверять нечего"
+    rc2, _out, text2 = _run(tmp, _cfg(1, 1), routes, argv=("--apply", "--prune"))
+    assert rc2 == 0, text2
+    assert "FOREIGN" not in text2 and "неучтённые" not in text2, text2
+    assert "manifest.json" not in text2, text2
+    assert (page / "_files" / "manifest.json").is_file(), "prune тронул манифест"
+    assert all(p.is_file() for p in transcripts), "prune снёс расшифровку"
+    assert (page / "index.md").is_file() and (page / "child" / "index.md").is_file()
+    # FOREIGN по-прежнему блокирует prune, но манифест больше не называется причиной.
+    foreign = page / "child" / "чужое.txt"
+    foreign.write_text("не трогать", encoding="utf-8")
+    rc3, _out, text3 = _run(tmp, _cfg(1, 1), routes, argv=("--apply", "--prune"))
+    assert rc3 == 1 and "FOREIGN" in text3 and foreign.is_file(), text3
+    assert "manifest.json" not in text3, text3
+
+
+@test
+def test_web_prune_keeps_stale_page_cited_by_card(tmp: Path):
+    """QA-03 (AC-5, AC-13): stale-страница со ссылкой карточки остаётся в `keep`.
+
+    `_prune_site` вызывал `keep_set` без `stale=`, хотя `SiteMirror.keep_set`
+    сохраняет stale-страницу ровно по ссылке `source:` из карточки.
+    """
+    W = _w()
+    routes = {"https://site.example/": _page_links("/child"),
+              "https://site.example/child": _page_links()}
+    rc, out, text = _run(tmp, _cfg(1, 1), routes)
+    assert rc == 0, text
+    stale_rel = "site.example/child/index.md"
+    kb = tmp / "p" / "AuroraKnowledgeDB"
+    kb.mkdir(parents=True, exist_ok=True)
+    (kb / "card.md").write_text(
+        "---\ntitle: Карточка\n---\n\n> source: Sources/Web/" + stale_rel + "\n",
+        encoding="utf-8")
+    mirror = W.SiteMirror(str(out))
+    cited = mirror.cited_index()
+    assert stale_rel in cited, cited
+    keep = mirror.keep_set(live=["site.example/index.md"], stale=[stale_rel], cited=cited)
+    assert stale_rel in keep, "stale со ссылкой карточки не в keep"
+    gone = mirror.keep_set(live=["site.example/index.md"], cited=cited)
+    assert stale_rel not in gone, "stale без ссылки должен удаляться"
+
+
+@test
+def test_web_prune_passes_stale_pages_to_keep(tmp: Path):
+    """QA-03 (AC-5, §4.6): в `keep_set` уходит список stale-страниц прогона.
+
+    `_prune_site` вызывал `keep_set(live=…, cited=…)` без `stale=`: страница,
+    пропавшая с сервера (404), не попадала в «stale со ссылкой карточки», и
+    документированная защита таких страниц не работала вовсе.
+    """
+    W = _w()
+    routes = {"https://site.example/": _page_links("/child"),
+              "https://site.example/child": _page_links()}
+    rc, out, text = _run(tmp, _cfg(1, 1), routes)
+    assert rc == 0, text
+    kb = tmp / "p" / "AuroraKnowledgeDB"
+    kb.mkdir(parents=True, exist_ok=True)
+    (kb / "card.md").write_text(
+        "---\ntitle: Карточка\n---\n\n> source: Sources/Web/site.example/child/index.md\n",
+        encoding="utf-8")
+    seen = {}
+    real = W.SiteMirror.keep_set
+
+    def spy(self, **kw):
+        seen.update(kw)
+        return real(self, **kw)
+
+    # Поднятая расшифровка документа — единственный легальный «лишний» файл: без неё
+    # prune выходит раньше, чем считает keep.
+    (out / "site.example" / "child" / "docx-расшифровка.md").write_text(
+        "---\ntitle: Расшифровка\nurl: https://site.example/doc.docx\ntrusted: true\n"
+        "source_kind: web-document\ndocument: site.example/_files/doc.docx\n---\n\n"
+        "# Расшифровка\n\nТекст документа.\n", encoding="utf-8")
+    gone_routes = {"https://site.example/": _page_links("/child")}
+    with patch.object(W.SiteMirror, "keep_set", spy):
+        rc, _out, text = _run(tmp, _cfg(1, 1), gone_routes, argv=("--apply", "--prune"))
+    assert "Удалено файлов" in text, text
+    assert "FOREIGN" not in text, text
+    assert "stale" in seen, f"keep_set вызван без stale=: {sorted(seen)}"
+    assert "site.example/child/index.md" in (seen["stale"] or []), seen
+    assert "site.example/index.md" not in (seen["stale"] or []), seen
+    assert (out / "site.example" / "child" / "index.md").is_file(), \
+        "stale-страница со ссылкой карточки удалена"
+    assert (out / "site.example" / "child" / "docx-расшифровка.md").is_file(), \
+        "расшифровка на stale-странице удалена"

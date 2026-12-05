@@ -5714,6 +5714,20 @@ def _prune_identity(area, path):
         return before
 
 
+def _conversion_artifact(man: dict, name: str) -> bool:
+    """Файл в `_files` — расшифровка вложения из этой папки, а не чужой файл.
+
+    Конвертация кладёт текст рядом с оригиналом (`<оригинал>.md`), но в манифесте
+    стоит только оригинал: без этого правила расшифровка каждого PDF попадала в
+    неучтённые, и `--prune` отказывал на любом обычном дереве (QA-03).
+    """
+    if not name.endswith(".md"):
+        return False
+    stem = name[:-3]
+    return any(other == stem or other.startswith(stem + ".")
+               for other in (man.get("assets") or {}))
+
+
 def _prune_site(mirror, run, apply: bool) -> int:
     known = {"update_log.md"}
     unaccounted = []
@@ -5727,7 +5741,9 @@ def _prune_site(mirror, run, apply: bool) -> int:
         files_dir = os.path.join(mirror.out, d, ASSET_DIR)
         if os.path.isdir(files_dir):
             for f in os.listdir(files_dir):
-                if f == "manifest.json" or f not in man.get("assets", {}):
+                if f == "manifest.json":
+                    continue
+                if f not in man.get("assets", {}) and not _conversion_artifact(man, f):
                     unaccounted.append(f"{d}/{ASSET_DIR}/{f}")
     for name in os.listdir(mirror.out) if os.path.isdir(mirror.out) else []:
         if name.endswith(".md"):
@@ -5754,9 +5770,17 @@ def _prune_site(mirror, run, apply: bool) -> int:
     if not extra:
         return 0
     cited = mirror.cited_index()
-    live = [r.get("rel", "") for r in run.rows if r.get("status") in ("complete", "new",
-                                                                      "updated", "unchanged")]
-    keep = mirror.keep_set(live=live, cited=cited)
+    ok = ("complete", "new", "updated", "unchanged")
+    # Строки журнала носят пустой `rel` — путь берётся из дерева зеркала по id.
+    touched = {(run.tree or {}).get(r.get("id") or "", {}).get("rel", "")
+               for r in run.rows if r.get("status") in ok} - {""}
+    live = sorted(touched)
+    # Stale — страница зеркала, которую этот прогон не обновил (404/410, снятая с
+    # ссылки, сменившийся slug). `keep_set` сохраняет ровно те из них, на которые
+    # ссылается карточка; без списка защита не работала вовсе (QA-03).
+    stale = [rec.get("rel", "") for rec in (run.tree or {}).values()
+             if rec.get("rel") and rec.get("rel") not in touched]
+    keep = mirror.keep_set(live=live, stale=stale, cited=cited)
     if not apply:
         print(f"\n(dry-run) будет удалено файлов: {len(extra)}")
         return 0
