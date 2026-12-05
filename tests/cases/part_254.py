@@ -306,6 +306,10 @@ def test_web_run_phase_span_and_verify_silence(tmp: Path):
                               verify=False, force=True, )
     with _server() as (port, _state), _run_dir(run_dir):
         saved_cfg, saved_pause = W.config_text, W.PAUSE
+        # Граница копии `--verify` задана явно: по умолчанию это квота прогона (16 ГиБ), и
+        # проверка начала бы зависеть от свободного места тома проверяющего. Допуск места
+        # проверен частью 289, здесь предмет — спаны.
+        saved_bound, W.verify_copy_bound = W.verify_copy_bound, lambda _opt: 8 * 1024**2
         W.config_text = lambda: (
             f"web:\n  allow_private: [127.0.0.1]\n  pages:\n"
             f"    - url: http://127.0.0.1:{port}/ok\n      trusted: true\n")
@@ -329,6 +333,7 @@ def test_web_run_phase_span_and_verify_silence(tmp: Path):
             assert not (run_dir / "timing.jsonl").exists(), "--verify написал спаны"
         finally:
             W.config_text, W.PAUSE = saved_cfg, saved_pause
+            W.verify_copy_bound = saved_bound
 
 
 @test
