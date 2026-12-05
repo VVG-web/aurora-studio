@@ -163,6 +163,14 @@ FEED_WORDS = ("/news", "/novosti", "/press", "/pressa", "/blog", "/smi", "/anons
 # хвоста они молча писались бы в один файл.
 NAME_CHARS = 60
 
+# Абсолюты прогона (RFC 0020 §4.3): ноль в настроенном пределе снимает только настройку,
+# а не границу прогона. Источник ограничивает независимо своим остатком; абсолют — потолок
+# всего прогона и не расширяется настройкой.
+ABS_PAGES = 200_000            # страниц на один прогон
+ABS_NETWORK_MB = 10_240        # сетевых МиБ на один прогон (тела, вложения, robots, повторы)
+ABS_MINUTES = 360              # минут на один прогон
+ABS_REQUESTS = 1_000_000       # запросов на прогон: прежний hard cap 0019, настройка его не снимает
+
 
 # --------------------------------------------------------------- замеры прогона (timing)
 # Контракт v2: публичные сигнатуры не меняются, трассер живёт в приватном `_TRACER`,
@@ -976,6 +984,16 @@ class Budget:
         self.stop = self.first_stop
         raise Stop(self.stop)
 
+    @staticmethod
+    def _bound(configured, absolute):
+        """Меньшая положительная граница: настроенная и абсолютная (RFC 0020 §4.3).
+
+        Ноль снимает только свою границу: `0` у прогона не отменяет независимого предела
+        источника, а абсолют не расширяется настройкой.
+        """
+        bounds = [b for b in (configured, absolute) if b and b > 0]
+        return min(bounds) if bounds else 0
+
     def page(self, source: bool = True):
         self.pages += 1
         self.src_pages += 1
@@ -985,6 +1003,8 @@ class Budget:
         lim = self.run.get("max_pages", 0)
         if lim and self.pages > lim:
             self._hit("run-pages")
+        if self.pages > ABS_PAGES:
+            self._hit("abs-pages")
 
     def asset(self, source: bool = True):
         self.assets += 1
@@ -999,14 +1019,17 @@ class Budget:
             raise _AssetCountStop(self.first_stop)
 
     def request_check(self):
-        lim = self.run.get("max_requests", 0)
+        configured = self.run.get("max_requests", 0)
+        lim = self._bound(configured, ABS_REQUESTS)
         if lim and self.requests >= lim:
-            self._hit("run-requests")
+            self._hit("run-requests" if configured and configured <= ABS_REQUESTS else "abs-requests")
 
     def deadlines(self):
-        return [(start + limits["max_minutes"] * 60, reason) for start, limits, reason in
-                ((self.src_t0, self.source, "source-time"), (self.t0, self.run, "run-time"))
-                if limits.get("max_minutes")]
+        reasons = [(start + limits["max_minutes"] * 60, reason) for start, limits, reason in
+                   ((self.src_t0, self.source, "source-time"), (self.t0, self.run, "run-time"))
+                   if limits.get("max_minutes")]
+        reasons.append((self.t0 + ABS_MINUTES * 60, "abs-time"))
+        return reasons
 
     def time_check(self):
         if self.stop:
@@ -1019,7 +1042,8 @@ class Budget:
         caps = [(limits["max_total_mb"] * 1024**2 - used, reason) for limits, used, reason in
                 ((self.source, self.src_bytes, "source-bytes"), (self.run, self.bytes, "run-bytes"))
                 if limits.get("max_total_mb")]
-        return min(caps, key=lambda item: item[0], default=(float("inf"), ""))
+        caps.append((ABS_NETWORK_MB * 1024**2 - self.bytes, "abs-bytes"))
+        return min(caps, key=lambda item: item[0])
 
     def new_source(self, limits: dict):
         self.source = dict(limits)
