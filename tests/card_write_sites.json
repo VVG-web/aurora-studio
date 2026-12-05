@@ -1675,12 +1675,6 @@
    "calls": 1,
    "git": "shard"
   },
-  "scripts/web_export.py:Lock.acquire": {
-   "kind": "other",
-   "reason": "замок одного писателя web-sync в .aurora/state: служебный файл, не карточка",
-   "calls": 1,
-   "git": "local"
-  },
   "scripts/web_export.py:_PageStage._create": {
    "kind": "other",
    "reason": "временная подготовка комплекта под дисковым бюджетом в приватном .aurora/state/web-stage, не карточка",
@@ -1732,7 +1726,7 @@
   "scripts/web_export.py:_rollback_layout": {
    "kind": "other",
    "reason": "откат переноса веб-зеркала в Sources/: источник, не карточка",
-   "calls": 1,
+   "calls": 3,
    "git": "none"
   },
   "scripts/web_export.py:_write_migration_map": {
@@ -1758,6 +1752,42 @@
    "reason": "страницы вики кита (документы)",
    "calls": 1,
    "git": "none"
+  },
+  "scripts/web_export.py:_append_migration_map": {
+   "kind": "other",
+   "reason": "журнал/карта переноса старого веб-зеркала в .aurora/state: служебная запись, не карточка",
+   "calls": 1,
+   "git": "local"
+  },
+  "scripts/web_export.py:_copy_legacy_page": {
+   "kind": "other",
+   "reason": "перенос старой веб-страницы в Sources/: источник, не карточка",
+   "calls": 2,
+   "git": "shared"
+  },
+  "scripts/web_export.py:_migrate_layout_locked": {
+   "kind": "other",
+   "reason": "перенос старого плоского веб-зеркала в Sources/: источник, не карточка",
+   "calls": 2,
+   "git": "shared"
+  },
+  "scripts/web_export.py:_move_legacy_asset": {
+   "kind": "other",
+   "reason": "перенос вложения старого веб-зеркала в Sources/: источник, не карточка",
+   "calls": 3,
+   "git": "shared"
+  },
+  "scripts/web_export.py:_restore_flat_tree": {
+   "kind": "other",
+   "reason": "возврат старого отчёта и вложений при откате в Sources/: источник, не карточка",
+   "calls": 1,
+   "git": "shared"
+  },
+  "scripts/web_export.py:_seal_flat_tree": {
+   "kind": "other",
+   "reason": "перенос старого отчёта и вложений в .pre-tree: источник, не карточка",
+   "calls": 1,
+   "git": "shared"
   }
  },
  "git_classes_required": true
