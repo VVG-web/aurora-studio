@@ -59,15 +59,42 @@ def _page_links(*hrefs: str, text: str = "Текст страницы доста
         f'<a href="{h}">Ссылка {i}</a>' for i, h in enumerate(hrefs)))
 
 
-def _run(tmp: Path, cfg: str, routes, argv=("--apply",)):
-    """Прогон `web_export.main()` с подменённым транспортом; возвращает (rc, out, stdout)."""
+# Content-Type по расширению: заголовок решает, что за файл пришёл (RFC §3.5), поэтому
+# проверка allowlist задаёт его явно, а не полагается на значение по умолчанию.
+_ASSET_TYPES = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".txt": "text/plain", ".csv": "text/csv", ".zip": "application/zip",
+    ".doc": "application/msword", ".xls": "application/vnd.ms-excel",
+    ".ppt": "application/vnd.ms-powerpoint", ".rtf": "application/rtf",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+    ".odp": "application/vnd.oasis.opendocument.presentation",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp",
+    ".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg",
+}
+
+
+def _run(tmp: Path, cfg: str, routes, argv=("--apply",), log=None, types=None):
+    """Прогон `web_export.main()` с подменённым транспортом; возвращает (rc, out, stdout).
+
+    `log` получает каждый запрошенный адрес — по нему видно, что тип отсеян ДО запроса.
+    `types` сопоставляет расширение с `Content-Type`; без него транспорт ведёт себя как
+    раньше, и прежние проверки считают байты ровно того, что реально скачалось.
+    """
     W = _w()
+    type_by_ext = dict(types or {})
     proj = tmp / "p"
     (proj / ".aurora").mkdir(parents=True, exist_ok=True)
     (proj / "aurora.config.yaml").write_text(cfg, encoding="utf-8")
     out = proj / "Sources" / "Web"
 
     def fake_get(url, token="", timeout=0, headers=None, meta=None, **kw):
+        if log is not None:
+            log.append(url)
         operation = kw.get("context")
         if operation is not None:
             operation.check_url(url)
@@ -101,8 +128,12 @@ def _run(tmp: Path, cfg: str, routes, argv=("--apply",)):
             meta["_bytes"] = len(data)
             if etag:
                 meta["etag"] = etag
-            if url.lower().endswith((".pdf", ".docx", ".txt")):
-                meta["content_type"] = "application/pdf" if url.endswith(".pdf") else \
+            path = url.lower().split("?")[0]
+            ctype = type_by_ext.get(os.path.splitext(path)[1])
+            if ctype:
+                meta["content_type"] = ctype
+            elif path.endswith((".pdf", ".docx", ".txt")):
+                meta["content_type"] = "application/pdf" if path.endswith(".pdf") else \
                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         return data, "utf-8", ""
 
@@ -5259,3 +5290,68 @@ def test_web_prune_passes_stale_pages_to_keep(tmp: Path):
         "stale-страница со ссылкой карточки удалена"
     assert (out / "site.example" / "child" / "docx-расшифровка.md").is_file(), \
         "расшифровка на stale-странице удалена"
+
+
+@test
+def test_web_asset_types_and_media(tmp: Path):
+    """QA-07 (AC-4): allowlist решает до запроса, media-элементы дают вложения.
+
+    Три дефекта в одном месте: `ASSET_EXT` был уже `ASSET_ALLOWED` и терял `pptx`,
+    `txt`, `odt`, `ods`, `odp`, `mp4`, `webm`, `mp3`; `endswith` по всему URL не видел
+    расширение у пресigned-ссылки; `to_markdown` собирал только `<a>` и `<img src>`,
+    поэтому `<source>`, `<video poster>`, `<object>`, `<embed>` и `srcset` вложений не
+    давали. Запрещённый `.docm` не отсекался до запроса и уходил в сеть как страница.
+    """
+    W = _w()
+    allowed = sorted(W.ASSET_ALLOWED)
+    assert ".pptx" in W.ASSET_EXT and ".mp4" in W.ASSET_EXT and ".txt" in W.ASSET_EXT, \
+        f"ASSET_EXT уже allowlist: {sorted(W.ASSET_EXT)}"
+    log: list = []
+    body = "".join(f'<a href="/doc{i}{ext}">Документ {i}{ext}</a>'
+                   for i, ext in enumerate(allowed))
+    body += ('<picture><img alt="Картинка" srcset="/pic2.png 1x, /pic3.png 2x"></picture>'
+             '<video poster="/poster.png" src="/clip.mp4"></video>'
+             '<audio src="/sound.mp3"></audio>'
+             '<object data="/report.odt"></object><embed src="/slide.odp">'
+             '<source src="/extra.webm">'
+             '<a href="/signed.pdf?token=QA07SECRET">Пресigned</a>'
+             '<a href="/macro.docm">Макрос</a><a href="/template.dotm">Шаблон</a>'
+             '<a href="/book.xlsm">Книга</a><link rel="stylesheet" href="/style.css">'
+             '<script src="/app.js"></script><a href="/font.woff">Шрифт</a>')
+    routes = {"https://site.example/": _html("Главная", f"<p>Текст страницы.</p>{body}")}
+    for i, ext in enumerate(allowed):
+        routes[f"https://site.example/doc{i}{ext}"] = f"тело {ext}".encode()
+    routes.update({"https://site.example/pic2.png": b"\x89PNG\r\n",
+                   "https://site.example/pic3.png": b"\x89PNG\r\n",
+                   "https://site.example/poster.png": b"\x89PNG\r\n",
+                   "https://site.example/clip.mp4": b"mp4",
+                   "https://site.example/sound.mp3": b"mp3",
+                   "https://site.example/report.odt": b"odt",
+                   "https://site.example/slide.odp": b"odp",
+                   "https://site.example/extra.webm": b"webm",
+                   "https://site.example/signed.pdf?token=QA07SECRET": b"%PDF-1.4 signed",
+                   "https://site.example/macro.docm": b"macro",
+                   "https://site.example/template.dotm": b"template",
+                   "https://site.example/book.xlsm": b"book",
+                   "https://site.example/style.css": b"body{}",
+                   "https://site.example/app.js": b"1",
+                   "https://site.example/font.woff": b"woff"})
+    rc, out, text = _run(tmp, _cfg(0, 0), routes, log=log, types=_ASSET_TYPES)
+    assert rc == 0, text
+    man = json.loads((out / "site.example" / "_files" / "manifest.json").read_text())
+    urls = {ent["url"] for ent in man["assets"].values()}
+    for i, ext in enumerate(allowed):
+        assert f"https://site.example/doc{i}{ext}" in urls, \
+            f"{ext} не стал вложением: {sorted(urls)}"
+    for want in ("/pic2.png", "/pic3.png", "/poster.png", "/clip.mp4", "/sound.mp3",
+                 "/report.odt", "/slide.odp", "/extra.webm", "/signed.pdf"):
+        assert any(u.endswith(want) for u in urls), f"{want} не скачан: {sorted(urls)}"
+    # Запрещённое и оформление: решение принято ДО запроса, в сеть не уходим.
+    for banned in ("/macro.docm", "/template.dotm", "/book.xlsm", "/style.css",
+                   "/app.js", "/font.woff"):
+        assert f"https://site.example{banned}" not in log, f"{banned} запрошен"
+        assert not list(out.rglob(banned.lstrip("/"))), f"{banned} сохранён"
+    page = (out / "site.example" / "index.md").read_text(encoding="utf-8")
+    assert "QA07SECRET" not in page and "QA07SECRET" not in json.dumps(man, default=str)
+    assert not (out / "signed").exists(), "presigned-ссылка ушла в обход как страница"
+    assert "signed.pdf" in page, "ссылка на вложение пропала из тела"

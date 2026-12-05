@@ -149,8 +149,13 @@ PAUSE = 0.4                  # пауза между запросами: чуж�
 # Вложения: что скачиваем рядом со страницей. Картинка и документ — часть знания, а не
 # оформление: акт, форма отчётности, приказ приходят файлом, и ссылка на них с чужого
 # сайта живёт ровно до его перестройки.
-ASSET_EXT = (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".rtf", ".zip", ".csv",
-             ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
+# Отдельного списка расширений больше нет: он оказывался уже `ASSET_ALLOWED` и терял
+# `pptx`, `txt`, `odt`, `mp4`, `webm`, `mp3` (QA-07). Решает один allowlist §3.5.
+ASSET_EXT = tuple(sorted(ASSET_ALLOWED - ASSET_DENIED))
+# Разрешённые расширения страницы. `.html` стоит в `ASSET_DENIED` как вложение, но
+# страницы с таким расширением — обычное дело; остальные запрещённые расширения
+# (`.docm`, `.css`, `.js`, `.woff`) в обход не берутся вообще (§3.6).
+PAGE_EXT = frozenset((".html", ".htm", ".xhtml"))
 ASSET_DIR = "_files"         # с подчёркивания: движок не считает это карточками
 # Слова в адресе, по которым раздел опознаётся как ЛЕНТА: новости, пресс-релизы, блог.
 # Лента — поток событий, а не свод знания: «Встреча делегации» и «Назначен заместитель»
@@ -4819,27 +4824,67 @@ def to_markdown(html: str, base_url: str = "") -> tuple:
         return full if full.startswith(("http://", "https://")) else ""
 
     links, assets = [], []
-    for a in main.find_all("a", href=True):
-        full = web_join(base_url, a["href"])
+
+    def resolve(target):
+        """Абсолютный адрес из атрибута: без фрагмента, без userinfo, http(s)."""
+        full = web_join(base_url, target)
         full, _frag = urllib.parse.urldefrag(full)
-        if not full.startswith(("http://", "https://")):
-            continue
-        full = ours(full)
+        return ours(full)
+
+    def asset_of(target):
+        """Вложение по расширению пути, либо пусто.
+
+        Расширение берётся из пути после снятия query: пресigned-ссылка
+        `/doc.pdf?X-Amz-Signature=…` иначе проходила мимо allowlist (QA-07). Запрещённый
+        тип отсекается здесь, ДО запроса: `.docm` не должен уйти в сеть ни как вложение,
+        ни как страница (§3.5).
+        """
+        full = resolve(target)
         if not full:
-            continue                     # чужой домен — не наше решение о доверии
-        if full.lower().endswith(ASSET_EXT):
+            return ""
+        path_ext = os.path.splitext(urllib.parse.urlsplit(full).path)[1].lower()
+        if path_ext in ASSET_DENIED:
+            return ""
+        return full if path_ext in ASSET_EXT else ""
+
+    def is_page_link(target) -> bool:
+        """Ссылка годится в обход: не запрещённый тип.
+
+        `.html` остаётся страницей: на многих сайтах документы и разделы лежат под таким
+        расширением. Запрещённые же расширения (`.docm`, `.css`, `.js`, `.woff`) не
+        должны уходить в сеть вообще (§3.6: CSS/JS/шрифты не запрашиваются).
+        """
+        full = resolve(target)
+        if not full:
+            return False
+        path_ext = os.path.splitext(urllib.parse.urlsplit(full).path)[1].lower()
+        return path_ext not in ASSET_DENIED or path_ext in PAGE_EXT
+
+    for a in main.find_all("a", href=True):
+        asset = asset_of(a["href"])
+        if asset:
             # Имя документа живёт в ТЕКСТЕ ссылки, а не в адресе: сайты кладут файлы под
             # хешами, и по адресу выходит «7re0ie18pl83nw71a0956ay0j9i1y7rv.docx». Из
             # такого имени карточка получает бессмысленное название, а человек не может
             # понять, что за документ он открывает.
-            assets.append((full, link_label(a)))
-        else:
-            links.append(full)
-    for img in main.find_all("img", src=True):
-        full = web_join(base_url, img["src"])
-        full = ours(full) if full.startswith(("http://", "https://")) else ""
-        if full:
-            assets.append((full, " ".join((img.get("alt") or "").split())[:80]))
+            assets.append((asset, link_label(a)))
+        elif is_page_link(a["href"]):
+            links.append(resolve(a["href"]))
+    for img in main.find_all("img"):
+        alt = " ".join((img.get("alt") or "").split())[:80]
+        if img.get("src"):
+            assets.append((resolve(img["src"]), alt))
+        # `<picture>` и отзывчивые картинки держат адреса в `srcset`: без них вложение
+        # терялось совсем (QA-07).
+        for cand in _srcset_urls(img.get("srcset")):
+            assets.append((resolve(cand), alt))
+    # Media-элементы: `<source>` живёт внутри `<video>`/`<audio>`/`<picture>`, у видео
+    # есть ещё `poster`, документы встраивают через `<object>`/`<embed>`. markdownify
+    # превращает их в текст, а вложение из них не делалось ни одно (QA-07).
+    for node in main.find_all(["source", "video", "audio", "object", "embed"]):
+        for attr in ("src", "data", "poster"):
+            if node.get(attr):
+                assets.append((resolve(node[attr]), attr))
 
     _strip_query_attrs(main)
     md = markdownify(str(main), heading_style="ATX")
@@ -4848,7 +4893,7 @@ def to_markdown(html: str, base_url: str = "") -> tuple:
     md = re.sub(r"\n{3,}", "\n\n", md).strip()
     seen, uniq_assets = set(), []
     for url_, name in assets:
-        if url_ not in seen:
+        if url_ and url_ not in seen:
             seen.add(url_)
             uniq_assets.append((url_, name))
     return title, md, _uniq(links), uniq_assets
@@ -5055,6 +5100,18 @@ def _strip_query(target: str) -> str:
 _URL_ATTRS = ("href", "src", "poster", "data", "cite", "action", "background")
 
 
+def _srcset_urls(value) -> list:
+    """Адреса из `srcset`: «/a.png 1x, /b.png 2x» — список «адрес + дескриптор»."""
+    if isinstance(value, (list, tuple)):
+        value = ",".join(str(v) for v in value)
+    out = []
+    for part in str(value or "").split(","):
+        cand = part.strip().split()[0] if part.strip() else ""
+        if cand:
+            out.append(cand)
+    return out
+
+
 def _strip_query_attrs(node) -> None:
     """Снять query со URL-атрибутов разметки ДО разбора в markdown.
 
@@ -5072,6 +5129,10 @@ def _strip_query_attrs(node) -> None:
                 tag.attrs[attr] = [_strip_query(v) for v in value]
             else:
                 tag.attrs[attr] = _strip_query(value)
+        # `srcset` — не один адрес, а список «адрес + дескриптор»; query снимается с
+        # каждого, иначе пресigned-токены остаются в теле (RFC §3.6).
+        if tag.get("srcset"):
+            tag["srcset"] = ", ".join(f"{_strip_query(c)}" for c in _srcset_urls(tag["srcset"]))
 
 
 def redact_markdown(md: str) -> str:
