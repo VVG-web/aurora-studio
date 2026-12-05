@@ -339,3 +339,99 @@ def test_documents_with_one_name_and_different_extensions_keep_separate_transcri
         sum("Из текстового файла" in t for t in texts.values()) == 1, texts
     cp = run_script("office_ingest.py", cwd=root, expect_rc=0)
     assert "пропущено (не изменились): 2" in cp.stdout and "собрано: 0" in cp.stdout, cp.stdout
+
+
+def _pdf_with_stream(stream_obj: bytes) -> bytes:
+    """Минимальный pdf с одним потоком: объект 3 содержит переданный stream-объект."""
+    out = bytearray(b"%PDF-1.4\n")
+    off1 = len(out)
+    out += b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+    off2 = len(out)
+    out += b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+    off3 = len(out)
+    out += b"3 0 obj\n" + stream_obj + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 4\n0000000000 65535 f \n"
+    out += b"%010d 00000 n \n" % off1
+    out += b"%010d 00000 n \n" % off2
+    out += b"%010d 00000 n \n" % off3
+    out += b"trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref
+    return bytes(out)
+
+
+def _lzw_encode(seq: bytes) -> bytes:
+    """LZW-поток: clear, литералы последовательности, eod (без роста словаря)."""
+    codes = [256] + list(seq) + [257]
+    out = bytearray()
+    acc = 0
+    nbits = 0
+    for c in codes:
+        acc = (acc << 9) | c
+        nbits += 9
+        while nbits >= 8:
+            out.append((acc >> (nbits - 8)) & 0xFF)
+            nbits -= 8
+            acc &= (1 << nbits) - 1
+    if nbits:
+        out.append((acc << (8 - nbits)) & 0xFF)
+    return bytes(out)
+
+
+@test
+def test_pdf_precheck_verifies_filter_streams_and_refuses_unsupported_ones(tmp: Path):
+    """SEC-07: активное содержимое за фильтром невидимо для прескана — обход закрыт.
+
+    ASCII85/LZW/RunLength декодируются и проверяются; любой фильтр без поддержки (Crypt,
+    DCTDecode) или недекодируемый поток дают `pdf-unverified`; чистый Flate остаётся `ok`.
+    """
+    import base64
+    import zlib
+
+    OI = _mod("office_ingest")
+
+    def build(name: str, stream_obj: bytes) -> str:
+        p = tmp / name
+        p.write_bytes(_pdf_with_stream(stream_obj))
+        return str(p)
+
+    def stream(payload: bytes, filt: str) -> bytes:
+        return (b"<< /Length %d /Filter %s >>\nstream\n" % (len(payload), filt.encode())
+                + payload + b"\nendstream")
+
+    clean = zlib.compress(b"BT /F1 12 Tf (hello) Tj ET")
+    assert OI.pdf_precheck(build("clean.pdf", stream(clean, "/FlateDecode"))) == "ok", \
+        "чистый Flate-поток должен проходить прескан"
+
+    # Доказательство SEC-07: активный ASCII85-поток рядом с валидным zlib-ObjStm.
+    # Раньше `inflated_any` становился True из-за ObjStm, а ASCII85-поток ловил
+    # `zlib.error` и делал `continue` — активное содержимое оставалось невидимым.
+    a85 = base64.a85encode(b"<< /S /JavaScript /JS (app.alert(1)) >>")
+    objstm = zlib.compress(b"object stream content")
+    both = (b"<< /Type /ObjStm /N 0 /First 0 /Length %d /Filter /FlateDecode >>\nstream\n" % len(objstm)
+            + objstm + b"\nendstream\n"
+            + b"<< /Type /Action /S /URI /Length %d /Filter /ASCII85Decode >>\nstream\n" % len(a85)
+            + a85 + b"\nendstream")
+    assert OI.pdf_precheck(build("a85_active.pdf", both)) == "pdf-active-content", \
+        "активное содержимое за ASCII85 рядом с валидным ObjStm должно давать pdf-active-content"
+
+    # Фильтр без поддержки: содержимое потока не проверено.
+    for filt in ("/Crypt", "/DCTDecode", "/JPXDecode", "/CCITTFaxDecode"):
+        assert OI.pdf_precheck(build("bad_%s.pdf" % filt.strip("/"), stream(b"hello", filt))) \
+            == "pdf-unverified", f"фильтр {filt} должен давать pdf-unverified"
+
+    # Комбинация фильтров: Flate поверх ASCII85 с активным именем внутри.
+    inner = zlib.compress(base64.a85encode(b"/OpenAction"))
+    assert OI.pdf_precheck(build("chain.pdf", stream(inner, "[/FlateDecode /ASCII85Decode]"))) \
+        == "pdf-unverified", "цепочка фильтров с активным именем должна давать pdf-unverified"
+
+    # LZW и RunLength декодируются: активное имя после декодирования видно.
+    lzw = _lzw_encode(b"/JS")
+    assert OI.pdf_precheck(build("lzw.pdf", stream(lzw, "/LZWDecode"))) == "pdf-active-content", \
+        "активное имя за LZW должно даваться pdf-active-content"
+    rle = bytes([2]) + b"/JS" + bytes([128])
+    assert OI.pdf_precheck(build("rle.pdf", stream(rle, "/RunLengthDecode"))) == "pdf-active-content", \
+        "активное имя за RunLength должно даваться pdf-active-content"
+
+    # Hex-имя и словарь действия в открытом виде — как и раньше.
+    assert OI.pdf_precheck(build("hex.pdf", b"<< /Type /Action /J#53 >>")) == "pdf-active-content"
+    assert OI.pdf_precheck(build("action.pdf", b"<< /Type /Action /A << /S /URI >> >>")) == "pdf-unverified"
