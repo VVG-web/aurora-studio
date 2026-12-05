@@ -5001,3 +5001,71 @@ def test_web_invalid_seed_report_has_no_secret(tmp: Path):
     assert "user:pass" not in text and "pass@" not in text, "логин попал в отчёт"
     assert "site.example" in text, f"отчёт не называет адрес: {text}"
     assert "seed" in text.lower() or "адрес" in text.lower(), text
+
+
+@test
+def test_web_narrowed_policy_revokes_stored_trust(tmp: Path):
+    """SEC-10 (§3.7, AC-5): сузившаяся политика отзывает доверие, уже записанное в git.
+
+    Страница чужого домена могла остаться `trusted: true` после прежнего `domain: any`.
+    Кэш сверялся с галочкой seed, а не с тем доверием, которое даёт теперешняя граница,
+    и 304 подтверждал подделку навсегда: `kb:trust` читает шапку файла.
+    """
+    seed_body = ('<p>Текст страницы достаточно длинный.</p>'
+                 '<a href="https://other.example/page">чужой</a>')
+    routes = {"https://site.example/": _page_links(),
+              "https://other.example/page": (_page_links("Другой сайт"), "etag-o")}
+    routes["https://site.example/"] = _html("Главная", seed_body)
+    rc, out, text = _run(tmp, _cfg(1, 1, domain="any"), routes)
+    assert rc == 0, text
+    pages = [p for p in _indexes(out)
+             if "url: https://other.example/page" in p.read_text(encoding="utf-8")]
+    assert len(pages) == 1, text
+    foreign = pages[0]
+    assert foreign.is_file(), text
+    assert "trusted: false" in foreign.read_text(encoding="utf-8"), text
+
+    # Симулируем состояние до ADR-071 §4: чужая страница записана доверенной, кэш согласен.
+    cache_file = tmp / "p" / ".aurora" / "cache" / "web_pages.json"
+    data = json.loads(cache_file.read_text(encoding="utf-8"))
+    entry = data["pages"]["https://other.example/page"]
+    assert entry["trusted"] is False, entry
+    entry["trusted"] = True
+    cache_file.write_text(json.dumps(data), encoding="utf-8")
+    foreign.write_text(foreign.read_text(encoding="utf-8").replace(
+        "trusted: false", "trusted: true", 1), encoding="utf-8")
+
+    rc, out, text = _run(tmp, _cfg(1, 1, domain="any"), routes)
+    assert rc == 0, text
+    assert "trusted: false" in foreign.read_text(encoding="utf-8"), \
+        "сузившаяся граница не отозвала записанное доверие"
+    data = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert data["pages"]["https://other.example/page"]["trusted"] is False, data
+
+
+@test
+def test_web_migrate_retrusts_by_seed_domain(tmp: Path):
+    """SEC-10 (AC-16): перенос не переносит доверие из старой шапки как есть.
+
+    `migrate_layout` копировал `trusted` и `feed` из прежнего файла. Страница чужого
+    домена, доверенная при старом `domain: any`, оставалась доверенной и после переноса,
+    а до неё обход мог не дойти никогда.
+    """
+    (tmp / "p/Sources/Web/_files").mkdir(parents=True)
+    (tmp / "p/Sources/Web/own.md").write_text(
+        '---\ntitle: "Своя"\nurl: https://site.example/own\n'
+        'seed: https://site.example/\nsource_kind: web\ntrusted: true\nfeed: true\n'
+        '---\n\n# Своя\n\n'
+        'Текст страницы.\n', encoding="utf-8")
+    (tmp / "p/Sources/Web/foreign.md").write_text(
+        '---\ntitle: "Чужая"\nurl: https://other.example/page\n'
+        'seed: https://site.example/\nsource_kind: web\ntrusted: true\nfeed: true\n'
+        '---\n\n# Чужая\n\n'
+        'Текст страницы.\n', encoding="utf-8")
+    rc, out, text = _migrate(tmp)
+    assert rc == 0, text
+    own = (out / "own" / "index.md").read_text(encoding="utf-8")
+    assert "trusted: true" in own and "feed: true" in own, own
+    foreign = (out / "page" / "index.md").read_text(encoding="utf-8")
+    assert "trusted: false" in foreign, foreign
+    assert "feed: true" not in foreign, foreign
