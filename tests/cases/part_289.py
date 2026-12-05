@@ -1,21 +1,26 @@
-"""Проверки движка Aurora, часть 289: производительность PSL-границы (RFC 0019, PERF-001).
+"""Проверки движка Aurora, часть 289: границы web-обхода по времени и объёму (PERF).
 
-Здесь то, что измеряется секундами на машине разработчика: `registrable_domain` на
-миллионе вызовов обхода. Сети нет, проект не строится.
+Здесь то, что измеряется секундами и мегабайтами: `registrable_domain` на миллионе
+вызовов (PERF-001) и размер кэша страниц (PERF-002). Сети нет.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib
+import io
+import json
+import os
 import sys
 import time
+from unittest.mock import patch
 
 from harness import SCRIPTS, test
 
 
-def _common():
+def _mod(name: str):
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
-    return importlib.import_module("aurora_common")
+    return importlib.import_module(name)
 
 
 @test
@@ -23,10 +28,10 @@ def test_web_psl_million_calls_under_5s(tmp):
     """PERF-001: 1e6 `registrable_domain` на 1000 хостах ≤ 5 с CPU, парсинг PSL внутри замера.
 
     До правки канонизация хоста (NFC, нижний регистр, IDNA по меткам) шла вне LRU на
-    каждый вызов и стоила дороже самого разбора PSL: на этом же замере 14,7 с. Порог
-    5 с взят с запасом на медленный CI.
+    каждый вызов и стоила дороже самого разбора PSL: на этом же замере 9,8 с. Порог 5 с
+    взят с запасом на медленный CI.
     """
-    ac = _common()
+    ac = _mod("aurora_common")
     # Ленивое состояние чистим: разбор PSL обязан попасть в замер, как на первом
     # вызове после старта процесса, а не достаться прогретым от соседней проверки.
     ac._PSL = None
@@ -47,3 +52,123 @@ def test_web_psl_million_calls_under_5s(tmp):
     # Кэш канонизации не должен менять смысл: IPv6 и IDN разбираются как раньше.
     assert ac.registrable_domain("[::1]") == "::1", "IPv6 сломан"
     assert ac.registrable_domain("Хост.РФ") == "xn--n1agdj.xn--p1ai", "IDN сломан"
+
+
+def _run(tmp, cfg, routes, argv=("--apply",)):
+    """Прогон `web_export.main()` с подменённым транспортом; cwd — проект внутри tmp."""
+    W = _mod("web_export")
+    proj = tmp / "p"
+    (proj / ".aurora").mkdir(parents=True, exist_ok=True)
+    (proj / "aurora.config.yaml").write_text(cfg, encoding="utf-8")
+    out = proj / "Sources" / "Web"
+
+    def fake_get(url, token="", timeout=0, headers=None, meta=None, **kw):
+        operation = kw.get("context")
+        if operation is not None:
+            operation.check_url(url)
+            operation.admit_send()
+        if meta is not None:
+            meta.update(final_url=url, _bytes=0, _status="ok", _http_status=200,
+                        content_type="text/html; charset=utf-8")
+        if url.endswith("/robots.txt"):
+            data = b"User-agent: *\nAllow: /\n"
+            if operation is not None:
+                operation.count(len(data), *operation.budget.byte_room())
+            if meta is not None:
+                meta["content_type"] = "text/plain"
+            return data, "", ""
+        route = routes.get(url)
+        if route is None:
+            if meta is not None:
+                meta.update(_status="error", _reason="http_404", _http_status=404)
+            return b"", "", "HTTP 404"
+        data = route if isinstance(route, bytes) else route.encode("utf-8")
+        if operation is not None:
+            operation.count(len(data), *operation.budget.byte_room())
+        if meta is not None:
+            meta["_bytes"] = len(data)
+        return data, "utf-8", ""
+
+    old_get, old_private, old_cwd, old_argv = W._get, W.ALLOW_PRIVATE, os.getcwd(), sys.argv
+    W._get, W.ALLOW_PRIVATE = fake_get, ["site.example"]
+    sys.argv = ["web_export.py", "--out", str(out), *argv]
+    os.chdir(proj)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            rc = W.main()
+    finally:
+        os.chdir(old_cwd)
+        W._get, W.ALLOW_PRIVATE, sys.argv = old_get, old_private, old_argv
+    return rc, out, buf.getvalue()
+
+
+def _cfg(depth: int, width: int) -> str:
+    return ("web:\n  schema: 2\n  pages:\n"
+            "    - url: https://site.example/\n      trusted: true\n"
+            f"      depth: {depth}\n      width: {width}\n      domain: same_origin\n")
+
+
+def _page_with_links(n: int) -> bytes:
+    body = "".join(f'<a href="/x{i}">Ссылка {i}</a>' for i in range(n))
+    return ("<html><head><title>Страница</title></head><body><main><p>Текст</p>"
+            f"{body}</main></body></html>").encode("utf-8")
+
+
+@test
+def test_web_cache_links_capped_at_2000(tmp):
+    """PERF-002 (AC-2): страница с 10 000 ссылок оставляет в кэше ≤ 2000 и флаг усечения.
+
+    До правки в кэш писался полный список, а `links_truncated` был константой `False`.
+    Кэш перечитывается каждым прогоном целиком, поэтому на живом списке он разрастался
+    до десятков мегабайт и тормозил старт.
+    """
+    rc, out, text = _run(tmp, _cfg(0, 0),
+                         {"https://site.example/": _page_with_links(10_000)})
+    assert rc == 0, text
+    cache_file = tmp / "p" / ".aurora" / "cache" / "web_pages.json"
+    data = json.loads(cache_file.read_text(encoding="utf-8"))
+    pages = data["pages"]
+    assert len(pages) == 1, sorted(pages)
+    entry = next(iter(pages.values()))
+    assert len(entry["links"]) <= 2000, f"в кэше {len(entry['links'])} ссылок (лимит 2000)"
+    assert entry["links_truncated"] is True, "список усечён, а флага нет"
+    assert cache_file.stat().st_size <= 100 * 1024 ** 2, "файл кэша больше 100 МБ"
+
+
+@test
+def test_web_cache_trimmed_to_byte_limit(tmp):
+    """PERF-002 (AC-2): сверх байтового лимита кэш ужат, самые давние страницы сняты, вывод есть.
+
+    Лимит подменён на 10 000 байт: гнать настоящие 100 МБ через диск проверка не
+    обязана, а правило снятия проверяется то же самое.
+    """
+    W = _mod("web_export")
+    proj = tmp / "proj"
+    proj.mkdir()
+    cwd = os.getcwd()
+    os.chdir(proj)
+    try:
+        cache = {"version": 3, "seeds": {}, "pages": {}}
+        for i in range(5):
+            cache["pages"][f"https://site.example/p{i}"] = {
+                "id": f"id{i}", "path": f"p{i}/index.md", "status": "complete",
+                "at": f"2026-12-0{i + 1}", "links": [f"https://site.example/x{j}"
+                                                    for j in range(100)],
+                "links_truncated": False}
+        with patch.object(W, "CACHE_MAX_BYTES", 10_000, create=True):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                W.save_cache(cache)
+            note = buf.getvalue()
+        on_disk = json.loads((proj / ".aurora" / "cache" / "web_pages.json")
+                             .read_text(encoding="utf-8"))
+        size = (proj / ".aurora" / "cache" / "web_pages.json").stat().st_size
+    finally:
+        os.chdir(cwd)
+
+    assert size <= 10_000, f"файл кэша {size} байт, лимит 10 000"
+    assert len(on_disk["pages"]) < 5, "ни одна страница не снята"
+    # Снимаются именно давние: самая свежая запись обязана пережить ужатие.
+    assert "https://site.example/p4" in on_disk["pages"], "снята самая свежая страница"
+    assert "снято" in note, f"нет предупреждения об ужатии: {note!r}"
