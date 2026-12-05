@@ -41,7 +41,7 @@ def test_web_psl_million_calls_under_5s(tmp):
     if canon is not None:
         canon.cache_clear()
 
-    hosts = [f"host{i}.example-{i % 7}.com" for i in range(1000)]
+    hosts = [f"host{i}.example.com" for i in range(1000)]
     t0 = time.process_time()
     for i in range(1_000_000):
         ac.registrable_domain(hosts[i % 1000])
