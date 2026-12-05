@@ -3691,7 +3691,14 @@ class TreeRun:
                 return False
             if known.get("status", "complete") != "complete":
                 return False
-            if bool(known.get("trusted")) != bool(entry["trusted"]):
+            # Доверие сверяется не с галочкой seed, а с тем, что даёт теперешняя
+            # граница домена (`_entry_trust`). Иначе страница чужого домена,
+            # записанная `trusted: true` при прежнем `domain: any`, подтверждалась
+            # ответом 304 навсегда: кэш и шапка согласованы между собой, а `kb:trust`
+            # читает шапку (ADR-071 §4, SEC-10).
+            if bool(known.get("trusted")) != self._entry_trust(entry, url):
+                return False
+            if bool(known.get("feed")) != bool(self._entry_feed(entry, url)):
                 return False
             if known.get("parent_id", "") != parent:
                 return False
@@ -6011,9 +6018,17 @@ def _migration_plan(out, key):
             return None, err
         pid = legacy_id(url, key)
         base = slug_from_url(url)
+        # SEC-10: доверие пересчитывается по границе seed, а не переносится из старой
+        # шапки. Прежний `domain: any` мог доверить чужой домен; после переноса такая
+        # страница осталась бы доверенной навсегда — до неё обход мог не дойти никогда.
+        seed_full = redact_url(meta["seed"] or url)
+        policy = _domain_policy(seed_full, "registrable")
+        sp = urllib.parse.urlsplit(url)
+        trusted = bool(meta["trusted"]) and policy.trusts(sp.hostname or "", url_port(url))
+        feed = bool(meta["feed"]) and trusted
         plan.append({"from": name, "url": red, "full": url, "id": pid,
-                     "title": meta["title"], "trusted": meta["trusted"],
-                     "feed": meta["feed"], "seed": redact_url(meta["seed"] or url),
+                     "title": meta["title"], "trusted": trusted,
+                     "feed": feed, "seed": seed_full,
                      "q": qh, "base": base, "state": state, "assets": assets})
     groups = {}
     for p in plan:
