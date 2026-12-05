@@ -1419,19 +1419,19 @@ def _head(path: Path) -> dict:
 def test_web_cross_domain_page_loses_trust_and_feed(tmp: Path):
     """SEC-01 (ADR-071 §4): страница чужого registrable domain не наследует `trusted`
     и `feed`, даже когда `domain: any` разрешает её скачать."""
-    routes = {"https://site.co.uk/": _page_links("/child", "https://other.example/news/x",
-                                                 "https://sub.site.co.uk/news/y")}
-    routes["https://site.co.uk/child"] = _page_links()
+    routes = {"https://example.co.uk/": _page_links("/child", "https://other.example/news/x",
+                                                   "https://sub.example.co.uk/news/y")}
+    routes["https://example.co.uk/child"] = _page_links()
     routes["https://other.example/news/x"] = _page_links()
-    routes["https://sub.site.co.uk/news/y"] = _page_links()
-    cfg = ("web:\n  schema: 2\n  pages:\n    - url: https://site.co.uk/\n"
+    routes["https://sub.example.co.uk/news/y"] = _page_links()
+    cfg = ("web:\n  schema: 2\n  pages:\n    - url: https://example.co.uk/\n"
            "      trusted: true\n      feed: true\n      depth: 1\n      width: 3\n"
            "      domain: any\n")
     rc, out, text = _run(tmp, cfg, routes)
     assert rc == 0, text
     heads = {p.parent.name: _head(p) for p in _indexes(out)}
     assert len(heads) == 4, (sorted(heads), text)
-    assert heads["site.co.uk"]["trusted"] == "true", heads["site.co.uk"]
+    assert heads["example.co.uk"]["trusted"] == "true", heads["example.co.uk"]
     assert heads["child"]["trusted"] == "true", heads["child"]
     # свой registrable domain — доверие и отметка ленты остаются
     assert heads["y"]["trusted"] == "true", heads["y"]
@@ -1488,13 +1488,13 @@ def test_web_unknown_psl_host_narrows_to_exact_host(tmp: Path):
     W = _w()
     AC = importlib.import_module("aurora_common")
     # неизвестный PSL хост: eTLD+1 не выдумываем
-    assert AC.registrable_domain("foo.intranet.corp") == "foo.intranet.corp"
-    assert not AC.psl_matches("foo.intranet.corp")
-    assert AC.psl_matches("site.co.uk") and AC.psl_matches("a.github.io")
-    pol = W._domain_policy("https://foo.intranet.corp/", "registrable")
-    assert pol("foo.intranet.corp", 443)
-    assert not pol("other.foo.intranet.corp", 443)
-    assert not pol("intranet.corp", 443)
+    assert AC.registrable_domain("foo.example") == "foo.example"
+    assert not AC.psl_matches("foo.example")
+    assert AC.psl_matches("example.co.uk") and AC.psl_matches("a.github.io")
+    pol = W._domain_policy("https://foo.example/", "registrable")
+    assert pol("foo.example", 443)
+    assert not pol("other.foo.example", 443)
+    assert not pol("example", 443)
     # seed на публичном суффиксе — только точный хост
     suf = W._domain_policy("https://github.io/", "registrable")
     assert suf("github.io", 443) and not suf("a.github.io", 443)
@@ -1505,11 +1505,11 @@ def test_web_unknown_psl_host_narrows_to_exact_host(tmp: Path):
         AC._psl_lookup.cache_clear()
         AC._registrable.cache_clear()
         assert not AC.psl_available() and AC.psl_warning()
-        assert AC.registrable_domain("nds.example.com") == "nds.example.com"
-        nalog = W._domain_policy("https://nds.example.com/", "registrable")
-        assert nalog("nds.example.com", 443)
-        assert not nalog("disk.example.com", 443)
-        assert not nalog("example.com", 443)
+        assert AC.registrable_domain("nds.example.ru") == "nds.example.ru"
+        nalog = W._domain_policy("https://nds.example.ru/", "registrable")
+        assert nalog("nds.example.ru", 443)
+        assert not nalog("disk.example.ru", 443)
+        assert not nalog("example.ru", 443)
         # localhost и IP — точный хост
         local = W._domain_policy("http://localhost:8080/", "registrable")
         assert local("localhost", 8080) and not local("evil.localhost", 8080)
@@ -1518,10 +1518,10 @@ def test_web_unknown_psl_host_narrows_to_exact_host(tmp: Path):
         AC._psl_lookup.cache_clear()
         AC._registrable.cache_clear()
     # прогон с неизвестным PSL хостом предупреждает, а не молчит
-    routes = {"https://foo.intranet.corp/": _page_links(
-        "https://other.foo.intranet.corp/child")}
-    routes["https://other.foo.intranet.corp/child"] = _page_links()
-    cfg = ("web:\n  schema: 2\n  pages:\n    - url: https://foo.intranet.corp/\n"
+    routes = {"https://foo.example/": _page_links(
+        "https://other.foo.example/child")}
+    routes["https://other.foo.example/child"] = _page_links()
+    cfg = ("web:\n  schema: 2\n  pages:\n    - url: https://foo.example/\n"
            "      trusted: true\n      depth: 1\n      width: 3\n      domain: registrable\n")
     rc, out, text = _run(tmp, cfg, routes)
     assert rc == 0, text
@@ -5639,13 +5639,13 @@ def test_web_forbidden_domain(tmp: Path):
     assert not pol("other.example", 443) and pol("site.example", 443)
     assert W._common.egress_problem("http://127.0.0.1/latest"), "петля пропущена"
     assert W._common.egress_problem("http://169.254.169.254/meta"), "метаданные пропущены"
-    assert not W._common.egress_problem("http://93.184.216.34/x"), "внешний адрес отказал"
+    assert not W._common.egress_problem("http://example.com/x"), "внешний адрес отказал"
 
     # прокси из окружения без `allow_proxy`: прогон отказывает до первого запроса
     log = []
     old = dict(os.environ)
-    os.environ["HTTP_PROXY"] = "http://proxy.internal:3128"
-    os.environ["HTTPS_PROXY"] = "http://proxy.internal:3128"
+    os.environ["HTTP_PROXY"] = "http://proxy.example.com:3128"
+    os.environ["HTTPS_PROXY"] = "http://proxy.example.com:3128"
     try:
         rc, _out, text = _run(tmp / "proxy", _cfg(0, 0), routes, log=log)
         assert rc == 2 and "proxy-refused" in text and not log, (rc, text, log)
