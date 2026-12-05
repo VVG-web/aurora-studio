@@ -1084,14 +1084,37 @@ class SiteMirror(Mirror):
         return tree
 
     # ------------------------------------------------------------- состояние
+    def row_cells(self, rec) -> list:
+        """Восемь ячеек строки журнала после номера: тот же состав и порядок."""
+        query = (rec.get("query") or "-")[:16]
+        return [str(rec.get("id", "")), str(rec.get("url", "")), query,
+                "yes" if rec.get("trusted") else "no", str(rec.get("depth", "")),
+                str(rec.get("parent") or "-"), str(rec.get("rel", "")),
+                str(rec.get("status", ""))]
+
+    def merge_cells(self) -> list:
+        """Ячейки без номера, в том порядке, что пишет `state_rows`.
+
+        Допуск отчёта (RFC 0020 §4.2) обязан считать ровно те строки, что потом пишутся,
+        поэтому порядок и содержимое задаёт один источник, а не два параллельных.
+        """
+        return [self.row_cells(rec) for rec in
+                sorted(self.rows, key=lambda r: r.get("rel", ""))]
+
     def state_rows(self) -> list:
-        rows = []
-        for rec in sorted(self.rows, key=lambda r: r.get("rel", "")):
-            query = (rec.get("query") or "-")[:16]
-            rows.append(f"| {len(rows) + 1} | {rec.get('id', '')} | {rec.get('url', '')} | {query} | "
-                        f"{'yes' if rec.get('trusted') else 'no'} | {rec.get('depth', '')} | "
-                        f"{rec.get('parent') or '-'} | {rec.get('rel', '')} | {rec.get('status', '')} |")
-        return rows
+        return [self.data_row([str(n), *cells])
+                for n, cells in enumerate(self.merge_cells(), start=1)]
+
+    def data_row(self, cells) -> str:
+        """Строка данных журнала.
+
+        Штатный вид — ячейки через ` | `. Компактный (RFC 0020 §4.2, `--compact-report`)
+        меняет только внешнюю отбивку разделителей: `|`. Состав и порядок ячеек те же,
+        усечения и подстановок нет: отказ вместо усечения решает `ReportBudget`.
+        """
+        if getattr(self, "compact", False):
+            return "|" + "|".join(cells) + "|"
+        return "| " + " | ".join(cells) + " |"
 
     def previous(self) -> dict:
         """{id или путь: строка прошлого журнала} — чтобы слияние не теряло kept/stale."""
@@ -1106,18 +1129,31 @@ class SiteMirror(Mirror):
                          "rel": cells[7], "status": cells[8]}
         return prev
 
-    def state_parts(self):
+    def state_merge(self) -> list:
+        """Слить прогон с прошлым журналом: строки, которые попадут в отчёт.
+
+        Запись, чей файл исчез, в журнале не держим. Порядок и содержимое задаёт
+        `state_rows`; разделение слияния и сериализации нужно допуску отчёта
+        (RFC 0020 §4.2): он считает те же строки, что потом пишутся.
+        """
         merged = self.previous()
         for rec in self.rows:
             key = rec.get("id") or f"path:{rec.get('rel', '')}"
             merged[key] = dict(rec)
-        # запись, чей файл исчез, в журнале не держим
         self.merged = {k: v for k, v in merged.items()
                        if os.path.isfile(os.path.join(self.out, v.get("rel", "")))}
         self.rows = list(self.merged.values())
+        return self.rows
+
+    def state_head(self, count) -> list:
+        """Шапка журнала: тот же текст, что считает допуск отчёта (RFC 0020 §4.2)."""
+        return [f"<!-- {self.banner} -->", f"**Sync Date:** {TODAY}",
+                f"**{self.count_label}:** {count}"]
+
+    def state_parts(self):
+        self.state_merge()
         rows = self.state_rows()
-        head = [f"<!-- {self.banner} -->", f"**Sync Date:** {TODAY}",
-                f"**{self.count_label}:** {len(rows)}"]
+        head = self.state_head(len(rows))
         table = ["", "| " + " | ".join(self.columns) + " |", "|" + "---|" * len(self.columns), *rows]
         return head, table
 
