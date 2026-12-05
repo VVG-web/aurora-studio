@@ -3455,7 +3455,7 @@ class TreeRun:
         known = None
         if not getattr(self.a, "force", False):
             known = self.old_cache["pages"].get(url)
-            if known and not self._cache_ok(known, entry, depth, parent_id):
+            if known and not self._cache_ok(known, entry, depth, parent_id, url):
                 known = None
         operation.preflight()
         meta = {}
@@ -3581,7 +3581,67 @@ class TreeRun:
                 taken.add(d.casefold())
         return taken
 
-    def _cache_ok(self, known, entry, depth, parent):
+    def _disk_ok(self, known, url: str = "") -> bool:
+        """Фактическая шапка и вложения на диске совпадают с кэшем (RFC §3.7, AC-5).
+
+        304 означает «сервер ничего не менял», а не «файл в порядке». Человек или
+        редактор мог поправить `trusted`, заголовок или тело, удалить `index.md`,
+        манифест или вложение. Пока кэш совпадает с конфигом, движок отвечал
+        «не менялась» и подделанное доверие жило в git вечно (`kb:trust` читает шапку).
+        Поэтому 304 разрешён только против того, что реально лежит в зеркале.
+        """
+        rel = known.get("rel") or known.get("path") or ""
+        full = real_inside(self.mirror.out, rel) if rel else ""
+        if not full or not os.path.isfile(full):
+            return False
+        head, state = file_head(full)
+        if not head or state not in ("ok", "none"):
+            return False
+        want = {
+            "id": known.get("id", ""),
+            "title": known.get("title") or "",
+            "trusted": "true" if known.get("trusted") else "false",
+            "parent_id": known.get("parent_id") or "",
+            "seed": redact_url(known.get("seed") or ""),
+            "content_sha256": known.get("content_sha256") or "",
+            "status": known.get("status", "complete"),
+            "id_scheme": str(known.get("id_scheme", "1")),
+        }
+        for key, value in want.items():
+            if (head_scalar(head, key) or "") != value:
+                return False
+        if (head_scalar(head, "feed") == "true") != bool(known.get("feed")):
+            return False
+        for key, expected in (("query_sha256", query_sha256(url, self.key)),
+                              ("seed_query_sha256", query_sha256(known.get("seed") or "", self.key))):
+            on_disk = head_scalar(head, key)
+            if on_disk is not None and on_disk != (expected or ""):
+                return False
+        return self._disk_assets_ok(known)
+
+    def _disk_assets_ok(self, known) -> bool:
+        """Манифест страницы и сами вложения на месте и совпадают с кэшем прогона."""
+        rel = known.get("rel") or known.get("path") or ""
+        page_dir = os.path.dirname(rel)
+        names = known.get("assets")
+        if names is None:          # старый кэш до списка вложений: проверяем только манифест
+            if os.path.isdir(os.path.join(self.mirror.out, page_dir, ASSET_DIR)):
+                return os.path.isfile(os.path.join(self.mirror.out, page_dir,
+                                                   ASSET_DIR, "manifest.json"))
+            return True
+        man = load_manifest(self.mirror.out, page_dir)
+        assets = man.get("assets") or {}
+        if sorted(assets) != sorted(names):
+            return False
+        root = self.mirror.out
+        for name, ent in assets.items():
+            shared = bool((ent or {}).get("shared")) or (ent or {}).get("stored") == "shared"
+            folder = "" if shared else page_dir
+            if not _plain_inside(root, f"{folder}/{ASSET_DIR}/{name}"):
+                return False
+        return True
+
+    def _cache_ok(self, known, entry, depth, parent, url=""):
         try:
             if known.get("conv") != CONVERTER:
                 return False
@@ -3598,7 +3658,9 @@ class TreeRun:
             full = known.get("seed") or ""
             if full and redact_url(full) != redact_url(entry["url"]):
                 return False
-            return bool(known.get("etag") or known.get("modified"))
+            if not (known.get("etag") or known.get("modified")):
+                return False
+            return self._disk_ok(known, url)
         except Exception:
             return False
 
@@ -3697,6 +3759,7 @@ class TreeRun:
                 "seed": entry["url"], "etag": rec.get("_etag") or "",
                 "modified": rec.get("_modified") or "",
                 "links": rec.get("_links") or [], "links_truncated": False,
+                "assets": sorted(saved_entries),
                 "content_sha256": rec["content_sha256"], "conv": CONVERTER,
                 "at": utc_today(), "id_scheme": "1", "status": "complete"}
         return True
@@ -3713,7 +3776,11 @@ class TreeRun:
                 raise OSError("untracked index.md")
         old_manifest = self._read_publication(man_path)
         if old_text is None and old_manifest is not None:
-            raise OSError("untracked attachment manifest")
+            # `index.md` удалён, а манифест страницы пережил удаление. Молча перезаписать
+            # его нельзя: без шапки непонятно, чей это манифест. Доказательство своё —
+            # `owner_page` каждого вложения: его проставляет страница, которая его скачала.
+            if not self._manifest_belongs(old_manifest, rec["id"]):
+                raise OSError("untracked attachment manifest")
         manifest = load_manifest(stage.root, folder)
         previous = manifest["assets"]
         manifest.update(assets={}, version=2, shared=False)
@@ -3761,6 +3828,23 @@ class TreeRun:
                 return f.read()
         except FileNotFoundError:
             return None
+
+    @staticmethod
+    def _manifest_belongs(text, page_id) -> bool:
+        """Манифест принадлежит странице: каждое вложение названо её id.
+
+        Нужен, когда `index.md` удалён, а `manifest.json` остался: страница обязана
+        восстановиться, а не упереться в «untracked».
+        """
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            return False
+        assets = data.get("assets") if isinstance(data, dict) else None
+        if not isinstance(assets, dict):
+            return False
+        return bool(assets) and all(isinstance(ent, dict) and ent.get("owner_page") == page_id
+                                    for ent in assets.values())
 
     def _row(self, url, pid, entry, depth, parent, status):
         return {"id": pid, "url": redact_url(url), "query": (
