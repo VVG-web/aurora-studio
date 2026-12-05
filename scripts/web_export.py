@@ -498,6 +498,30 @@ def url_port(url: str) -> int:
         return 0
 
 
+def url_hint(url: str) -> str:
+    """Безопасный префикс адреса для отчёта: `scheme://host` без userinfo и query.
+
+    `redact_url` отказывает на адресе с логином — он и не должен сохраняться. Но
+    невалидный seed всё равно нужно о чём-то назвать человеку в отчёте, а печать
+    исходного `raw` уносила пароль и query в stdout и журнал (§3.4, AC-17).
+    """
+    try:
+        sp = urllib.parse.urlsplit((url or "").strip())
+    except ValueError:
+        return ""
+    host = (sp.hostname or "").lower()
+    scheme = sp.scheme.lower()
+    if not host:
+        return ""
+    try:
+        port = sp.port
+    except ValueError:
+        port = None
+    if port:
+        host = f"{host}:{port}"
+    return f"{scheme}://{host}" if scheme else host
+
+
 def url_query(url: str) -> str:
     try:
         return urllib.parse.urlsplit(url).query
@@ -3355,9 +3379,10 @@ class TreeRun:
         red = redact_url(raw)
         if not red:
             self.failed += 1
-            self._status({"id": "", "url": raw, "query": "-", "trusted": False, "depth": 0,
+            hint = url_hint(raw)
+            self._status({"id": "", "url": hint, "query": "-", "trusted": False, "depth": 0,
                           "parent": "-", "rel": "—", "status": "error"})
-            print(f"  ✗ {raw} — адрес не http(s) или содержит логин/пароль")
+            print(f"  ✗ {hint or '—'} — seed: адрес не http(s) или содержит логин/пароль")
             return False
         qh = query_sha256(raw, self.key) if url_query(raw) else ""
         if entry.get("extra", {}).get("seed_query_sha256"):

@@ -4984,3 +4984,20 @@ def test_web_bad_port_in_link_does_not_kill_the_run(tmp: Path):
     assert rc in (0, 1), text
     assert "Traceback" not in text and "Port" not in text, text
     assert len(_indexes(out)) == 2, text
+
+
+@test
+def test_web_invalid_seed_report_has_no_secret(tmp: Path):
+    """SEC-09 (§3.4, AC-17): невалидный seed — только причина и безопасный префикс.
+
+    Невалидный адрес печатался как есть: `https://user:pass@host/x?token=…` уезжал
+    в stdout и журнал. В отчёте не должно быть ни пароля, ни query.
+    """
+    secret = "TOP" + "S" * 29
+    bad = f"https://user:pass@site.example/x?token={secret}"
+    rc, out, text = _run(tmp, _cfg(0, 0, url=bad), {})
+    assert rc == 1, text
+    assert secret not in text, "query seed попал в отчёт"
+    assert "user:pass" not in text and "pass@" not in text, "логин попал в отчёт"
+    assert "site.example" in text, f"отчёт не называет адрес: {text}"
+    assert "seed" in text.lower() or "адрес" in text.lower(), text
