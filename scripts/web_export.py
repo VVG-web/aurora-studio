@@ -4660,6 +4660,7 @@ def to_markdown(html: str, base_url: str = "") -> tuple:
         if full:
             assets.append((full, " ".join((img.get("alt") or "").split())[:80]))
 
+    _strip_query_attrs(main)
     md = markdownify(str(main), heading_style="ATX")
     # Пустые строки пачками и хвостовые пробелы — источник ложного диффа между прогонами.
     md = re.sub(r"[ \t]+$", "", md, flags=re.M)
@@ -4855,19 +4856,69 @@ def local_links(md: str, base_url: str, saved: dict) -> str:
     return re.sub(r"(!?\[[^\]]*\])\(([^)\s]+)[^)]*\)", repl, md)
 
 
+def _strip_query(target: str) -> str:
+    """Снять query и фрагмент с цели ссылки — абсолютной или относительной.
+
+    Пресigned-ссылка (`/doc.pdf?X-Amz-Signature=…`), `poster`, `srcset` и `<source>`
+    приходят относительными: `redact_url` их не трогает (он разбирает только http(s)),
+    а markdownify превращает media-атрибуты как раз в такие цели. Query при этом
+    содержит секрет, а тело попадает в git.
+    """
+    if not target or "?" not in target:
+        return target
+    head, _, tail = target.partition("?")
+    return head + ("#" + tail.split("#", 1)[1] if "#" in tail else "")
+
+
+# Атрибуты, которые markdownify превращает в цели ссылок или оставляет в теле.
+_URL_ATTRS = ("href", "src", "poster", "data", "cite", "action", "background")
+
+
+def _strip_query_attrs(node) -> None:
+    """Снять query со URL-атрибутов разметки ДО разбора в markdown.
+
+    `redact_markdown` чистит готовый текст, но вложенные цели markdownify
+    (`[![](poster)](video-src)`) его регуляркой не разбираются: скобка внутри скобки.
+    Секрет из `?token=` доезжал до git именно так. Атрибуты чистятся здесь, а
+    `redact_markdown` остаётся второй линией для голых адресов в тексте.
+    """
+    for tag in node.find_all(True):
+        for attr in list(tag.attrs):
+            if attr.lower() not in _URL_ATTRS:
+                continue
+            value = tag.attrs[attr]
+            if isinstance(value, (list, tuple)):
+                tag.attrs[attr] = [_strip_query(v) for v in value]
+            else:
+                tag.attrs[attr] = _strip_query(value)
+
+
 def redact_markdown(md: str) -> str:
-    """Убрать query/fragment у http(s)-ссылок сохранённого тела (RFC §3.4, §3.6).
+    """Убрать query/fragment из сохранённого тела (RFC §3.4, §3.6, AC-14).
 
     Query не хранится нигде, кроме `.aurora/cache`; вместо неё в шапке `query_sha256`.
-    Ссылки на уже скачанные вложения (`_files/...`) не трогаются.
+    Чистятся ВСЕ формы, которые оставляет markdownify: цели вида `[x](url)` и `![x](url)`
+    (в том числе относительные и media-атрибуты, превращённые в них), автоссылки
+    `<https://…>` и голые адреса в тексте. Ссылки на скачанные вложения (`_files/…`)
+    query не имеют и остаются как есть.
     """
     def repl(m):
         target = m.group(2).strip()
-        if not target.startswith(("http://", "https://")):
-            return m.group(0)
-        red = redact_url(target)
-        return f"{m.group(1)}({red})" if red else m.group(0)
-    return re.sub(r"(!?\[[^\]]*\])\(([^)\s]+)[^)]*\)", repl, md)
+        if target.startswith(("http://", "https://")):
+            red = redact_url(target)
+            return f"{m.group(1)}({red})" if red else m.group(0)
+        return f"{m.group(1)}({_strip_query(target)})"
+
+    md = re.sub(r"(!?\[[^\]]*\])\(([^)\s]+)[^)]*\)", repl, md)
+
+    def repl_bare(m):
+        url = m.group(0)
+        red = redact_url(url)
+        return red if red else _strip_query(url)
+
+    # Голые адреса и автоссылки: markdownify оставляет их текстом, и `?jwt=…`
+    # доезжал до git, не будучи ничем оформлен.
+    return re.sub(r"(?<![\w/)])(?:https?://|<https?://)[^\s<>\])\"']+", repl_bare, md)
 
 
 SUPERSEDED: list = []          # (старая расшифровка, новая) — для вывода после подъёма
