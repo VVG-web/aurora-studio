@@ -64,7 +64,8 @@ from aurora_common import (WEB_PRUNE_QUARANTINE, WEB_PUBLICATION_PENDING, WEB_RE
                            allow_cleartext, cleartext_secret_problem, config_hosts,
                            file_head, guarded_urlopen, head_scalar, head_trust, head_value,
                            is_loopback_host, is_public_suffix, portable_name,
-                           psl_warning, public_suffix, real_inside, registrable_domain,
+                           psl_available, psl_matches, psl_warning, public_suffix,
+                           real_inside, registrable_domain,
                            same_origin, url_origin, utc_today, web_page_blocked,
                            web_recovery_path)
 from sources_core import (SiteMirror, block, config_text, loss_summary, lose_path,
@@ -3018,6 +3019,25 @@ class _DomainPolicy:
         return self._trust(host, port)
 
 
+def _boundary_warning(host: str) -> str:
+    """Чем предупредить о границе домена для этого seed (ADR-071 §3).
+
+    Пусто — граница обычная (registrable domain найден по PSL). Иначе seed получает
+    точный хост, и прогон обязан это сказать: оператор должен знать, что защита узкая,
+    а не думать, что работает eTLD+1.
+    """
+    if not psl_available():
+        return psl_warning()
+    if not host:
+        return ""
+    if not psl_matches(host):
+        return (f"{host} — PSL не знает этот хост: граница домена — точный хост, "
+                "registrable domain не вычисляется")
+    if is_public_suffix(host):
+        return f"{host} — публичный суффикс: граница домена сужается до хоста"
+    return ""
+
+
 def _domain_policy(seed_full: str, mode: str) -> "_DomainPolicy":
     """Граница домена источника: обход и доверие считаются раздельно."""
     seed_host = (urllib.parse.urlsplit(seed_full).hostname or "").lower()
@@ -3349,8 +3369,9 @@ class TreeRun:
             self.failed += 1
             return False
         host = urllib.parse.urlsplit(full).hostname or ""
-        if is_public_suffix(host):
-            print(psl_warning() or f"⚠️  {host} — публичный суффикс: граница домена сужается до хоста")
+        boundary_note = _boundary_warning(host)
+        if boundary_note:
+            print(f"  ⚠️  {boundary_note}")
         print(f"## {red} · {'доверенная' if entry['trusted'] else 'недоверенная'}"
               f" · глубина {entry['depth']} · ширина {entry['width']}")
         why = token_refusal(full, full, self.token, self.hosts, self.env) if self.token else ""

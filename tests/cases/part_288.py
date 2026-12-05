@@ -1383,19 +1383,19 @@ def _head(path: Path) -> dict:
 def test_web_cross_domain_page_loses_trust_and_feed(tmp: Path):
     """SEC-01 (ADR-071 §4): страница чужого registrable domain не наследует `trusted`
     и `feed`, даже когда `domain: any` разрешает её скачать."""
-    routes = {"https://site.example/": _page_links("/child", "https://other.example/news/x",
-                                                   "https://sub.site.example/news/y")}
-    routes["https://site.example/child"] = _page_links()
+    routes = {"https://site.co.uk/": _page_links("/child", "https://other.example/news/x",
+                                                 "https://sub.site.co.uk/news/y")}
+    routes["https://site.co.uk/child"] = _page_links()
     routes["https://other.example/news/x"] = _page_links()
-    routes["https://sub.site.example/news/y"] = _page_links()
-    cfg = ("web:\n  schema: 2\n  pages:\n    - url: https://site.example/\n"
+    routes["https://sub.site.co.uk/news/y"] = _page_links()
+    cfg = ("web:\n  schema: 2\n  pages:\n    - url: https://site.co.uk/\n"
            "      trusted: true\n      feed: true\n      depth: 1\n      width: 3\n"
            "      domain: any\n")
     rc, out, text = _run(tmp, cfg, routes)
     assert rc == 0, text
     heads = {p.parent.name: _head(p) for p in _indexes(out)}
     assert len(heads) == 4, (sorted(heads), text)
-    assert heads["site.example"]["trusted"] == "true", heads["site.example"]
+    assert heads["site.co.uk"]["trusted"] == "true", heads["site.co.uk"]
     assert heads["child"]["trusted"] == "true", heads["child"]
     # свой registrable domain — доверие и отметка ленты остаются
     assert heads["y"]["trusted"] == "true", heads["y"]
@@ -1438,6 +1438,60 @@ def test_web_cross_domain_asset_loses_trust(tmp: Path):
     made, head = build(tmp / "same", "https://site.example/doc.pdf")
     assert made == 1, head
     assert "trusted: true" in head, head
+
+
+@test
+def test_web_unknown_psl_host_narrows_to_exact_host(tmp: Path):
+    """SEC-02 (ADR-071 §3): если PSL не знает хост seed или список не прочитан,
+    граница — точный хост с предупреждением, а не запасной «последний ярлык».
+
+    Запасной ярлык на `foo.intranet.corp` давал границу `intranet.corp`, и соседний
+    хост другой команды проходил как «свой»; без PSL `nds.example.com` пропускал
+    `disk.example.com`, а предупреждение при этом обещало суженную границу.
+    """
+    W = _w()
+    AC = importlib.import_module("aurora_common")
+    # неизвестный PSL хост: eTLD+1 не выдумываем
+    assert AC.registrable_domain("foo.intranet.corp") == "foo.intranet.corp"
+    assert not AC.psl_matches("foo.intranet.corp")
+    assert AC.psl_matches("site.co.uk") and AC.psl_matches("a.github.io")
+    pol = W._domain_policy("https://foo.intranet.corp/", "registrable")
+    assert pol("foo.intranet.corp", 443)
+    assert not pol("other.foo.intranet.corp", 443)
+    assert not pol("intranet.corp", 443)
+    # seed на публичном суффиксе — только точный хост
+    suf = W._domain_policy("https://github.io/", "registrable")
+    assert suf("github.io", 443) and not suf("a.github.io", 443)
+    # без PSL: граница точная и предупреждение есть
+    real_psl = AC._PSL
+    try:
+        AC._PSL = (frozenset(), frozenset(), frozenset())
+        AC._psl_lookup.cache_clear()
+        AC._registrable.cache_clear()
+        assert not AC.psl_available() and AC.psl_warning()
+        assert AC.registrable_domain("nds.example.com") == "nds.example.com"
+        nalog = W._domain_policy("https://nds.example.com/", "registrable")
+        assert nalog("nds.example.com", 443)
+        assert not nalog("disk.example.com", 443)
+        assert not nalog("example.com", 443)
+        # localhost и IP — точный хост
+        local = W._domain_policy("http://localhost:8080/", "registrable")
+        assert local("localhost", 8080) and not local("evil.localhost", 8080)
+    finally:
+        AC._PSL = real_psl
+        AC._psl_lookup.cache_clear()
+        AC._registrable.cache_clear()
+    # прогон с неизвестным PSL хостом предупреждает, а не молчит
+    routes = {"https://foo.intranet.corp/": _page_links(
+        "https://other.foo.intranet.corp/child")}
+    routes["https://other.foo.intranet.corp/child"] = _page_links()
+    cfg = ("web:\n  schema: 2\n  pages:\n    - url: https://foo.intranet.corp/\n"
+           "      trusted: true\n      depth: 1\n      width: 3\n      domain: registrable\n")
+    rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    assert len(_indexes(out)) == 1, text
+    assert not (out / "other.foo.intranet.corp").exists(), text
+    assert "точн" in text.lower(), text
 
 
 @test
