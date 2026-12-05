@@ -4917,3 +4917,38 @@ def test_web_304_requires_matching_header_on_disk(tmp: Path):
     rc, out, text = _run(tmp, _cfg(0, 0), routes)
     assert "не менялась" not in text, "манифест испорчен, а страница «не менялась»"
     assert rc in (0, 1), text
+
+
+@test
+def test_web_cache_usable_gates_the_conditional_get(tmp: Path):
+    """SEC-11 (§3.7, AC-5): `cache_usable` участвует в решении спросить сервер.
+
+    Функция была объявлена и ни разу не вызвана: проверка свежести записи и совпадения
+    ленты не работала, а «спросить сервер» зависело только от наличия etag.
+    """
+    page = (_html("Главная", '<p>Текст страницы достаточно длинный.</p>'), "etag-1")
+    routes = {"https://site.example/": page}
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0, text
+    cache_file = tmp / "p" / ".aurora" / "cache" / "web_pages.json"
+    assert cache_file.is_file(), text
+
+    def patch_entry(mutate):
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        for entry in data["pages"].values():
+            mutate(entry)
+        cache_file.write_text(json.dumps(data), encoding="utf-8")
+
+    # Запись старше недели: условный запрос больше не законен, страницу качаем заново.
+    patch_entry(lambda e: e.update(at="2020-01-01"))
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0, text
+    assert "не менялась" not in text, "просроченный кэш ответил 304"
+
+    # Лента в конфиге разошлась с записанной: шапку нужно переписать, а не подтверждать.
+    patch_entry(lambda e: e.update(feed=True))
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0, text
+    assert "не менялась" not in text, "расхождение ленты приняло 304"
+    data = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert all(not e.get("feed") for e in data["pages"].values()), data
