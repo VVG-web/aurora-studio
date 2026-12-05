@@ -4952,3 +4952,35 @@ def test_web_cache_usable_gates_the_conditional_get(tmp: Path):
     assert "не менялась" not in text, "расхождение ленты приняло 304"
     data = json.loads(cache_file.read_text(encoding="utf-8"))
     assert all(not e.get("feed") for e in data["pages"].values()), data
+
+
+@test
+def test_web_bad_port_in_link_does_not_kill_the_run(tmp: Path):
+    """SEC-08 (AC-16): враждебная ссылка с кривым портом пропускается, прогон жив.
+
+    `normalize_url` ловил `ValueError` только вокруг `urlsplit`, а `sp.port` стоял вне
+    `try`; потребители границы домена тоже читали `.port`. Одна ссылка `:abc` на чужой
+    странице роняла весь прогон необработанным исключением.
+    """
+    W = _w()
+    for bad in ("https://site.example:abc/x", "https://site.example:99999/x",
+                "https://site.example:x/y", "http://site.example:65536/"):
+        assert W.normalize_url(bad) == "", bad
+        assert W.redact_url(bad) == "", bad
+        assert W.url_port(bad) == 0, bad
+    assert W.url_port("https://site.example:8443/a") == 8443
+    assert W.url_port("https://site.example/a") == 0
+    assert W.url_port("https://[::1]:8443/a") == 8443
+    assert W.normalize_url("https://[::1]:8443/a") == "https://[::1]:8443/a"
+
+    body = ('<p>Текст страницы достаточно длинный.</p>'
+            '<a href="https://other.example:abc/x">кривой</a>'
+            '<a href="https://other.example:99999/y">далёкий</a>'
+            '<a href="https://other.example:/z">пустой</a>'
+            '<a href="/ok">хорошая</a>')
+    routes = {"https://site.example/": _html("Главная", body),
+              "https://site.example/ok": _page_links()}
+    rc, out, text = _run(tmp, _cfg(1, 3, domain="any"), routes)
+    assert rc in (0, 1), text
+    assert "Traceback" not in text and "Port" not in text, text
+    assert len(_indexes(out)) == 2, text
