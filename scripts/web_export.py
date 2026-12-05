@@ -5797,11 +5797,68 @@ def _legacy_head(path):
     }, state
 
 
+def _plain_inside(out: str, rel: str) -> str:
+    """Обычный файл внутри зеркала: путь не выходит за него и не является ссылкой.
+
+    `real_inside` разрешает ссылки целиком, поэтому для чтения чужого дерева его мало:
+    старая страница или вложение-симлинк читаются по ссылке наружу, а содержимое затем
+    попадает в git. Здесь путь обязан совпасть с собой после `realpath` и быть regular.
+    """
+    full = real_inside(out, rel)
+    literal = os.path.abspath(os.path.join(out, rel))
+    if not full or os.path.normcase(full) != os.path.normcase(literal):
+        return ""
+    try:
+        info = os.lstat(full)
+    except OSError:
+        return ""
+    return full if stat.S_ISREG(info.st_mode) else ""
+
+
+def _read_plain(out: str, rel: str, binary: bool = False):
+    """Прочитать файл внутри зеркала, отказав на ссылке (`O_NOFOLLOW`)."""
+    full = _plain_inside(out, rel)
+    if not full:
+        return None
+    try:
+        fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        mode = "rb" if binary else "r"
+        kwargs = {} if binary else {"encoding": "utf-8", "errors": "replace"}
+        with os.fdopen(fd, mode, **kwargs) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _migration_asset_names(out: str, body: str) -> tuple:
+    """Имена вложений из старого тела: только `basename`, обычный файл внутри зеркала.
+
+    Имя приходит регуляркой из враждебного тела: `../../secret.txt` читалось за
+    пределами `Sources/Web`, а запись возвращала файл внутрь зеркала. Манифест при этом
+    получал имя с `..`. Возвращает (имена, отказ) — отказ прерывает весь перенос.
+    """
+    names = []
+    for name in re.findall(rf"\({re.escape(ASSET_DIR)}/([^)]+)\)", body):
+        if name != os.path.basename(name) or name in ("", ".", ".."):
+            return names, f"unsafe-path: {ASSET_DIR}/{name}"
+        if not _plain_inside(out, f"{ASSET_DIR}/{name}"):
+            return names, f"unsafe-path: {ASSET_DIR}/{name}"
+        names.append(name)
+    return names, ""
+
+
 def _migration_plan(out, key):
     files = old_flat_layout(out)
+    if os.path.islink(os.path.join(out, ASSET_DIR)):
+        return None, f"unsafe-path: {ASSET_DIR}"
     plan = []
     for name in files:
-        full = os.path.join(out, name)
+        full = _plain_inside(out, name)
+        if not full:
+            return None, f"unsafe-path: {name}"
         meta, state = _legacy_head(full)
         url = meta["url"]
         red = redact_url(url)
@@ -5810,12 +5867,18 @@ def _migration_plan(out, key):
         qh = query_sha256(url, key) if url_query(url) else ""
         if url_query(url) and not key:
             return None, "seed-secret-missing"
+        raw = _read_plain(out, name)
+        if raw is None:
+            return None, f"unsafe-path: {name}"
+        assets, err = _migration_asset_names(out, body_of(raw))
+        if err:
+            return None, err
         pid = legacy_id(url, key)
         base = slug_from_url(url)
         plan.append({"from": name, "url": red, "full": url, "id": pid,
                      "title": meta["title"], "trusted": meta["trusted"],
                      "feed": meta["feed"], "seed": redact_url(meta["seed"] or url),
-                     "q": qh, "base": base, "state": state})
+                     "q": qh, "base": base, "state": state, "assets": assets})
     groups = {}
     for p in plan:
         groups.setdefault(p["base"].casefold(), []).append(p)
@@ -5853,7 +5916,10 @@ def migrate_layout(a) -> int:
     key = load_query_key(create=True)
     plan, err = _migration_plan(out, key)
     if err:
-        print(f"web_export: {err} — без ключа id старой страницы с query не вычислить")
+        if err == "seed-secret-missing":
+            print(f"web_export: {err} — без ключа id старой страницы с query не вычислить")
+        else:
+            print(f"web_export: {err} — перенос остановлен: вне зеркала или по ссылке")
         return 2
     if plan is None:
         return 2
@@ -5871,24 +5937,27 @@ def migrate_layout(a) -> int:
     done = []
     try:
         for p in plan:
-            src = os.path.join(out, p["from"])
+            src_rel = p["from"]
             page_dir = p["slug"]
-            target = os.path.join(out, page_dir, "index.md")
-            if real_inside(out, f"{page_dir}/index.md") != os.path.realpath(target):
+            src = _plain_inside(out, src_rel)
+            if not src or not real_inside(out, f"{page_dir}/index.md"):
                 print(f"✗ unsafe-path: {p['from']}")
                 return 2
             meta, _state = _legacy_head(src)
-            raw = open(src, encoding="utf-8", errors="replace").read()
+            raw = _read_plain(out, src_rel)
+            if raw is None:
+                print(f"✗ unsafe-path: {p['from']}")
+                return 2
             body = body_of(raw)
-            asset_names = re.findall(rf"\({re.escape(ASSET_DIR)}/([^)]+)\)", body)
             body = re.split(r"\n## Вложения\s*\n", body)[0].rstrip() + "\n"
             manifest = {"version": 2, "shared": False, "assets": {}}
-            for name in asset_names:
-                old_asset = os.path.join(out, ASSET_DIR, name)
-                if not os.path.isfile(old_asset):
-                    continue
+            for name in p["assets"]:
+                data = _read_plain(out, f"{ASSET_DIR}/{name}", binary=True)
+                if data is None:
+                    print(f"✗ unsafe-path: {ASSET_DIR}/{name}")
+                    return 2
                 data_rel = f"{page_dir}/{ASSET_DIR}/{name}"
-                if not _atomic_write(out, data_rel, open(old_asset, "rb").read(), binary=True):
+                if not _atomic_write(out, data_rel, data, binary=True):
                     continue
                 manifest["assets"][name] = {
                     "url": "", "query_sha256": None,

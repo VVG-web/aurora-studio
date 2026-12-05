@@ -4758,3 +4758,104 @@ def test_web_robots_deadline_applicable_hit_and_crawl_boundary(_tmp):
             clock[0] = 30 - left
             assert W.TreeRun._crawl_allowed(op, delay) is ok
         assert sleeps == [4]
+
+
+def _migrate(tmp: Path, argv=("--migrate-layout", "--apply")):
+    """Прогон `web_export.main()` на старом плоском зеркале в `tmp/p` (без сети)."""
+    W = _w()
+    proj = tmp / "p"
+    (proj / ".aurora").mkdir(parents=True, exist_ok=True)
+    (proj / "aurora.config.yaml").write_text("web:\n  schema: 2\n  pages: []\n", encoding="utf-8")
+    out = proj / "Sources" / "Web"
+    out.mkdir(parents=True, exist_ok=True)
+    old_cwd, old_argv = os.getcwd(), sys.argv
+    sys.argv = ["web_export.py", "--out", str(out), *argv]
+    os.chdir(proj)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            rc = W.main()
+    finally:
+        os.chdir(old_cwd)
+        sys.argv = old_argv
+    return rc, out, buf.getvalue()
+
+
+def _legacy_page(path: Path, body: str, url: str = "https://site.example/old") -> None:
+    path.write_text(
+        f'---\ntitle: "Old"\nurl: {url}\nseed: https://site.example/\n'
+        f'trusted: true\n---\n\n# Old\n\n{body}\n', encoding="utf-8")
+
+
+@test
+def test_web_migrate_refuses_asset_traversal(tmp: Path):
+    """SEC-04 / QA-05 (AC-15, AC-18): имя вложения — только `basename`, путь читается в зеркале.
+
+    Старое плоское зеркало — враждебный вход: имя вложения бралось регуляркой из тела,
+    `..` выводил чтение за `Sources/Web`, а запись возвращала файл внутрь зеркала в git.
+    """
+    (tmp / "p/Sources/Web/_files").mkdir(parents=True)
+    (tmp / "p/Sources/secret.txt").write_text("SECRET-SOURCES-FILE\n", encoding="utf-8")
+    _legacy_page(tmp / "p/Sources/Web/old.md",
+                 'Текст страницы. [x](_files/../../secret.txt)')
+    for argv in (("--migrate-layout",), ("--migrate-layout", "--apply")):
+        rc, out, text = _migrate(tmp, argv)
+        assert rc == 2, (argv, rc, text)
+        assert "unsafe-path" in text, (argv, text)
+        assert not (out / "secret.txt").exists(), argv
+        assert not (out / "old").exists(), argv
+        assert (out / "old.md").is_file(), f"{argv}: исходник удалён при отказе"
+
+
+@test
+def test_web_migrate_refuses_symlink_asset(tmp: Path):
+    """SEC-04 / QA-05 (AC-15, AC-18): вложение-симлинк наружу не читается и не копируется."""
+    (tmp / "p/Sources/Web/_files").mkdir(parents=True)
+    outside = tmp / "outside-secret.pdf"
+    outside.write_bytes(b"SYMLINK-SECRET-OUTSIDE")
+    (tmp / "p/Sources/Web/_files/secret.pdf").symlink_to(outside)
+    _legacy_page(tmp / "p/Sources/Web/old.md",
+                 'Текст страницы. [x](_files/secret.pdf)')
+    for argv in (("--migrate-layout",), ("--migrate-layout", "--apply")):
+        rc, out, text = _migrate(tmp, argv)
+        assert rc == 2, (argv, rc, text)
+        assert "unsafe-path" in text, (argv, text)
+        assert not (out / "old/_files/secret.pdf").exists(), argv
+        assert (out / "old.md").is_file(), f"{argv}: исходник удалён при отказе"
+
+
+@test
+def test_web_migrate_refuses_symlink_page_and_files_dir(tmp: Path):
+    """SEC-04 / QA-05 (AC-15, AC-18): страница-симлинк и `_files`-симлинк — отказ прогона."""
+    (tmp / "p/Sources/Web").mkdir(parents=True)
+    outside = tmp / "outside-page.md"
+    _legacy_page(outside, 'Текст страницы снаружи.')
+    (tmp / "p/Sources/Web/old.md").symlink_to(outside)
+    rc, out, text = _migrate(tmp)
+    assert rc == 2 and "unsafe-path" in text, text
+    assert not (out / "old").exists(), text
+    assert outside.is_file(), text
+
+    shutil.rmtree(tmp / "p")
+    (tmp / "p/Sources/Web").mkdir(parents=True)
+    (tmp / "outside-files").mkdir()
+    (tmp / "outside-files/secret.pdf").write_bytes(b"DIR-SYMLINK-SECRET")
+    (tmp / "p/Sources/Web/_files").symlink_to(tmp / "outside-files")
+    _legacy_page(tmp / "p/Sources/Web/old.md", 'Текст страницы. [x](_files/secret.pdf)')
+    rc, out, text = _migrate(tmp)
+    assert rc == 2 and "unsafe-path" in text, text
+    assert not (out / "old/_files/secret.pdf").exists(), text
+
+
+@test
+def test_web_migrate_moves_plain_flat_page(tmp: Path):
+    """SEC-04 (AC-11, AC-16): чистое плоское зеркало переносится — отказ не косит всё подряд."""
+    (tmp / "p/Sources/Web/_files").mkdir(parents=True)
+    (tmp / "p/Sources/Web/_files/doc.pdf").write_bytes(b"%PDF-1.4 plain")
+    _legacy_page(tmp / "p/Sources/Web/old.md", 'Текст страницы. [x](_files/doc.pdf)')
+    rc, out, text = _migrate(tmp)
+    assert rc == 0, text
+    assert (out / "old/index.md").is_file() and not (out / "old.md").exists(), text
+    assert (out / "old/_files/doc.pdf").read_bytes() == b"%PDF-1.4 plain", text
+    man = json.loads((out / "old/_files/manifest.json").read_text())
+    assert list(man["assets"]) == ["doc.pdf"], man
