@@ -549,6 +549,17 @@ def query_sha256(url: str, key: bytes) -> str:
     return hmac.new(key, q.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def seed_hash(value) -> str:
+    """`seed_query_sha256` из конфига или шапки: только 64 hex.
+
+    Панель пишет `null` для seed без query (QA-01). Любое другое значение — не хеш,
+    а опечатка или чужие данные: принимать его за хеш нельзя, иначе sync требует
+    полный адрес из кэша и отказывает как на потерянном секрете.
+    """
+    word = str(value if value is not None else "").strip().strip("\"'")
+    return word if re.fullmatch(r"[0-9a-fA-F]{64}", word) else ""
+
+
 @contextmanager
 def _local_state_write(path, *, area, binary=False):
     path = os.path.abspath(path)
@@ -778,6 +789,11 @@ def web_config(text: str) -> dict:
                 pass
         elif k == "domain":
             cur["domain"] = v
+        elif k == "seed_query_sha256":
+            # `null`/пусто/не-хеш — «query нет»: конфиг панели читается как есть.
+            digest = seed_hash(v)
+            if digest:
+                cur["extra"][k] = digest
         elif k != "url":
             cur["extra"][k] = v
     flush()
@@ -3277,7 +3293,7 @@ class TreeRun:
                 idx = real_inside(root, rec["rel"])
                 if idx:
                     head, _ = file_head(idx)
-                    seed_query = head_scalar(head or "", "seed_query_sha256") or ""
+                    seed_query = seed_hash(head_scalar(head or "", "seed_query_sha256"))
             if not seed:
                 continue
             self.page_seeds[folder] = (seed, seed_query)
