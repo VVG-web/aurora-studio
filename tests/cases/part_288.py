@@ -4859,3 +4859,61 @@ def test_web_migrate_moves_plain_flat_page(tmp: Path):
     assert (out / "old/_files/doc.pdf").read_bytes() == b"%PDF-1.4 plain", text
     man = json.loads((out / "old/_files/manifest.json").read_text())
     assert list(man["assets"]) == ["doc.pdf"], man
+
+
+@test
+def test_web_304_requires_matching_header_on_disk(tmp: Path):
+    """SEC-06 / QA-04 (§3.4, §3.7, AC-5): 304 только при совпадении фактической шапки.
+
+    `_cache_ok` сверял кэш с конфигом, но не читал `index.md`. Ручная подмена `trusted`
+    и удалённый файл переживали прогон: сервер отвечал 304, а движок рапортовал
+    «не менялась». Теперь 304 разрешён, только то, что лежит на диске, совпадает с кэшем.
+    """
+    page = (_html("Главная", '<p>Текст страницы достаточно длинный.</p>'
+                             '<a href="/doc.pdf">Документ</a>'), "etag-1")
+    routes = {"https://site.example/": page,
+              "https://site.example/doc.pdf": (b"%PDF-1.4 data", "etag-2")}
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0, text
+    index = out / "site.example" / "index.md"
+    original = index.read_text(encoding="utf-8")
+    assert "trusted: true" in original, original
+    assert (out / "site.example" / "_files" / "manifest.json").is_file(), text
+
+    # Настоящих изменений нет: 304 законен, файл и mtime не трогаются.
+    mtime = index.stat().st_mtime_ns
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0 and "не менялась" in text, text
+    assert index.stat().st_mtime_ns == mtime, "304 переписал файл"
+
+    for field, forged in (("trusted: true", "trusted: false"),
+                          ('title: "Главная"', 'title: "Подделка"')):
+        tampered = original.replace(field, forged, 1)
+        assert tampered != original, field
+        index.write_text(tampered, encoding="utf-8")
+        rc, out, text = _run(tmp, _cfg(0, 0), routes)
+        assert rc == 0, text
+        assert "не менялась" not in text, f"{field}: 304 принял подменённую шапку"
+        assert field in index.read_text(encoding="utf-8"), f"{field}: шапку не восстановили"
+
+    index.unlink()
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0 and index.is_file(), text
+    assert "не менялась" not in text, "удалённую страницу назвали неизменной"
+
+    # Манифест и само вложение удалены: 304 запрещён, страница скачивается заново.
+    (out / "site.example" / "_files" / "manifest.json").unlink()
+    for leftover in (out / "site.example" / "_files").iterdir():
+        leftover.unlink()
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0 and index.is_file(), text
+    assert "не менялась" not in text, "манифест удалён, а страница «не менялась»"
+    assert (out / "site.example" / "_files" / "manifest.json").is_file(), text
+
+    # Манифест испорчен: 304 тоже запрещён. Вслепую перезаписывать вложение движок
+    # не вправе — файл без манифеста неучтённый (FOREIGN), прогон отказывает.
+    (out / "site.example" / "_files" / "manifest.json").write_text("{ not json",
+                                                                    encoding="utf-8")
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert "не менялась" not in text, "манифест испорчен, а страница «не менялась»"
+    assert rc in (0, 1), text
