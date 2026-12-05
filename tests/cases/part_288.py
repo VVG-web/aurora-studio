@@ -5125,3 +5125,31 @@ def test_web_migrate_map_survives_a_crash_before_the_end(tmp: Path):
     rc, out, text = _migrate(tmp, ("--migrate-layout", "--rollback"))
     assert rc == 0, text
     assert (out / "own.md").is_file(), f"откат не вернул перенесённую страницу: {text}"
+
+
+@test
+def test_web_config_null_seed_hash_is_no_query(tmp: Path):
+    """QA-01 (AC-7, AC-17): `seed_query_sha256: null` из панели означает «query нет».
+
+    Панель пишет `null` для seed без query, а читатель конфига брал любое непустое
+    значение как хеш: `resolve_seed` требовал полный адрес из кэша и sync отказывал
+    с `seed-secret-missing`. Штатный путь «настройки → сохранить → sync» не работал.
+    """
+    import aurora_setup as S
+    W = _w()
+    cfg = S._render_web({"web_allow_private": "site.example"},
+                        [{"url": "https://site.example/", "trusted": True,
+                          "depth": 0, "width": 0, "domain": "same_origin"}])
+    assert "seed_query_sha256: null" in cfg, cfg
+    routes = {"https://site.example/": _page_links()}
+    rc, out, text = _run(tmp, cfg + "\n", routes)
+    assert rc == 0, text
+    assert _indexes(out), text
+    assert "seed-secret-missing" not in text, text
+    # Пустое значение и настоящий хеш читаются как раньше: хеш требует кэш seed.
+    for name, line, want_rc in (("empty", '      seed_query_sha256: ""', 0),
+                                ("null", "      seed_query_sha256: null", 0),
+                                ("hash", f"      seed_query_sha256: {'a' * 64}", 1)):
+        rc2, _out, text2 = _run(tmp / name, f"{cfg}\n{line}\n", routes)
+        assert rc2 == want_rc, (name, rc2, text2)
+        assert ("seed-secret-missing" in text2) == (want_rc == 1), (name, text2)
