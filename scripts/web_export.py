@@ -461,7 +461,11 @@ def normalize_url(url: str, keep_query: bool = True) -> str:
     if sp.username or sp.password:
         return ""
     host = _canon_host(sp.hostname)
-    port = sp.port
+    try:
+        port = sp.port
+    except ValueError:
+        # `:abc` и `:99999` — враждебная ссылка, а не поломка прогона: адрес невалиден.
+        return ""
     netloc = host if not port or port == _DEF_PORTS[sp.scheme.lower()] else f"{host}:{port}"
     if ":" in host and not host.startswith("["):
         netloc = f"[{host}]" + (f":{port}" if port and port != _DEF_PORTS[sp.scheme.lower()] else "")
@@ -479,6 +483,19 @@ def redact_url(url: str) -> str:
         return ""
     sp = urllib.parse.urlsplit(full)
     return urllib.parse.urlunsplit((sp.scheme, sp.netloc, sp.path or "/", "", ""))
+
+
+def url_port(url: str) -> int:
+    """Порт адреса для границы домена; кривой или отсутствующий — 0.
+
+    `sp.port` бросает `ValueError` на `:abc` и `:99999`. Проверки границы домена
+    стояли на пути каждого найденного ссылки и вложения, поэтому одна враждебная
+    ссылка роняла весь прогон (AC-16: враждебная ссылка прогон не роняет).
+    """
+    try:
+        return urllib.parse.urlsplit(url or "").port or 0
+    except ValueError:
+        return 0
 
 
 def url_query(url: str) -> str:
@@ -3422,7 +3439,7 @@ class TreeRun:
             if not full or full in seen:
                 continue
             host = urllib.parse.urlsplit(full).hostname or ""
-            if not self.policy(host, urllib.parse.urlsplit(full).port or 0):
+            if not self.policy(host, url_port(full)):
                 continue
             seen.add(full)
             lvl["inflight"] += 1
@@ -3431,7 +3448,7 @@ class TreeRun:
     def _page(self, url, depth, parent_id, entry, by_id):
         red = redact_url(url)
         if not self.policy(urllib.parse.urlsplit(url).hostname or "",
-                           urllib.parse.urlsplit(url).port or 0):
+                           url_port(url)):
             self._status(self._row(url, "", entry, depth, parent_id, "forbidden-domain"))
             return None
         try:
@@ -3479,7 +3496,7 @@ class TreeRun:
             print(f"     ⚠️  {red} — кодировка не определена, текст прочитан с заменой")
         final = normalize_url(meta.get("final_url") or url)
         if final and not self.policy(urllib.parse.urlsplit(final).hostname or "",
-                                     urllib.parse.urlsplit(final).port or 0):
+                                     url_port(final)):
             self._status(self._row(final, "", entry, depth, parent_id, "forbidden-domain"))
             print(f"  ✗ {red} — forbidden-domain")
             return None
@@ -3558,7 +3575,7 @@ class TreeRun:
         if not entry["trusted"]:
             return False
         sp = urllib.parse.urlsplit(url)
-        return bool(self.policy.trusts(sp.hostname or "", sp.port or 0))
+        return bool(self.policy.trusts(sp.hostname or "", url_port(url)))
 
     def _entry_feed(self, entry, url: str):
         """Отметка ленты: вне домена seed её не ставим (ADR-071 §4, `feed: false`)."""
@@ -3872,7 +3889,7 @@ class TreeRun:
         if ext and ext not in ASSET_ALLOWED:
             return "", {}, "не в allowlist"
         host = urllib.parse.urlsplit(url).hostname or ""
-        if not self.policy(host, urllib.parse.urlsplit(url).port or 0):
+        if not self.policy(host, url_port(url)):
             return "", {}, "чужой домен"
         stage = rec["_stage"]
         owner = self.asset_seen.get(red)
