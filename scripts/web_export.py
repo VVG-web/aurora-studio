@@ -43,6 +43,7 @@ import ssl
 import stat
 import sys
 import threading
+import tempfile
 import time
 import zlib
 from collections import OrderedDict
@@ -1258,6 +1259,199 @@ class _AssetStageIO(Exception):
 class _DiskLimit(Stop):
     def __init__(self):
         super().__init__("disk-budget")
+
+
+class _DiskVolumeUnverified(OSError):
+    """Том или его привязка не подтверждены: допуска нет, а не нулевой оценки."""
+
+    def __init__(self, code="disk-volume-unverified"):
+        super().__init__(code)
+        self.code = code
+
+
+# Порог допуска по диску (RFC 0020 §4.3): обычный прогон требует только этот запас.
+DISK_ADMIT_RESERVE_MIB = 256
+# Не покрытый вкладышами Dᵢ запас для `--verify`: staging, параллельно занятые temp,
+# округление блоков и метаданные (RFC 0020 §4.3, Uᵥ).
+DISK_VERIFY_RESERVE_MIB = 128
+
+
+def volume_available(path):
+    """Свободные байты тома `path`; None — остаток невозможно измерить.
+
+    `f_bavail` (не `f_bfree`): это то, чем реально может воспользоваться обычный
+    пользователь, а не всё, что осталось включая резерв root.
+    """
+    try:
+        usage = os.statvfs(path)
+    except OSError:
+        return None
+    block = usage.f_frsize or usage.f_bsize
+    if not block:
+        return None
+    return int(usage.f_bavail) * int(block)
+
+
+def volume_bind(path):
+    """Физическая привязка тома: `(st_dev, st_ino)` ближайшего существующего предка.
+
+    Цель ещё может не существовать: проверяется ближайший существующий предок и
+    названный хвост отсутствующих компонентов. Пробных объектов нет, ссылки и
+    junction не раскрываются: `os.stat` идёт с `follow_symlinks=False` там, где объект
+    уже есть, а имя тома как доказательство не используется.
+    """
+    target = os.path.abspath(path)
+    tail = []
+    here = target
+    while not os.path.lexists(here):
+        parent = os.path.dirname(here)
+        if parent == here:
+            raise _DiskVolumeUnverified()
+        tail.append(os.path.basename(here))
+        here = parent
+    if os.path.islink(here) and here == target:
+        raise _DiskVolumeUnverified()
+    try:
+        info = os.lstat(here)
+    except OSError:
+        raise _DiskVolumeUnverified() from None
+    return {"path": here, "bind": (info.st_dev, info.st_ino), "missing_tail": list(reversed(tail))}
+
+
+def disk_admission(targets, *, reserve_mib=DISK_ADMIT_RESERVE_MIB, copies=(), extra=()):
+    """Допуск по свободному месту для каждого задействованного тома (RFC 0020 §4.3).
+
+    `targets` — пути, на которых прогон пишет; `copies` — `(путь, верхняя граница байтов
+    физически занятого места копии на её пике)` для `--verify`; `extra` — `(путь, байты)`
+    не покрытого `copies` запаса `Uᵥ` (staging, параллельно занятые temp, округление
+    блоков, метаданные): добавляется к порогу того тома, куда указывает путь.
+
+    Порог тома: `256 МиБ + Σ Dᵢ + Uᵥ`. На одном томе вклады двух копий складываются,
+    запас считается один раз. Возвращает список записей по томам: порог, измеренный
+    остаток, исход (`ok`, `disk-low`, `disk-volume-unverified`, `disk-space-unverified`).
+    Сетевые байты за дисковые не подставляются: для копии без доказанной границы допуска нет.
+    """
+    volumes: dict = {}
+
+    def entry(path):
+        key = os.path.normcase(os.path.abspath(path))
+        if key in volumes:
+            return volumes[key]
+        row = {"path": path, "verified": False, "available": None, "copies": 0, "extra": 0}
+        try:
+            bind = volume_bind(path)
+            row["verified"] = True
+            row["bind"] = bind["bind"]
+            row["anchor"] = bind["path"]
+            row["missing_tail"] = bind["missing_tail"]
+            row["available"] = volume_available(bind["path"])
+        except _DiskVolumeUnverified:
+            pass
+        volumes[key] = row
+        return row
+
+    for path in targets:
+        entry(path)
+    for path, bound in copies:
+        row = entry(path)
+        if not isinstance(bound, int) or bound < 0:
+            row["copies_unbounded"] = True
+        row["copies"] += max(0, bound if isinstance(bound, int) else 0)
+    for path, mib in extra:
+        entry(path)["extra"] += max(0, int(mib)) * 1024**2
+    reserve = reserve_mib * 1024**2
+    for row in volumes.values():
+        row["reserve"] = reserve + row["extra"]
+        row["threshold"] = row["reserve"] + row["copies"]
+        if not row["verified"]:
+            row["result"] = "disk-volume-unverified"
+        elif row["available"] is None or row.get("copies_unbounded"):
+            row["result"] = "disk-space-unverified"
+        elif row["available"] < row["threshold"]:
+            row["result"] = "disk-low"
+        else:
+            row["result"] = "ok"
+    return list(volumes.values())
+
+
+def disk_admission_report(rows) -> str:
+    """Сообщение допуска: порог и измеренный остаток при нехватке, отдельная причина при
+    неизвестном. Чужой том не раскрывается: названа только причина и числа."""
+    parts = []
+    for row in rows:
+        if row["result"] == "ok":
+            continue
+        if row["result"] == "disk-low":
+            parts.append(f"{row['result']}: свободно {row['available']} Б, требуется не меньше "
+                         f"{row['threshold']} Б (запас {row['reserve']} Б)")
+        else:
+            parts.append(f"{row['result']}: том или остаток не подтверждены — допуска нет")
+    return "; ".join(parts)
+
+
+def disk_admission_bindings(rows) -> dict:
+    """Физические привязки допуска: `{нормализованный путь: (привязка тома, привязка цели)}.
+
+    Повторная проверка под владением сравнивает именно их: изменившаяся цель допуск
+    не наследует.
+    """
+    out = {}
+    for row in rows:
+        target = os.path.normcase(os.path.abspath(row["path"]))
+        goal = volume_bind(row["path"]) if row["verified"] else None
+        out[target] = (row.get("bind"), None if goal is None else goal["bind"])
+    return out
+
+
+def disk_admission_recheck(rows, bind=None) -> str:
+    """Расхождение физической привязки после допуска (RFC 0020 §4.3): пустая строка — совпало.
+
+    Сверяется якорь допуска — ближайший существовавший на момент допуска каталог. Цель после
+    допуска вправе появиться: это не расхождение. Расхождение — когда сам якорь перестал быть
+    тем же объектом (перемонтирован, заменён ссылкой или исчез): изменившаяся цель допуск
+    не наследует.
+
+    `bind` — способ получить привязку по пути (по умолчанию `volume_bind`); параметр нужен
+    проверкам, которые моделируют смонтированный иначе том без перемонтирования настоящего.
+    """
+    probe = bind or volume_bind
+    for row in rows:
+        try:
+            goal = probe(row.get("anchor") or row["path"])
+        except _DiskVolumeUnverified:
+            return "disk-volume-unverified"
+        if goal["bind"] != row.get("bind"):
+            return "disk-volume-unverified"
+    return ""
+
+
+def verify_copy_bound(opt):
+    """Консервативная граница `Dᵢ` физически занятого места одной копии `--verify` на пике.
+
+    Выведена из применимого `max_disk_mb` прогона: учёт диска (`DiskBudget.record`) покрывает
+    установленные байты зеркала и артефактов, включая отчёт. `0` снимает run-квоту диска —
+    доказуемой конечной границы нет, а не нулевая оценка (RFC 0020 §4.3).
+    """
+    cap = ((opt or {}).get("run") or {}).get("max_disk_mb")
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+        return None
+    return cap * 1024**2
+
+
+def verify_disk_admission(opt, out):
+    """Допуск `--verify`: физические места обеих копий и их temp проверяются до
+    `TemporaryDirectory`, отдельно от штатной цели (RFC 0020 §4.3).
+
+    Обе копии удерживаются до сравнения и лежат в одном temp: на temp-томе их вклады
+    складываются, `Uᵥ` считается один раз. Штатная цель проверяется отдельно и только на
+    запас: `verify` пишет в temp, а не в неё. При общем томе вклады те же и запас один раз.
+    """
+    temp_root = os.path.abspath(tempfile.gettempdir())
+    bound = verify_copy_bound(opt)
+    rows = disk_admission([out, STATE_DIR, CACHE_DIR, os.path.dirname(LOCK_FILE), temp_root],
+                          copies=[(temp_root, bound), (temp_root, bound)],
+                          extra=[(temp_root, DISK_VERIFY_RESERVE_MIB)])
+    return disk_admission_report(rows), rows
 
 
 @lru_cache(maxsize=1)
@@ -5522,6 +5716,20 @@ def _run_impl(a) -> int:
     if area:
         lock.area = area
     primary_rc = 0
+    disk_rows = []
+    if a.apply:
+        # Первичный допуск по месту (RFC 0020 §4.3): до владения, сети, стадии и записи;
+        # прежние байты и курсор неизменны, состояние не пишется. Порядок busy/recovery из
+        # 0019 не тронут: под владением ниже только повторная сверка физической привязки.
+        # `--verify` проверяет temp обеих копий отдельно от штатной цели, до `TemporaryDirectory`.
+        if _VERIFY:
+            refused, disk_rows = verify_disk_admission(opt, a.out)
+        else:
+            disk_rows = disk_admission([a.out, STATE_DIR, CACHE_DIR, os.path.dirname(LOCK_FILE)])
+            refused = disk_admission_report(disk_rows)
+        if refused:
+            print(f"web_export: {refused}")
+            return 2
     try:
         if a.apply and not _VERIFY and not lock.acquire():
             print(f"web_export: lock — другой прогон держит {LOCK_FILE}")
@@ -5534,6 +5742,14 @@ def _run_impl(a) -> int:
             blocked = web_recovery_path(a.out)
             if blocked:
                 raise _UnsafePublicationPath(f"{WEB_RECOVERY_REQUIRED}: {blocked}")
+        if a.apply and disk_rows:
+            # Повторная физическая проверка под владением: изменившаяся цель допуск не
+            # наследует, мутация запрещена; освобождаются только ресурсы координации (finally).
+            diverged = disk_admission_recheck(disk_rows)
+            if diverged:
+                print(f"web_export: {diverged}: цель изменилась после допуска")
+                primary_rc = 2
+                return primary_rc
         key = load_query_key(create=bool(a.apply and not _VERIFY), area=area if not _VERIFY else None)
         seeds = load_seeds()
         env = read_env()
