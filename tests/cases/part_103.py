@@ -435,3 +435,58 @@ def test_pdf_precheck_verifies_filter_streams_and_refuses_unsupported_ones(tmp: 
     # Hex-имя и словарь действия в открытом виде — как и раньше.
     assert OI.pdf_precheck(build("hex.pdf", b"<< /Type /Action /J#53 >>")) == "pdf-active-content"
     assert OI.pdf_precheck(build("action.pdf", b"<< /Type /Action /A << /S /URI >> >>")) == "pdf-unverified"
+
+
+@test
+def test_pdf_precheck_sees_long_and_indirect_filters(tmp: Path):
+    """QA B-3 (SEC-07, R-5/AC-4): длинный и косвенный `/Filter` не прячут поток.
+
+    `_pdf_stream_filters` искал `<<` только в 4 КБ перед `stream` и понимал лишь
+    прямой `/Filter`. Словарь длиннее 4 КБ или `/Filter 5 0 R` давали пустой список,
+    поток считался сырым, и сжатое активное содержимое проходило как `ok`.
+    """
+    import zlib
+
+    OI = _mod("office_ingest")
+
+    def pdf(name: str, stream_obj: bytes, objects: bytes = b"") -> str:
+        p = tmp / name
+        p.write_bytes(b"%PDF-1.4\n" + objects + b"3 0 obj\n" + stream_obj
+                      + b"\nendobj\n")
+        return str(p)
+
+    def stream(payload: bytes, filt: bytes, extra: bytes = b"") -> bytes:
+        return (b"<< /Length %d /Filter %s" % (len(payload), filt) + extra
+                + b" >>\nstream\n" + payload + b"\nendstream")
+
+    active = zlib.compress(b"/JS")
+    pad = b" /Note (" + b"x" * 5000 + b")"
+
+    # Словарь длиннее 4 КБ: фильтр по-прежнему виден.
+    assert OI.pdf_precheck(pdf("long_active.pdf", stream(active, b"/FlateDecode", pad))) \
+        == "pdf-active-content", "активное содержимое за длинным словарём пропущено"
+    assert OI.pdf_precheck(pdf("long_dct.pdf", stream(b"hello", b"/DCTDecode", pad))) \
+        == "pdf-unverified", "неизвестный фильтр в длинном словаре пропущен"
+
+    # `/Filter` задан косвенно: объект 5 содержит имя фильтра.
+    assert OI.pdf_precheck(pdf(
+        "indirect_active.pdf", stream(active, b"5 0 R"),
+        b"5 0 obj\n/FlateDecode\nendobj\n")) == "pdf-active-content", \
+        "активное содержимое за косвенным /Filter пропущено"
+    assert OI.pdf_precheck(pdf(
+        "indirect_dct.pdf", stream(b"hello", b"5 0 R"),
+        b"5 0 obj\n/DCTDecode\nendobj\n")) == "pdf-unverified", \
+        "неизвестный косвенный фильтр пропущен"
+
+    # `/DecodeParms` меняет байты после распаковки — проверять нечем, отказ.
+    parms = b" /DecodeParms << /Predictor 12 /Columns 4 >>"
+    assert OI.pdf_precheck(pdf("parms.pdf", stream(active, b"/FlateDecode", parms))) \
+        == "pdf-unverified", "DecodeParms с предсказанием пропущен"
+    assert OI.pdf_precheck(pdf(
+        "parms_indirect.pdf", stream(active, b"/FlateDecode", b" /DecodeParms 5 0 R"),
+        b"5 0 obj\n<< /Predictor 12 /Columns 4 >>\nendobj\n")) == "pdf-unverified", \
+        "косвенный DecodeParms пропущен"
+
+    # Словаря потока нет вовсе: чем сжат поток, неизвестно — отказ.
+    assert OI.pdf_precheck(pdf("no_dict.pdf", b"stream\n" + active + b"\nendstream")) \
+        == "pdf-unverified", "поток без словаря пропущен"

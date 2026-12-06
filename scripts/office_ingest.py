@@ -508,11 +508,17 @@ def _streams(data: bytes):
         i = data.find(b"stream", pos)
         if i < 0:
             return
+        if i and data[i - 1:i] not in b" \t\r\n>":
+            pos = i + 1
+            continue
         j = i + len(b"stream")
         if data[j:j + 2] == b"\r\n":
             j += 2
         elif data[j:j + 1] in (b"\n", b"\r"):
             j += 1
+        else:
+            pos = i + 1
+            continue
         end = data.find(b"endstream", j)
         if end < 0:
             return
@@ -656,20 +662,107 @@ def _pdf_lzw_decode(data: bytes) -> bytes:
     return bytes(out)
 
 
-def _pdf_stream_filters(data: bytes, start: int, end: int) -> list:
-    """Значения `/Filter` потока: объект, массив или пусто. Синтаксис разбирается грубо —
-    важен сам факт фильтра, а не его точный состав: любой фильтр без поддержки = `unverified`."""
-    dict_start = data.rfind(b"<<", max(0, start - 4096), start)
-    if dict_start < 0:
-        return []
-    head = data[dict_start:start]
-    m = re.search(rb"/Filter\s*(\[[^\]]*\]|/\w+)", head)
+_PDF_DICT_LIMIT = 1024 * 1024
+_PDF_NAME = rb"/[^\s<>\[\]()/{}%]+"
+_PDF_FILTER_VALUE = re.compile(
+    rb"/(?:Filter|F)\s*(\[[^\]]*\]|" + _PDF_NAME + rb"|\d+\s+\d+\s+R)")
+_PDF_PARMS_VALUE = re.compile(
+    rb"/(?:DecodeParms|DP)\s*(\[[^\]]*\]|<<|" + _PDF_NAME + rb"|\d+\s+\d+\s+R|null)")
+_PDF_FILTER_NAME = re.compile(rb"/(?:Filter|F)(?=[\s<>\[\]()/{}%]|$)")
+_PDF_PARMS_NAME = re.compile(rb"/(?:DecodeParms|DP)(?=[\s<>\[\]()/{}%]|$)")
+
+
+def _pdf_stream_dict(data: bytes, start: int) -> bytes:
+    """Словарь перед `stream`: от `<<` до `>>`, даже длиннее 4 КБ.
+
+    Поиск идёт назад от `>>` с балансом вложенных словарей. Строка или комментарий с
+    `<<`/`>>` может сбить баланс — тогда словарь не доказан и прескан отказывает.
+    """
+    i = start - 1
+    while i >= 0 and data[i:i + 1].isspace():
+        i -= 1
+    if data[i - 5:i + 1] == b"stream":
+        i -= 6
+    while i >= 0 and data[i:i + 1].isspace():
+        i -= 1
+    if i < 1 or data[i - 1:i + 1] != b">>":
+        return b""
+    depth = 0
+    j = i - 1
+    lowest = max(0, start - _PDF_DICT_LIMIT)
+    while j >= lowest:
+        pair = data[j:j + 2]
+        if pair == b">>":
+            depth += 1
+            j -= 2
+        elif pair == b"<<":
+            depth -= 1
+            if depth == 0:
+                return data[j:i + 1]
+            j -= 2
+        else:
+            j -= 1
+    return b""
+
+
+def _pdf_indirect_value(data: bytes, token: bytes) -> bytes:
+    """Значение объекта `N G R`: тело между `obj` и `endobj`, либо пусто."""
+    m = re.fullmatch(rb"(\d+)\s+(\d+)\s+R", token.strip())
     if not m:
-        return []
+        return b""
+    pat = re.compile(rb"(?<![0-9])" + m.group(1) + rb"\s+" + m.group(2) + rb"\s+obj\b")
+    found = pat.search(data)
+    if not found:
+        return b""
+    end = data.find(b"endobj", found.end())
+    if end < 0:
+        return b""
+    return data[found.end():end].strip()
+
+
+def _pdf_name_list(value: bytes) -> tuple:
+    """Список имён фильтров из значения `/Filter`; (имена, разобрано ли)."""
+    if value.startswith(b"["):
+        return re.findall(_PDF_NAME, value), True
+    if re.fullmatch(_PDF_NAME, value):
+        return [value], True
+    return [], False
+
+
+def _pdf_stream_filters(data: bytes, start: int, end: int) -> tuple:
+    """(фильтры, разобрано). Пустой список при `разобрано=True` — поток без фильтра.
+
+    Косвенный `/Filter N G R`, длинный словарь и `/DecodeParms` разбираются явно.
+    Нераспознанный фильтр, параметры предсказания и отсутствие словаря дают
+    `разобрано=False`: прескан обязан отказать, а не считать поток сырым (QA B-3).
+    """
+    head = _pdf_stream_dict(data, start)
+    if not head:
+        return [], False
+    m = _PDF_FILTER_VALUE.search(head)
+    if not m:
+        if _PDF_FILTER_NAME.search(head):
+            return [], False
+        return [], True
     val = m.group(1)
-    if val.startswith(b"["):
-        return re.findall(rb"/\w+", val)
-    return [val]
+    if re.fullmatch(rb"\d+\s+\d+\s+R", val):
+        val = _pdf_indirect_value(data, val)
+        if not val:
+            return [], False
+    filters, ok = _pdf_name_list(val)
+    if not ok or not filters:
+        return [], False
+    pm = _PDF_PARMS_VALUE.search(head)
+    if pm:
+        parms = pm.group(1)
+        if re.fullmatch(rb"\d+\s+\d+\s+R", parms):
+            parms = _pdf_indirect_value(data, parms)
+            if not parms:
+                return [], False
+        if parms != b"null" and not re.fullmatch(rb"<<\s*>>", parms) \
+                and not re.fullmatch(rb"\[\s*(?:null\s*,?\s*)*\]", parms):
+            return [], False
+    return filters, True
 
 
 def pdf_precheck(path: str) -> str:
@@ -705,7 +798,9 @@ def pdf_precheck(path: str) -> str:
         chunk = plain[start:end]
         if not chunk:
             continue
-        filters = _pdf_stream_filters(plain, start, end)
+        filters, verified = _pdf_stream_filters(plain, start, end)
+        if not verified:
+            return "pdf-unverified"
         if filters and not all(f in (b"/FlateDecode", b"/LZWDecode", b"/ASCII85Decode",
                                      b"/RunLengthDecode") for f in filters):
             # Фильтр, который прескан не разбирает (Crypt, изображение, fax, …): содержимое
