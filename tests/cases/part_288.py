@@ -5094,6 +5094,65 @@ def test_web_migrate_rollback_refuses_foreign_root(tmp: Path):
 
 
 @test
+def test_web_migrate_rollback_cleans_crash_orphans_and_pre_tree(tmp: Path):
+    """QA B-2.2/B-2.4/B-2.5 (AC-11, AC-16): откат убирает сироту, `.pre-tree` и пишет план.
+
+    Падение между копией страницы и записью `apply` оставляло `two/index.md` и манифест,
+    которых карта не знала. Откат возвращал `_files` только при отсутствии корневого
+    `_files`, поэтому неиспользованные старые вложения и `.pre-tree` оставались. План
+    не писал `content_sha256: pending`, хотя AC-16 это требует.
+    """
+    W = _w()
+
+    # 1. Падение после копии страницы, до записи apply: откат убирает страницу-сироту.
+    crash = tmp / "crash"
+    (crash / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(crash / "p/Sources/Web/old.md", "Текст страницы.")
+    with patch.object(W, "_journal", side_effect=KeyboardInterrupt()):
+        try:
+            _migrate(crash)
+        except KeyboardInterrupt:
+            pass
+    outc = crash / "p/Sources/Web"
+    assert (outc / "old/index.md").is_file(), "сценарий не воспроизвёл копию до apply"
+    assert (outc / "old.md").is_file(), "исходник удалён до записи apply"
+    rc, out, text = _migrate(crash, ("--migrate-layout", "--rollback"))
+    assert rc == 0, text
+    assert not (out / "old/index.md").exists(), "откат оставил страницу без записи в карте"
+    assert (out / "old.md").is_file(), "откат не вернул исходник"
+    assert not (out / ".pre-tree").exists(), "откат оставил .pre-tree после сироты"
+
+    # 2. Откат возвращает весь старый `_files` и удаляет `.pre-tree`.
+    tree = tmp / "tree"
+    (tree / "p/Sources/Web/_files").mkdir(parents=True)
+    (tree / "p/Sources/Web/_files/doc.pdf").write_bytes(b"%PDF-1.4 plain")
+    (tree / "p/Sources/Web/_files/extra.txt").write_bytes(b"EXTRA-OLD-FILE")
+    (tree / "p/Sources/Web/update_log.md").write_text("старый журнал\n", encoding="utf-8")
+    _legacy_page(tree / "p/Sources/Web/old.md", "[x](_files/doc.pdf)")
+    rc, out, text = _migrate(tree)
+    assert rc == 0 and (out / ".pre-tree").is_dir(), text
+    rc, out, text = _migrate(tree, ("--migrate-layout", "--rollback"))
+    assert rc == 0, text
+    assert (out / "_files/doc.pdf").read_bytes() == b"%PDF-1.4 plain", text
+    assert (out / "_files/extra.txt").read_bytes() == b"EXTRA-OLD-FILE", \
+        "неиспользованное старое вложение осталось в .pre-tree"
+    assert (out / "update_log.md").read_text(encoding="utf-8") == "старый журнал\n", text
+    assert not (out / ".pre-tree").exists(), "откат оставил .pre-tree"
+
+    # 3. План пишет `content_sha256: pending`.
+    plan = tmp / "plan"
+    (plan / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(plan / "p/Sources/Web/old.md", "Текст страницы.")
+    rc, _out, text = _migrate(plan, ("--migrate-layout",))
+    assert rc == 0, text
+    amap = plan / "p/.aurora/state/web-migration.map.jsonl.gz"
+    rows = [json.loads(line) for line in
+            gzip.decompress(amap.read_bytes()).decode("utf-8").splitlines() if line.strip()]
+    assert rows and all(r.get("step") == "plan" for r in rows), rows
+    assert all(r.get("content_sha256") == "pending" for r in rows), rows
+
+
+@test
 def test_web_304_requires_matching_header_on_disk(tmp: Path):
     """SEC-06 / QA-04 (§3.4, §3.7, AC-5): 304 только при совпадении фактической шапки.
 

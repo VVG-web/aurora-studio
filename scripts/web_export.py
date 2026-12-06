@@ -6600,23 +6600,65 @@ def _seal_flat_tree(out: str) -> None:
         os.replace(src, dst)
 
 
-def _restore_flat_tree(out: str) -> None:
+def _restore_flat_tree(out: str) -> str:
+    """Вернуть всё, что `.pre-tree` укрыл при переносе, и убрать его (B-2.4).
+
+    Корневой `_files` после возврата вложений уже существует, поэтому прежний код
+    оставлял `.pre-tree/_files` и неиспользованные старые вложения навсегда. Здесь
+    содержимое сливается по именам: совпавшие байты — дубль, разные — FOREIGN.
+    """
     pre = _real_under(out, PRE_TREE)
     if not pre:
         raise OSError(f"unsafe-path: {PRE_TREE} — ссылка вне зеркала")
     if not os.path.isdir(pre):
-        return
+        return ""
     for name in ("update_log.md", ASSET_DIR):
         src = os.path.join(pre, name)
-        dst = os.path.join(out, name)
-        if os.path.islink(src) or os.path.islink(dst):
+        if not os.path.lexists(src):
+            continue
+        if os.path.islink(src):
             raise OSError(f"unsafe-path: {PRE_TREE}/{name} — ссылка")
-        if os.path.exists(src) and not os.path.exists(dst):
+        dst = os.path.join(out, name)
+        if os.path.islink(dst):
+            raise OSError(f"unsafe-path: {name} — ссылка")
+        if name == ASSET_DIR and os.path.isdir(src):
+            os.makedirs(dst, exist_ok=True)
+            if not _real_under(out, ASSET_DIR):
+                raise OSError(f"unsafe-path: {ASSET_DIR}")
+            for child in sorted(os.listdir(src)):
+                s = os.path.join(src, child)
+                d = os.path.join(dst, child)
+                if os.path.islink(s):
+                    raise OSError(f"unsafe-path: {PRE_TREE}/{ASSET_DIR}/{child}")
+                if os.path.lexists(d):
+                    if (os.path.isfile(s) and os.path.isfile(d)
+                            and _same_bytes(s, d)):
+                        os.remove(s)
+                        continue
+                    return f"FOREIGN: {ASSET_DIR}/{child}"
+                os.replace(s, d)
+            try:
+                os.rmdir(src)
+            except OSError:
+                return f"FOREIGN: {PRE_TREE}/{ASSET_DIR}"
+        elif os.path.lexists(dst):
+            if os.path.isfile(src) and os.path.isfile(dst) and _same_bytes(src, dst):
+                os.remove(src)
+            else:
+                return f"FOREIGN: {name}"
+        else:
             os.replace(src, dst)
+    try:
+        os.rmdir(os.path.join(pre, "pages"))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return f"FOREIGN: {PRE_TREE}/pages"
     try:
         os.rmdir(pre)
     except OSError:
-        pass
+        return f"FOREIGN: {PRE_TREE}"
+    return ""
 
 
 def _same_bytes(left: str, right: str) -> bool:
@@ -6633,6 +6675,74 @@ def _same_bytes(left: str, right: str) -> bool:
                     return True
     except OSError:
         return False
+
+
+def _rollback_begin(out: str, r: dict) -> int:
+    """Откатить запись `begin`: убрать частичную страницу, вернуть исходник (B-2.2)."""
+    page_rel = r["to"]
+    old_rel = r["from"]
+    pid = r.get("id") or ""
+    page_lex = os.path.abspath(os.path.join(out, page_rel))
+    page_dir = os.path.dirname(page_lex)
+    if os.path.islink(page_lex) or os.path.islink(page_dir):
+        print(f"✗ {page_rel}: путь занят ссылкой — откат остановлен")
+        return 1
+    files_dir = os.path.join(page_dir, ASSET_DIR)
+    if os.path.lexists(page_lex):
+        page = _plain_inside(out, page_rel)
+        if not page:
+            print(f"✗ {page_rel}: страница не обычный файл — откат остановлен")
+            return 1
+        head, _state = file_head(page)
+        if head_scalar(head or "", "id") != pid:
+            print(f"✗ {page_rel}: FOREIGN — откат остановлен")
+            return 1
+        foreign = set(os.listdir(page_dir)) - {"index.md", ASSET_DIR}
+        if foreign:
+            print(f"✗ {page_rel}: новые файлы {sorted(foreign)} — откат остановлен")
+            return 1
+        if os.path.isdir(files_dir):
+            extra = set(os.listdir(files_dir)) - {"manifest.json"}
+            if extra:
+                print(f"✗ {page_rel}: FOREIGN {sorted(extra)} — откат остановлен")
+                return 1
+    elif os.path.lexists(page_dir) and not os.path.isdir(page_dir):
+        print(f"✗ {page_rel}: путь занят — откат остановлен")
+        return 1
+    old_lex = os.path.abspath(os.path.join(out, old_rel))
+    if os.path.islink(old_lex):
+        print(f"✗ {old_rel}: путь занят ссылкой — откат остановлен")
+        return 1
+    backup_rel = r.get("backup") or ""
+    backup = _plain_inside(out, backup_rel) if backup_rel else ""
+    try:
+        if not os.path.lexists(old_lex):
+            if backup and os.path.isfile(backup):
+                os.makedirs(os.path.dirname(old_lex), exist_ok=True)
+                os.replace(backup, old_lex)
+            else:
+                print(f"✗ {old_rel}: исходник и резерв отсутствуют — откат остановлен")
+                return 1
+        for path in (os.path.join(files_dir, "manifest.json"), page_lex):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+        for d in (files_dir, page_dir):
+            try:
+                os.rmdir(d)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                print(f"✗ {page_rel}: каталог не пуст — откат остановлен")
+                return 1
+        if backup and os.path.isfile(backup):
+            os.remove(backup)
+        _journal({"step": "rollback-begin", "from": page_rel, "to": old_rel})
+    except OSError as exc:
+        print(f"✗ {page_rel}: {exc}")
+        return 1
+    return 0
 
 
 def _rss_kb() -> int:
@@ -6669,7 +6779,8 @@ def _migrate_layout_locked(a, out) -> int:
               f"журнал: {MIGRATION_JOURNAL}, карта: {MIGRATION_MAP}")
         try:
             _write_migration_map([{"step": "plan", "from": p["from"],
-                                   "to": f"{p['slug']}/index.md", "id": p["id"]}
+                                   "to": f"{p['slug']}/index.md", "id": p["id"],
+                                   "content_sha256": "pending"}
                                   for p in plan])
         except OSError as exc:
             print(f"web_export: {exc}")
@@ -6691,6 +6802,20 @@ def _migrate_layout_locked(a, out) -> int:
             if ((os.path.lexists(page_full) or os.path.lexists(os.path.join(out, page_dir)))
                     and not _migration_claims_page(out, page_rel, p["id"])):
                 print(f"✗ {page_rel}: путь занят — перенос остановлен")
+                return 2
+            # Запись `begin` до первой записи в дерево: падение между копией страницы и
+            # `apply` иначе оставляло `slug/index.md`, которого карта не знает (B-2.2).
+            backup_rel = f"{PRE_TREE}/pages/{src_rel}"
+            backup = real_inside(out, backup_rel)
+            if not backup:
+                print(f"✗ unsafe-path: {backup_rel}")
+                return 2
+            try:
+                _append_migration_map({"step": "begin", "from": p["from"],
+                                       "to": page_rel, "id": p["id"],
+                                       "backup": backup_rel})
+            except OSError as exc:
+                print(f"✗ состояние переноса не записано: {exc}")
                 return 2
             scan = _legacy_body_scan(src)
             if scan is None:
@@ -6719,13 +6844,8 @@ def _migrate_layout_locked(a, out) -> int:
                    "feed": p["feed"], "query_sha256": p["q"],
                    "content_sha256": "0" * 64, "dir": page_dir}
             header = page_header(rec) + f"# {_one_line(rec['title'])}\n\n"
-            # Исходная плоская страница нужна откату байт-в-байт: перенесённая
-            # страница уже имеет id и не считается старым layout.
-            backup_rel = f"{PRE_TREE}/pages/{src_rel}"
-            backup = real_inside(out, backup_rel)
-            if not backup:
-                print(f"✗ unsafe-path: {backup_rel}")
-                return 2
+            # Исходная плоская страница нужна откату: перенесённая страница уже имеет id
+            # и не считается старым layout.
             try:
                 _copy_redacted_file(src, backup)
                 os.makedirs(os.path.dirname(page_full), exist_ok=True)
@@ -6786,13 +6906,21 @@ def _rollback_layout(a) -> int:
                 if not line.strip():
                     continue
                 row = json.loads(line)
-                if row.get("step") == "apply":
+                if row.get("step") in ("apply", "begin"):
                     records.append(row)
     except (OSError, ValueError) as e:
         print(f"web_export: карта не читается: {e}")
         return 2
     moved = 0
+    applied = {r["to"] for r in records if r.get("step") == "apply"}
     for r in reversed(records):
+        if r.get("step") == "begin":
+            if r["to"] in applied:
+                continue
+            rc = _rollback_begin(a.out, r)
+            if rc:
+                return rc
+            continue
         page_rel = r["to"]
         old_rel = r["from"]
         page = real_inside(a.out, page_rel)
@@ -6870,11 +6998,14 @@ def _rollback_layout(a) -> int:
         except OSError as e:
             print(f"✗ {r['to']}: {e}")
             return 1
-    _restore_flat_tree(a.out)
     try:
-        os.rmdir(os.path.join(a.out, PRE_TREE, "pages"))
-    except OSError:
-        pass
+        err = _restore_flat_tree(a.out)
+    except OSError as exc:
+        print(f"✗ {exc} — откат остановлен")
+        return 1
+    if err:
+        print(f"✗ {err} — откат остановлен")
+        return 1
     print(f"✅ откат: возвращено файлов {moved}")
     return 0
 
