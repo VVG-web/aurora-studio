@@ -8492,7 +8492,14 @@ function webGlobalsRow(globals, opts = {}){
    Отдельная вкладка появилась не ради порядка. Одна форма держала и общее, и частное:
    человек правил поле, оно ложилось то в кит, то в проект — в зависимости от того, был
    ли выбран проект, — и вопрос «почему на другом проекте не изменилось» повторялся. */
+let PROJECT_GEN = 0;              // поколение отрисовки «Настроек проекта»: поздний ответ старого поколения отбрасывается
 async function renderProject(){
+  // Поколение отрисовки настроек проекта: каждый ответ формы, конфига и модулей
+  // проверяет его перед тем, как что-то дорисовать. Переключение проекта A→B или
+  // повторный вызов во время медленных запросов делает прежний ответ поздним: он
+  // отбрасывается, а не смешивается с текущим проектом — в DOM не остаётся ни корней,
+  // ни находок, ни заголовков прежнего проекта (RFC 0020 §4.1 «Актуальность»).
+  const gen = ++PROJECT_GEN;
   const box = $("#projectBody"); box.innerHTML = "";
   DIRTY.clear();
   if (!S.project){
@@ -8501,8 +8508,10 @@ async function renderProject(){
   }
 
   // 2. настройка проекта формой — те же вопросы, что задаёт setup в терминале
+  const asked = S.project.path;      // проект этого кадра: переключение A→B делает поздние ответы A чужими
   const formBox = sgroup(box, "project:form", t("proj.title", {project: S.project.name}));
-  const cfgRaw = await api("/api/config?project=" + encodeURIComponent(S.project.path));
+  const cfgRaw = await api("/api/config?project=" + encodeURIComponent(asked));
+  if (gen !== PROJECT_GEN) return;   // пока шёл запрос, выбрали другой проект или перерисовали: форма A не рисуется
   // Скаляры конфига приходят с сервера уже разобранными движком: своей копии правила
   // у панели нет — иначе формы записи YAML («JQL с датой в кавычках») читались бы в
   // форме и в синках по-разному.
@@ -8653,11 +8662,15 @@ async function renderProject(){
   const pathBox = el("div", {});
   const drawPaths = () => { rootNotes.forEach(n => n.fill()); webNotes.forEach(n => n.fill()); pathBoxFill(pathBox); };
   let pathSeq = 0;              // номер запроса: ответ записи свежее запроса, ушедшего раньше него
-  const showPaths = d => { pathSeq++; pathsSet(d); drawPaths(); };
-  const asked = S.project.path, mine = ++pathSeq;
+  const showPaths = d => {
+    if (gen !== PROJECT_GEN) return;      // ответ записи пришёл после смены проекта: находки прежнего проекта не показываем
+    pathSeq++; pathsSet(d); drawPaths();
+  };
+  const mine = ++pathSeq;
   api("/api/paths?project=" + encodeURIComponent(asked), {quiet:true}).then(d => {
     // ответ позднее ухода со страницы, смены проекта или более свежего ответа записи не рисуется
-    if (d && Array.isArray(d.findings) && pathBox.isConnected && S.project && S.project.path === asked && mine === pathSeq) {
+    if (d && Array.isArray(d.findings) && pathBox.isConnected && gen === PROJECT_GEN
+        && S.project && S.project.path === asked && mine === pathSeq) {
       pathsSet(d); drawPaths();
     }
   }).catch(() => {});
@@ -8711,7 +8724,8 @@ async function renderProject(){
         if (unresolved.length){
           e.target.textContent = t("proj.resolving");
           const res = await api("/api/confluence/resolve",{method:"POST",
-            body:JSON.stringify({project:S.project.path, refs: unresolved.map(r=>r.page_id)})});
+            body:JSON.stringify({project:asked, refs: unresolved.map(r=>r.page_id)})});
+          if (gen !== PROJECT_GEN) return;   // пока resolv отвечал, проект сменился: находки A не применяем
           (res.refs||[]).forEach(item=>{
             const row = A.sync_roots.find(r=>r.page_id === item.raw);
             if (!row) return;
@@ -8754,13 +8768,16 @@ async function renderProject(){
         }
         // Старый web-конфиг без правок не переписывается: панель не шлёт ни список,
         // ни опции, и YAML остаётся прежнего образца до первого изменения полей.
-        const payload = {project: S.project.path, ...rest};
+        // Сохранение — РОВНО ОДИН POST всей формы, включая невидимые строки списка:
+        // дробление на запросы-порции или запрос на строку запрещено (§3.1 RFC 0020).
+        const payload = {project: asked, ...rest};
         if (sendWeb)
           Object.assign(payload, webSetupPayload(web_pages, web_globals, {schema: true}));
         const r = await api("/api/setup",{method:"POST",
           body:JSON.stringify(confAttachmentsDrop(payload,
                                                   shownPolicy || (shownPolicy = confAttachmentsRead(get))))});
         e.target.disabled = false;
+        if (gen !== PROJECT_GEN) return;   // проект сменился, пока шла запись: результат A в экран B не рисуем
         if (r.ok){
           shownPolicy = {conf_attachments: A.conf_attachments, conf_attachment_max_mb: A.conf_attachment_max_mb};
           showPaths(r.path_findings);
@@ -8768,7 +8785,7 @@ async function renderProject(){
                 PATHS.lines ? "warn" : "ok");
           setDirty("form", t("dirty.form"), false);
           S.state = await api("/api/state");
-          S.project = S.state.projects.find(p=>p.path===S.project.path) || S.project;
+          S.project = S.state.projects.find(p=>p.path===asked) || S.project;
           renderOverview(); renderProjectAfterSave();
         }
       }),
@@ -8795,16 +8812,18 @@ async function renderProject(){
     saveButton("tokens", t("dirty.tokens"), t("tokens.save"), async ()=>{
       if (!Object.values(tk).some(v=>(v||"").trim())) return toast(t("tokens.nothing"), "warn");
       const r = await api("/api/tokens",{method:"POST",
-        body:JSON.stringify({project:S.project.path, ...tk})});
+        body:JSON.stringify({project:asked, ...tk})});
+      if (gen !== PROJECT_GEN) return;   // проект сменился, пока шли токены: результат A в экран B не рисуем
       if (r.ok){ toast(t("tokens.saved")); setDirty("tokens", t("dirty.tokens"), false);
         S.state = await api("/api/state");
-        S.project = S.state.projects.find(p=>p.path===S.project.path) || S.project;
+        S.project = S.state.projects.find(p=>p.path===asked) || S.project;
         renderProjectAfterSave(); }
     })));
 
   // 4. конфиг как текст — для того, чего нет в форме
   const yamlBox = sgroup(box, "project:yaml", t("yaml.title"));
-  const cfg = await api("/api/config?project=" + encodeURIComponent(S.project.path));
+  const cfg = await api("/api/config?project=" + encodeURIComponent(asked));
+  if (gen !== PROJECT_GEN) return;   // поздний ответ прежнего проекта: текст конфига A в редактор B не вписываем
   const ta = watch(el("textarea",{class:"mono",spellcheck:"false",
     style:"width:100%;min-height:340px;background:var(--console-bg);color:var(--console-ink);"+
           "border:1px solid var(--border);"+
@@ -8817,13 +8836,14 @@ async function renderProject(){
     el("div",{class:"row",style:"margin-top:12px"},
       saveButton("yaml", t("dirty.yaml"), t("yaml.save"), async ()=>{
         const r = await api("/api/config",{method:"POST",
-          body:JSON.stringify({project:S.project.path, text: ta.value})});
+          body:JSON.stringify({project:asked, text: ta.value})});
+        if (gen !== PROJECT_GEN) return;   // проект сменился, пока шла запись текста: результат A в экран B не рисуем
         if (r.ok){ showPaths(r.path_findings);
           toast((r.unchanged ? t("yaml.unchanged") : t("yaml.saved", {backup: r.backup}))
                 + (PATHS.lines ? " · " + t("pathlen.toast", {n: PATHS.lines}) : ""), PATHS.lines ? "warn" : "ok");
           setDirty("yaml", t("dirty.yaml"), false);
           S.state = await api("/api/state");
-          S.project = S.state.projects.find(p=>p.path===S.project.path) || S.project;
+          S.project = S.state.projects.find(p=>p.path===asked) || S.project;
           renderOverview(); }
       }),
       el("button",{class:"btn sm",onclick:()=>{ if (confirmLeave()) renderProject(); }},
@@ -8831,9 +8851,11 @@ async function renderProject(){
       el("span",{class:"muted",style:"font-size:12px"}, t("yaml.note")))));
 
   await renderModelsCard(box, "project");
+  if (gen !== PROJECT_GEN) return;   // пока рисовались карточки, сменили проект: хвост отрисовки A не дорисовываем
   renderGitCard(box);
   renderPanelCard(box);
   await renderKinds(box);
+  if (gen !== PROJECT_GEN) return;
   try { await renderConnectorRoles(box); }
   catch (e){ showFault(t("modules.refresh_failed", {id: "connectors", why: e.message})); }
   try { await renderSourceAccess(box); }
