@@ -165,3 +165,71 @@ def test_limit_admits_absolutes_not_extended_by_config(tmp: Path):
     b = W.Budget({"max_pages": 10 ** 9}, {"max_pages": 10 ** 9})
     b.pages = W.ABS_PAGES
     assert _stop(lambda: b.page()) == "abs-pages"
+
+
+@test
+def test_limit_admits_zero_source_keeps_run_remainder(tmp: Path):
+    """`0` у источника оставляет остаток run: обратная половина той же границы.
+
+    §4.3: «`0` у источника оставляет остаток run». Проверка выше закрепляла
+    только обратное (нулевой run не снимает предел источника); здесь ноль у
+    источника обязан снять только свою границу, а run-предел обязан остаться
+    и остаться причиной Stop на всех четырёх ресурсах.
+    """
+    W = _w()
+    b = W.Budget({"max_pages": 2}, {"max_pages": 0})
+    assert _stop(lambda: b.page()) is None
+    assert _stop(lambda: b.page()) is None
+    assert _stop(lambda: b.page()) == "run-pages", "нулевой источник снял предел run"
+    assert b.first_stop == "run-pages"
+    # вложения: та же половина границы
+    b = W.Budget({"max_assets": 2}, {"max_assets": 0})
+    assert _stop(lambda: b.asset()) is None
+    assert _stop(lambda: b.asset()) is None
+    assert _stop(lambda: b.asset()) == "run-assets", "нулевой источник снял run-квоту вложений"
+    # байты: нулевой источник не снимает run-квоту и не трогает абсолют
+    b = W.Budget({"max_total_mb": 1}, {"max_total_mb": 0})
+    room = b.byte_room()
+    assert room == (1024 ** 2, "run-bytes"), f"нулевой источник сдвинул границу байтов: {room}"
+    # срок: нулевой источник не образует срока, run-срок остаётся
+    orig = W._now
+    try:
+        W._now = lambda: 299.9
+        b = W.Budget({"max_minutes": 5}, {"max_minutes": 0}, start=0.0)
+        assert _stop(b.time_check) is None, "run-срок закрылся раньше D"
+        W._now = lambda: 300.0
+        b = W.Budget({"max_minutes": 5}, {"max_minutes": 0}, start=0.0)
+        assert _stop(b.time_check) == "run-time", "нулевой источник снял run-срок"
+    finally:
+        W._now = orig
+
+
+@test
+def test_limit_admits_smaller_positive_level_wins(tmp: Path):
+    """Меньшая положительная граница побеждает на каждом уровне, причина с него.
+
+    §4.3: `limit_admits` применяет меньшую положительную настроенную границу,
+    а исходная причина берётся с реально исчерпанного уровня. Проверки выше
+    держали уровни равными или нулём; здесь источник меньше run и наоборот —
+    на страницах и байтах (для срока и запросов перестановка уже закреплена).
+    """
+    W = _w()
+    # источник меньше: Stop на границе источника, а не run
+    b = W.Budget({"max_pages": 5}, {"max_pages": 2})
+    assert _stop(lambda: b.page()) is None
+    assert _stop(lambda: b.page()) is None
+    assert _stop(lambda: b.page()) == "source-pages", "меньший предел источника не победил"
+    assert b.first_stop == "source-pages"
+    # run меньше: та же перестановка даёт границу run
+    b = W.Budget({"max_pages": 2}, {"max_pages": 5})
+    assert _stop(lambda: b.page()) is None
+    assert _stop(lambda: b.page()) is None
+    assert _stop(lambda: b.page()) == "run-pages", "меньший предел run не победил"
+    # байты: меньший остаток источника обязан выиграть и назвать свой уровень
+    b = W.Budget({"max_total_mb": 5}, {"max_total_mb": 2})
+    room = b.byte_room()
+    assert room == (2 * 1024 ** 2, "source-bytes"), f"меньшая граница байтов не победила: {room}"
+    # перестановка: меньший остаток run
+    b = W.Budget({"max_total_mb": 2}, {"max_total_mb": 5})
+    room = b.byte_room()
+    assert room == (2 * 1024 ** 2, "run-bytes"), f"меньшая граница run не победила: {room}"
