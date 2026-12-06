@@ -1576,6 +1576,34 @@ def test_web_query_secret_never_reaches_the_mirror(tmp: Path):
 
 
 @test
+def test_web_query_secret_uppercase_and_protocol_relative(tmp: Path):
+    """SEC-03 / N5 / N7 (§3.4, AC-14): query не остаётся в верхнем регистре и `//`-форме.
+
+    `redact_markdown` искал голые адреса только как `https?://` в нижнем регистре.
+    `HTTPS://host/x?token=…`, `<HTTPS://…>` и protocol-relative `//host/x?token=…` в
+    тексте не совпадали с регуляркой и оставались в `index.md`, а файл уходит в git.
+    """
+    W = _w()
+    secret = secrets.token_hex(16)
+    text = (f"Текст HTTPS://site.example/a?access_token={secret} и "
+            f"<HTTPS://site.example/b?jwt={secret}> и "
+            f"//site.example/c?token={secret} и "
+            f"[x](//site.example/d?token={secret}) и "
+            f"[y](HTTPS://site.example/e?token={secret}).")
+    red = W.redact_markdown(text)
+    assert secret not in red, red
+    assert "?" not in red, red
+
+    # Полный прогон: те же формы приходят текстом страницы, а не HTML-атрибутом.
+    route = _html("Главная", f"<p>Текст страницы достаточно длинный. {text}</p>")
+    rc, out, report = _run(tmp, _cfg(0, 0), {"https://site.example/": route})
+    assert rc == 0, report
+    page = (out / "site.example" / "index.md").read_text(encoding="utf-8")
+    assert secret not in page, page
+    assert secret not in report, "секрет в отчёте"
+
+
+@test
 def test_web_width_per_level(tmp: Path):
     """AC-2: ширина 0/1/3 и 404 не занимает место успешно записанной страницы."""
     routes = {"https://site.example/": _page_links("/bad", "/ok1", "/ok2", "/ok3")}

@@ -5195,7 +5195,7 @@ def redact_markdown(md: str) -> str:
     """
     def repl(m):
         target = m.group(2).strip()
-        if target.startswith(("http://", "https://")):
+        if target.lower().startswith(("http://", "https://")):
             red = redact_url(target)
             return f"{m.group(1)}({red})" if red else m.group(0)
         return f"{m.group(1)}({_strip_query(target)})"
@@ -5208,8 +5208,11 @@ def redact_markdown(md: str) -> str:
         return red if red else _strip_query(url)
 
     # Голые адреса и автоссылки: markdownify оставляет их текстом, и `?jwt=…`
-    # доезжал до git, не будучи ничем оформлен.
-    return re.sub(r"(?<![\w/)])(?:https?://|<https?://)[^\s<>\])\"']+", repl_bare, md)
+    # доезжал до git, не будучи ничем оформлен. Схема бывает в верхнем регистре
+    # (`HTTPS://`), а protocol-relative `//host/path?token=…` — не адрес для
+    # `urlsplit` без схемы; query снимается с обеих форм (SEC-03, N5).
+    return re.sub(r"(?i)(?<![\w/)])(?:https?://|<https?://|<//|//)[^\s<>\])\"']+",
+                  repl_bare, md)
 
 
 SUPERSEDED: list = []          # (старая расшифровка, новая) — для вывода после подъёма
