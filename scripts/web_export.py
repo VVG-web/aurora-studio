@@ -3008,6 +3008,22 @@ def content_hash(body: str, assets: dict) -> str:
     return h.hexdigest()
 
 
+def _disk_page_body(text: str):
+    """Тело записанной страницы для пересчёта `content_sha256` (без шапки и блока вложений)."""
+    rest = body_of(text).lstrip("\n")
+    if not rest.startswith("# "):
+        return None
+    cut = rest.find("\n\n")
+    if cut < 0:
+        return None
+    body = rest[cut + 2:]
+    if "\n\n## Вложения" in body:
+        body = body.split("\n\n## Вложения", 1)[0]
+    if body.endswith("\n"):
+        body = body[:-1]
+    return body
+
+
 def load_manifest(root: str, page_dir: str) -> dict:
     rel = f"{page_dir}/{ASSET_DIR}/manifest.json" if page_dir else f"{ASSET_DIR}/manifest.json"
     full = real_inside(root, rel)
@@ -3724,15 +3740,23 @@ class TreeRun:
         Поэтому 304 разрешён только против того, что реально лежит в зеркале.
         """
         rel = known.get("rel") or known.get("path") or ""
-        full = real_inside(self.mirror.out, rel) if rel else ""
+        full = _plain_inside(self.mirror.out, rel) if rel else ""
         if not full or not os.path.isfile(full):
+            return False
+        text = _read_plain(self.mirror.out, rel)
+        if text is None:
             return False
         head, state = file_head(full)
         if not head or state not in ("ok", "none"):
             return False
+        requested = known.get("requested_url") or ""
+        if requested == (known.get("url") or ""):
+            requested = ""          # `page_header` пишет поле только при отличии от `url`
         want = {
             "id": known.get("id", ""),
             "title": known.get("title") or "",
+            "url": known.get("url", ""),
+            "requested_url": requested,
             "trusted": "true" if known.get("trusted") else "false",
             "parent_id": known.get("parent_id") or "",
             "seed": redact_url(known.get("seed") or ""),
@@ -3745,14 +3769,35 @@ class TreeRun:
                 return False
         if (head_scalar(head, "feed") == "true") != bool(known.get("feed")):
             return False
-        for key, expected in (("query_sha256", query_sha256(url, self.key)),
-                              ("seed_query_sha256", query_sha256(known.get("seed") or "", self.key))):
-            on_disk = head_scalar(head, key)
-            if on_disk is not None and on_disk != (expected or ""):
+        for key in ("query_sha256", "requested_query_sha256", "seed_query_sha256"):
+            if (head_scalar(head, key) or "") != (known.get(key) or ""):
                 return False
-        return self._disk_assets_ok(known)
+        manifest, ok = self._disk_manifest(known)
+        if not ok:
+            return False
+        body = _disk_page_body(text)
+        if body is None:
+            return False
+        assets = manifest.get("assets") or {}
+        if (content_hash(body, assets) != want["content_sha256"]
+                and content_hash(body + "\n", assets) != want["content_sha256"]):
+            return False
+        return self._disk_assets_ok(known, manifest)
 
-    def _disk_assets_ok(self, known) -> bool:
+    def _disk_manifest(self, known) -> tuple:
+        """Манифест страницы — обычный файл внутри зеркала: (манифест, доказан ли)."""
+        rel = known.get("rel") or known.get("path") or ""
+        page_dir = os.path.dirname(rel)
+        man_rel = (f"{page_dir}/{ASSET_DIR}/manifest.json" if page_dir
+                   else f"{ASSET_DIR}/manifest.json")
+        lexical = os.path.join(self.mirror.out, man_rel)
+        if not os.path.lexists(lexical):
+            return {"assets": {}}, not known.get("assets")
+        if not _plain_inside(self.mirror.out, man_rel):
+            return {"assets": {}}, False
+        return load_manifest(self.mirror.out, page_dir), True
+
+    def _disk_assets_ok(self, known, man) -> bool:
         """Манифест страницы и сами вложения на месте и совпадают с кэшем прогона."""
         rel = known.get("rel") or known.get("path") or ""
         page_dir = os.path.dirname(rel)
@@ -3762,15 +3807,25 @@ class TreeRun:
                 return os.path.isfile(os.path.join(self.mirror.out, page_dir,
                                                    ASSET_DIR, "manifest.json"))
             return True
-        man = load_manifest(self.mirror.out, page_dir)
         assets = man.get("assets") or {}
         if sorted(assets) != sorted(names):
             return False
+        meta = known.get("asset_meta")
+        if not isinstance(meta, dict) or set(meta) != set(assets):
+            return False
         root = self.mirror.out
         for name, ent in assets.items():
+            if not isinstance(ent, dict) or meta.get(name) != ent:
+                return False
             shared = bool((ent or {}).get("shared")) or (ent or {}).get("stored") == "shared"
             folder = "" if shared else page_dir
-            if not _plain_inside(root, f"{folder}/{ASSET_DIR}/{name}"):
+            path = _plain_inside(root, f"{folder}/{ASSET_DIR}/{name}")
+            if not path:
+                return False
+            try:
+                if os.path.getsize(path) != ent.get("bytes"):
+                    return False
+            except OSError:
                 return False
         return True
 
@@ -3904,6 +3959,10 @@ class TreeRun:
         else:
             self.cache["pages"][key_url] = {
                 "id": rec["id"], "path": idx_rel, "rel": idx_rel, "title": rec["title"],
+                "url": rec["url"], "requested_url": rec.get("requested_url") or "",
+                "query_sha256": rec.get("query_sha256") or "",
+                "requested_query_sha256": rec.get("requested_query_sha256") or "",
+                "seed_query_sha256": rec.get("seed_query_sha256") or "",
                 "trusted": rec["trusted"], "feed": rec["feed"],
                 "parent_id": rec["parent_id"], "depth": rec["depth"],
                 "seed": entry["url"], "etag": rec.get("_etag") or "",
@@ -3911,6 +3970,7 @@ class TreeRun:
                 "links": (rec.get("_links") or [])[:CACHE_LINKS_MAX],
                 "links_truncated": len(rec.get("_links") or []) > CACHE_LINKS_MAX,
                 "assets": sorted(saved_entries),
+                "asset_meta": {name: dict(ent) for name, ent in saved_entries.items()},
                 "content_sha256": rec["content_sha256"], "conv": CONVERTER,
                 "at": utc_today(), "id_scheme": "1", "status": "complete"}
         return True
@@ -4106,6 +4166,14 @@ class TreeRun:
         stage = rec["_stage"]
         src = stage.target(f"{old_dir}/{ASSET_DIR}/{name}".lstrip("/"))
         if not os.path.isfile(src):
+            return None
+        # Манифест называет размер; усечённый файл тому не соответствует. Повторно
+        # использовать его нельзя — иначе 304-отказ ведёт к полному GET, а вложение
+        # остаётся битым (SEC-06/QA B-1).
+        try:
+            if os.path.getsize(src) != old_ent.get("bytes"):
+                return None
+        except OSError:
             return None
         rel, dst = self._asset_target(rec, name)
         previous = rec["_previous"].get(name, {})

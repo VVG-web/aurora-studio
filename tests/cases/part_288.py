@@ -5246,6 +5246,44 @@ def test_web_304_requires_matching_header_on_disk(tmp: Path):
     assert rc == 0 and "не менялась" in text, text
     assert index.stat().st_mtime_ns == mtime, "304 переписал файл"
 
+    # Тело подменено, шапка и content_sha256 оставлены прежними: 304 не доказан.
+    forged = original.replace("Текст страницы достаточно длинный.", "ПОДМЕНЁННОЕ-ТЕЛО-304")
+    assert forged != original
+    index.write_text(forged, encoding="utf-8")
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0, text
+    assert "не менялась" not in text, "304 принял подменённое тело"
+    assert "ПОДМЕНЁННОЕ-ТЕЛО-304" not in index.read_text(encoding="utf-8"), "тело не восстановлено"
+
+    # `url` в шапке подменён: адрес страницы входит в доказательство 304.
+    forged = original.replace("url: https://site.example/", "url: https://other.example/", 1)
+    assert forged != original
+    index.write_text(forged, encoding="utf-8")
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0, text
+    assert "не менялась" not in text, "304 принял подменённый url"
+    assert "url: https://site.example/" in index.read_text(encoding="utf-8"), "url не восстановлен"
+
+    # Поле манифеста вложения подменено: сверяются все поля, а не только имена.
+    man_path = out / "site.example" / "_files" / "manifest.json"
+    man = json.loads(man_path.read_text(encoding="utf-8"))
+    name = next(iter(man["assets"]))
+    man["assets"][name]["url"] = "https://other.example/doc.pdf"
+    man_path.write_text(json.dumps(man), encoding="utf-8")
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0, text
+    assert "не менялась" not in text, "304 принял подменённый манифест"
+    man = json.loads(man_path.read_text(encoding="utf-8"))
+    assert man["assets"][name]["url"] == "https://site.example/doc.pdf", man
+
+    # Вложение усечено: размер на диске расходится с манифестом.
+    asset = out / "site.example" / "_files" / name
+    asset.write_bytes(b"")
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0, text
+    assert "не менялась" not in text, "304 принял усечённое вложение"
+    assert asset.stat().st_size > 0, "вложение не восстановлено"
+
     for field, forged in (("trusted: true", "trusted: false"),
                           ('title: "Главная"', 'title: "Подделка"')):
         tampered = original.replace(field, forged, 1)
