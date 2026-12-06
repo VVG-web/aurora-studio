@@ -1593,6 +1593,25 @@ def _win_mutation():
         raise WinFSError(errno.ENOENT, str(exc)) from exc
 
 
+def _publication_target(out: str) -> str:
+    """Каталог публикации без ссылки в корне рабочего каталога.
+
+    На macOS `/tmp` и `/var` сами являются ссылками, а `getcwd()` отдаёт уже
+    физический путь. Если `--out` задан через такой псевдоним, оставлять его
+    лексическим нельзя: обход родителей отвергнет корень. Разрешаем realpath
+    только когда он остаётся внутри физического cwd; ссылку, уводящую из
+    проекта, по-прежнему не принимаем.
+    """
+    absolute = os.path.abspath(out)
+    real = os.path.realpath(absolute)
+    cwd = os.path.realpath(os.getcwd())
+    try:
+        inside = os.path.commonpath([real, cwd]) == cwd
+    except ValueError:
+        inside = False
+    return real if inside else absolute
+
+
 class _PublicationArea:
     """Read-only допуск и повторная проверка закреплённых родителей перед rename."""
 
@@ -1602,7 +1621,7 @@ class _PublicationArea:
         self.win = _windows_publication_api()
         if not self.win and (not self._dir_fd_supported or not hasattr(os, "O_NOFOLLOW")):
             raise _UnsafePublicationPath("платформа не подтверждает мутации через закреплённые каталоги")
-        self.out = os.path.realpath(out) if _VERIFY else os.path.abspath(out)
+        self.out = os.path.realpath(out) if _VERIFY else _publication_target(out)
         state = os.path.join(os.path.dirname(self.out), STATE_DIR) if _VERIFY else STATE_DIR
         self.base = os.path.abspath(os.path.join(state, "web-stage"))
         self.prune_receipts = os.path.abspath(os.path.join(state, 'web-preserved'))
