@@ -1767,8 +1767,8 @@
   },
   "scripts/web_export.py:_copy_redacted_file": {
    "kind": "other",
-   "reason": "резерв страницы в .pre-tree/pages без query для отката: источник, не карточка",
-   "calls": 1,
+   "reason": "резерв страницы в .pre-tree/pages: hardlink без query или очищенная копия, не карточка",
+   "calls": 2,
    "git": "shared"
   },
   "scripts/web_export.py:_move_legacy_asset": {
