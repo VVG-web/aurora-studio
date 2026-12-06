@@ -215,3 +215,41 @@ def test_sync_audit_reads_each_web_file_once(tmp: Path):
     assert stats["site"].get("dup_head") == 1, \
         f"подделка в шапке не найдена из одного чтения: {stats.get('site')}"
     assert problems >= 1, "аудит не посчитал подозрительную шапку проблемой"
+
+
+@test
+def test_web_304_is_not_offered_when_the_file_is_gone(tmp: Path):
+    """AC-3: `304` с отсутствующим файлом не означает успех — сервера не о чём спрашивать.
+
+    Страница считается неизменной только если её есть чем спросить (`etag`/`modified`)
+    И файл зеркала лежит на месте. Если файл пропал, а валидатор в кэше остался,
+    допуск условного запроса дал бы «не менялась (304)» по несуществующему зеркалу:
+    страница числилась бы обработанной, а текста в зеркале не было бы.
+    """
+    import datetime
+    import web_export as W
+
+    today = datetime.date.today().isoformat()
+    fresh = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+    stale = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
+    out = tmp / "web"
+    (out / "s").mkdir(parents=True)
+    (out / "s" / "index.md").write_text("---\ntitle: S\n---\n\nтело\n", encoding="utf-8")
+    entry = {"conv": W.CONVERTER, "etag": "v1", "at": fresh,
+             "rel": "s/index.md", "seed": "https://a.test/"}
+    ok = lambda **over: W.cache_usable({**entry, **over}, str(out), False,
+                                        "https://a.test/", False, today)
+    # зеркало на месте и есть валидатор — спросить можно
+    assert ok() is True
+    # файл пропал: условный запрос запрещён, страница пойдёт полной загрузкой
+    assert ok(rel="s/gone.md") is False, "отсутствующий файл не должен пускать в 304"
+    # нечем спросить сервер
+    assert ok(etag="", modified="") is False
+    # запись старше недели: доверять ей нельзя, даже если файл на месте
+    assert ok(at=stale) is False
+    # сменился конвертер, настройка страницы или seed — прежний разбор недействителен
+    assert ok(conv=W.CONVERTER + 1) is False
+    assert W.cache_usable(entry, str(out), False, "https://a.test/other",
+                           False, today) is False, "смена seed не отменила допуск"
+    assert W.cache_usable(entry, str(out), True, "https://a.test/", False, today) is False, \
+        "смена доверия не отменила допуск"
