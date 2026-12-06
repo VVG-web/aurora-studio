@@ -107,11 +107,20 @@ def _run(tmp, cfg, routes, argv=("--apply",)):
             if meta is not None:
                 meta.update(_status="error", _reason="http_404", _http_status=404)
             return b"", "", "HTTP 404"
+        etag = ""
+        if isinstance(route, tuple):
+            route, etag = route
+        if etag and headers and headers.get("If-None-Match") == etag:
+            if meta is not None:
+                meta.update(_status="ok", _http_status=304)
+            return b"", "", W.NOT_MODIFIED
         data = route if isinstance(route, bytes) else route.encode("utf-8")
         if operation is not None:
             operation.count(len(data), *operation.budget.byte_room())
         if meta is not None:
             meta["_bytes"] = len(data)
+            if etag:
+                meta["etag"] = etag
         return data, "utf-8", ""
 
     old_get, old_private, old_cwd, old_argv = W._get, W.ALLOW_PRIVATE, os.getcwd(), sys.argv
@@ -240,6 +249,33 @@ def test_web_cache_trim_is_linear(tmp):
     assert "https://site.example/p0000" not in pages, "не снята самая давняя запись"
 
 
+@test
+def test_web_query_page_hits_its_cache_entry(tmp):
+    """PERF-006: страница с query находит запись кэша по полному URL и отвечает 304.
+
+    Ключ кэша строился из редактированного URL без query, а искался по полному:
+    `?x=1` каждый прогон скачивался телом, и 304 не было.
+    """
+    root = ('<html><head><title>Корень</title></head><body><main><p>Корень</p>'
+            '<a href="/doc?x=1">Документ</a></main></body></html>')
+    v1 = ('<html><head><title>Документ</title></head><body><main>'
+          '<p>Версия 1</p></main></body></html>')
+    routes = {"https://site.example/": (root, "etag-root"),
+              "https://site.example/doc?x=1": (v1, "etag-doc")}
+    rc, out, text = _run(tmp, _cfg(1, 1), routes)
+    assert rc == 0, text
+    cache_path = tmp / "p" / ".aurora" / "cache" / "web_pages.json"
+    cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert "https://site.example/doc?x=1" in cache["pages"], sorted(cache["pages"])
+    doc = next(p for p in (out / "site.example").rglob("index.md")
+               if "Версия 1" in p.read_text(encoding="utf-8"))
+
+    # Сервер отдаёт тот же ETag с другим телом: правильный кэш обязан ответить 304.
+    routes["https://site.example/doc?x=1"] = (v1.replace("Версия 1", "Версия 2"), "etag-doc")
+    rc, out, text = _run(tmp, _cfg(1, 1), routes)
+    assert rc == 0, text
+    assert text.count("не менялась") == 2, text
+    assert "Версия 1" in doc.read_text(encoding="utf-8"), "query-страницу скачали заново"
 
 
 @test
