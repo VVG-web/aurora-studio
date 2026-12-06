@@ -5246,6 +5246,44 @@ def test_web_migrate_rollback_refuses_foreign_root(tmp: Path):
 
 
 @test
+def test_web_migrate_rollback_begin_checks_paths_from_map(tmp: Path):
+    """N4: `begin` из карты не выводит откат за зеркало через `from`/`to`.
+
+    `_rollback_begin` брал путь из карты и писал `old_rel` через `makedirs`/`replace`
+    без `real_inside`. Карта считается недоверенной, как и остальное состояние.
+    """
+    W = _w()
+    proj = tmp / "p"
+    (proj / ".aurora/state").mkdir(parents=True)
+    out = proj / "Sources/Web"
+    (out / ".pre-tree/pages").mkdir(parents=True)
+    (out / ".pre-tree/pages/backup-old.md").write_bytes(b"BACKUP-OLD")
+    (out / ".pre-tree/pages/backup-page.md").write_bytes(b"BACKUP-PAGE")
+    outside_old = proj / "outside-old.md"
+    outside_dir = proj / "outside-victim"
+    outside_dir.mkdir()
+    old_rec = {"step": "begin", "from": "../../outside-old.md",
+               "to": "old/index.md", "id": "legacy:x",
+               "backup": ".pre-tree/pages/backup-old.md"}
+    page_rec = {"step": "begin", "from": "old.md",
+                "to": "../../outside-victim/index.md", "id": "legacy:y",
+                "backup": ".pre-tree/pages/backup-page.md"}
+    old_cwd = os.getcwd()
+    buf = io.StringIO()
+    try:
+        os.chdir(proj)
+        with contextlib.redirect_stdout(buf):
+            rc_old = W._rollback_begin(str(out), old_rec)
+            rc_page = W._rollback_begin(str(out), page_rec)
+    finally:
+        os.chdir(old_cwd)
+    assert rc_old == 1 and rc_page == 1, (rc_old, rc_page, buf.getvalue())
+    assert not outside_old.exists(), "begin.from записал файл вне зеркала"
+    assert outside_dir.is_dir(), "begin.to удалил каталог вне зеркала"
+    assert not (out / "old.md").exists(), "begin.to записал страницу вне зеркала"
+
+
+@test
 def test_web_migrate_rollback_cleans_crash_orphans_and_pre_tree(tmp: Path):
     """QA B-2.2/B-2.4/B-2.5 (AC-11, AC-16): откат убирает сироту, `.pre-tree` и пишет план.
 
