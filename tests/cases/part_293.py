@@ -1,0 +1,167 @@
+"""Проверки движка Aurora, часть 293: матрица `limit_admits` для AC-6 (RFC 0020 §4.3, §6).
+
+Матрица проверяет допуск по факту, а не только причину Stop: на пределе N ресурс
+ещё разрешён, на N+1 новый допуск закрыт, и исходная причина берётся с реально
+исчерпанного уровня. Ноль снимает только свою границу: `0` у прогона не отменяет
+независимый предел источника и не расширяет абсолют; абсолют настройкой не
+расширяется. Шов времени — подмена `web_export._now` в действующем процессе,
+без флага и без изменения транспорта.
+"""
+from __future__ import annotations
+
+import importlib
+import sys
+from pathlib import Path
+
+from harness import SCRIPTS, test  # noqa: F401
+
+
+def _w():
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    return importlib.import_module("web_export")
+
+
+def _stop(fn):
+    """Причина Stop или None, если допуск прошёл."""
+    try:
+        fn()
+        return None
+    except _w().Stop as exc:
+        return str(exc)
+
+
+@test
+def test_limit_admits_pages_boundary_by_fact(tmp: Path):
+    """Pages: предел N допускает ровно N страниц, на N+1 новый допуск закрыт."""
+    W = _w()
+    b = W.Budget({"max_pages": 3}, {"max_pages": 3})
+    for i in range(1, 4):
+        assert _stop(lambda: b.page()) is None, f"страница {i} из 3 отклонена"
+    assert b.pages == 3
+    assert _stop(lambda: b.page()) == "source-pages", "N+1 пущена"
+    assert b.first_stop == "source-pages"
+
+
+@test
+def test_limit_admits_zero_run_keeps_source_limit(tmp: Path):
+    """`0` у прогона снимает только run-предел; остаток источника остаётся."""
+    W = _w()
+    b = W.Budget({"max_pages": 0}, {"max_pages": 2})
+    assert _stop(lambda: b.page()) is None
+    assert _stop(lambda: b.page()) is None
+    assert _stop(lambda: b.page()) == "source-pages", "нулевой run снял предел источника"
+
+
+@test
+def test_limit_admits_first_stop_is_not_replaced(tmp: Path):
+    """Первый Stop один раз и не подменяется более поздними исчерпаниями."""
+    W = _w()
+    b = W.Budget({"max_pages": 1, "max_assets": 1}, {"max_pages": 1, "max_assets": 1})
+    assert _stop(lambda: b.page()) is None, "первая страница из 1 отклонена"
+    assert _stop(lambda: b.page()) == "source-pages", "вторая страница не остановлена"
+    assert b.first_stop == "source-pages", "первая причина не записана"
+    # вложения тоже исчерпаны, но исходная причина обязана остаться прежней
+    assert _stop(lambda: b.asset()) is None, "первое вложение из 1 отклонено"
+    assert _stop(lambda: b.asset()) == "source-pages", "первая причина подменена"
+    assert b.first_stop == "source-pages", "первая причина подменена в счётчике"
+
+
+@test
+def test_limit_admits_assets_boundary(tmp: Path):
+    """Assets: N скачиваний разрешены, попытка N+1 закрыта до нового скачивания."""
+    W = _w()
+    b = W.Budget({"max_assets": 2}, {"max_assets": 2})
+    assert _stop(lambda: b.asset()) is None
+    assert _stop(lambda: b.asset()) is None
+    assert _stop(lambda: b.asset()) == "source-assets"
+    # страницы при этом лимит вложений не запрещает
+    assert _stop(lambda: b.page()) is None
+
+
+@test
+def test_limit_admits_requests_boundary_and_abs_cap(tmp: Path):
+    """Requests: запрет уже при `requests ≥ N`; ноль не снимает hard cap 0019."""
+    W = _w()
+    b = W.Budget({"max_requests": 3}, {})
+    b.requests = 2
+    assert _stop(b.request_check) is None
+    b.requests = 3
+    assert _stop(b.request_check) == "run-requests"
+    # `0` у run: абсолютный cap 1 000 000 остаётся границей
+    b0 = W.Budget({"max_requests": 0}, {})
+    b0.requests = W.ABS_REQUESTS
+    assert _stop(b0.request_check) == "abs-requests", "нуль снял hard cap"
+    # одноимённое поле источника не расширяет run-лимит
+    bs = W.Budget({"max_requests": 5}, {"max_requests": 100})
+    bs.requests = 5
+    assert _stop(bs.request_check) == "run-requests", "источник расширил run"
+
+
+@test
+def test_limit_admits_run_normalization_clamps_requests(tmp: Path):
+    """Нормализация run: 1 000 000 остаётся на границе, 1 000 001 зажимается."""
+    W = _w()
+    cfg = W.web_config("web:\n  schema: 2\n  url: https://a.test/\n  max_requests: 1000001\n")
+    assert cfg["run"]["max_requests"] == W.ABS_REQUESTS
+    cfg0 = W.web_config("web:\n  schema: 2\n  url: https://a.test/\n  max_requests: 0\n")
+    assert cfg0["run"]["max_requests"] == 0, "нуль не прошёл в конфиг как нуль"
+
+
+@test
+def test_limit_admits_bytes_min_of_proven_remainders(tmp: Path):
+    """Bytes: `byte_room` — минимум доказанных остатков source/run/абсолюта."""
+    W = _w()
+    b = W.Budget({"max_total_mb": 1}, {"max_total_mb": 1})
+    room = b.byte_room()
+    assert room[1] == "source-bytes"
+    assert room[0] == 1024 ** 2
+    # нули не снимают абсолют сетевого учёта
+    b0 = W.Budget({"max_total_mb": 0}, {"max_total_mb": 0})
+    room0 = b0.byte_room()
+    assert room0[1] == "abs-bytes"
+    assert room0[0] == W.ABS_NETWORK_MB * 1024 ** 2
+    # остаток 1 Б: допустима порция ровно 1 Б, второй байт уже нет
+    b1 = W.Budget({"max_total_mb": 1}, {"max_total_mb": 1})
+    b1.bytes = 1024 ** 2 - 1
+    assert b1.byte_room()[0] == 1
+
+
+@test
+def test_limit_admits_minutes_first_exhausted_wins(tmp: Path):
+    """Minutes: `D = min(source, run, abs)`; на D−ε допуск есть, при now ≥ D закрыт."""
+    W = _w()
+    orig = W._now
+    try:
+        W._now = lambda: 299.999
+        b = W.Budget({"max_minutes": 10}, {"max_minutes": 5}, start=0.0)
+        assert _stop(b.time_check) is None, "D−ε отклонён"
+        W._now = lambda: 300.0
+        b2 = W.Budget({"max_minutes": 10}, {"max_minutes": 5}, start=0.0)
+        assert _stop(b2.time_check) == "source-time", "первая причина не с уровня источника"
+        # перестановка: теперь раньше исчерпывается run
+        W._now = lambda: 600.0
+        b3 = W.Budget({"max_minutes": 5}, {"max_minutes": 10}, start=0.0)
+        assert _stop(b3.time_check) == "run-time"
+        # нулевые настройки не образуют срока, абсолют 360 мин остаётся
+        W._now = lambda: 359 * 60
+        b4 = W.Budget({"max_minutes": 0}, {"max_minutes": 0}, start=0.0)
+        assert _stop(b4.time_check) is None
+        W._now = lambda: 360 * 60
+        b5 = W.Budget({"max_minutes": 0}, {"max_minutes": 0}, start=0.0)
+        assert _stop(b5.time_check) == "abs-time", "нуль снял абсолютный срок"
+    finally:
+        W._now = orig
+
+
+@test
+def test_limit_admits_absolutes_not_extended_by_config(tmp: Path):
+    """Абсолют не расширяется настройкой: завышенные значения дают границу абсолюта."""
+    W = _w()
+    assert W.Budget._bound(2 * W.ABS_PAGES, W.ABS_PAGES) == W.ABS_PAGES
+    assert W.Budget._bound(0, W.ABS_PAGES) == W.ABS_PAGES
+    assert W.Budget._bound(50, W.ABS_PAGES) == 50
+    # abs-pages: настройка больше абсолюта всё равно останавливает на ABS_PAGES
+    b = W.Budget({"max_pages": 10 ** 9}, {"max_pages": 10 ** 9})
+    b.pages = W.ABS_PAGES
+    assert _stop(lambda: b.page()) == "abs-pages"
