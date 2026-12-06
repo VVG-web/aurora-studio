@@ -6893,7 +6893,15 @@ def _rollback_begin(out: str, r: dict) -> int:
     page_rel = r["to"]
     old_rel = r["from"]
     pid = r.get("id") or ""
-    page_lex = os.path.abspath(os.path.join(out, page_rel))
+    page = _real_under(out, page_rel)
+    old = _real_under(out, old_rel)
+    root = os.path.realpath(out)
+    if (not page or not old
+            or os.path.normcase(page) == os.path.normcase(root)
+            or os.path.normcase(old) == os.path.normcase(root)):
+        print(f"✗ {page_rel}: путь вне зеркала или по ссылке — откат остановлен")
+        return 1
+    page_lex = page
     page_dir = os.path.dirname(page_lex)
     if os.path.islink(page_lex) or os.path.islink(page_dir):
         print(f"✗ {page_rel}: путь занят ссылкой — откат остановлен")
@@ -6920,7 +6928,7 @@ def _rollback_begin(out: str, r: dict) -> int:
     elif os.path.lexists(page_dir) and not os.path.isdir(page_dir):
         print(f"✗ {page_rel}: путь занят — откат остановлен")
         return 1
-    old_lex = os.path.abspath(os.path.join(out, old_rel))
+    old_lex = old
     if os.path.islink(old_lex):
         print(f"✗ {old_rel}: путь занят ссылкой — откат остановлен")
         return 1
