@@ -71,6 +71,7 @@ except Exception:  # noqa: BLE001 — нет общей части синка: �
     SERVICE_RE = re.compile(r"(sync_state|update_log)")
 SCAN_FILES_MAX = 60000  # файлов за одну проверку, все папки вместе; дальше — «проверено частично»
 SCAN_SECONDS = 8.0      # и срок обхода: подвисший диск или бесконечное дерево не задерживают запуск; дальше — то же
+SCAN_MAX_DEPTH = 64     # глубина от корня папки за одну интерактивную проверку; дальше — «проверено частично»
 
 
 def current_system() -> str:
@@ -224,24 +225,28 @@ def owner_top(name: str) -> str:
     return name[:-7] if name.endswith("_assets") else name
 
 
-def scan(folder: str, tops: bool = False, left: list | None = None, deadline: float | None = None) -> Scan:
+def scan(folder: str, tops: bool = False, left: list | None = None, deadline: float | None = None,
+         max_depth: int | None = None) -> Scan:
     """Обойти папку и посчитать длины. Ссылки не раскрываются; обход детерминирован (имена по порядку).
 
     `left` — общий счётчик оставшихся файлов (`[число]`) на все папки одной проверки: кончился —
     обход останавливается, результат помечен `partial`; так же — когда вышел срок `deadline` (`time.monotonic()`).
-    `tops` — отдельно по первому уровню."""
+    `tops` — отдельно по первому уровню.
+    `max_depth` — глубина от корня папки: глубже не заходим, и обход помечен `partial`.
+    Интерактивная проверка путей ограничена `SCAN_MAX_DEPTH`; полный обход (`--full-site`) этот
+    предел не берёт (§4.1 RFC 0020)."""
     res = Scan()
     if left is None:
         left = [SCAN_FILES_MAX]
     if not os.path.isdir(folder):
         return res
     res.exists = True
-    stack = [(folder, "", "")]
+    stack = [(folder, "", "", 0)]
     while stack:
         if deadline is not None and time.monotonic() > deadline:
             res.partial = True
             return res
-        here, inner, top = stack.pop()
+        here, inner, top, depth = stack.pop()
         try:
             with os.scandir(here) as it:
                 entries = sorted(it, key=lambda e: e.name)
@@ -270,7 +275,12 @@ def scan(folder: str, tops: bool = False, left: list | None = None, deadline: fl
             if tops and mine:
                 res.tops.setdefault(mine, Tally()).add(rel, name, is_dir)
             if is_dir:
-                stack.append((e.path, rel, mine))
+                if max_depth is not None and depth + 1 >= max_depth:
+                    # Дальше интерактивная проверка не идёт: обход помечен частичным,
+                    # и «всё помещается» по непройденной глубине не говорится.
+                    res.partial = True
+                    continue
+                stack.append((e.path, rel, mine, depth + 1))
             else:
                 left[0] -= 1
     return res
@@ -660,7 +670,7 @@ def _check_folder(root: str, res: Res, models: dict, scans: dict, left: list, re
     tree = res.kind in ("tree", "wiki")
     cache_key = (folder, tree)
     if scannable and cache_key not in scans:
-        scans[cache_key] = scan(folder, tops=tree, left=left, deadline=deadline)
+        scans[cache_key] = scan(folder, tops=tree, left=left, deadline=deadline, max_depth=SCAN_MAX_DEPTH)
         report.files += scans[cache_key].total.files
         report.partial = report.partial or scans[cache_key].partial
     sc = scans.get(cache_key) if scannable else None
