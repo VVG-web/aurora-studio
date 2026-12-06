@@ -71,6 +71,7 @@ except Exception:  # noqa: BLE001 — нет общей части синка: �
     SERVICE_RE = re.compile(r"(sync_state|update_log)")
 SCAN_FILES_MAX = 60000  # файлов за одну проверку, все папки вместе; дальше — «проверено частично»
 SCAN_SECONDS = 8.0      # и срок обхода: подвисший диск или бесконечное дерево не задерживают запуск; дальше — то же
+SCAN_MAX_DEPTH = 64     # глубина от корня папки за одну интерактивную проверку; дальше — «проверено частично»
 
 
 def current_system() -> str:
@@ -224,24 +225,28 @@ def owner_top(name: str) -> str:
     return name[:-7] if name.endswith("_assets") else name
 
 
-def scan(folder: str, tops: bool = False, left: list | None = None, deadline: float | None = None) -> Scan:
+def scan(folder: str, tops: bool = False, left: list | None = None, deadline: float | None = None,
+         max_depth: int | None = None) -> Scan:
     """Обойти папку и посчитать длины. Ссылки не раскрываются; обход детерминирован (имена по порядку).
 
     `left` — общий счётчик оставшихся файлов (`[число]`) на все папки одной проверки: кончился —
     обход останавливается, результат помечен `partial`; так же — когда вышел срок `deadline` (`time.monotonic()`).
-    `tops` — отдельно по первому уровню."""
+    `tops` — отдельно по первому уровню.
+    `max_depth` — глубина от корня папки: глубже не заходим, и обход помечен `partial`.
+    Интерактивная проверка путей ограничена `SCAN_MAX_DEPTH`; полный обход (`--full-site`) этот
+    предел не берёт (§4.1 RFC 0020)."""
     res = Scan()
     if left is None:
         left = [SCAN_FILES_MAX]
     if not os.path.isdir(folder):
         return res
     res.exists = True
-    stack = [(folder, "", "")]
+    stack = [(folder, "", "", 0)]
     while stack:
         if deadline is not None and time.monotonic() > deadline:
             res.partial = True
             return res
-        here, inner, top = stack.pop()
+        here, inner, top, depth = stack.pop()
         try:
             with os.scandir(here) as it:
                 entries = sorted(it, key=lambda e: e.name)
@@ -270,7 +275,12 @@ def scan(folder: str, tops: bool = False, left: list | None = None, deadline: fl
             if tops and mine:
                 res.tops.setdefault(mine, Tally()).add(rel, name, is_dir)
             if is_dir:
-                stack.append((e.path, rel, mine))
+                if max_depth is not None and depth + 1 >= max_depth:
+                    # Дальше интерактивная проверка не идёт: обход помечен частичным,
+                    # и «всё помещается» по непройденной глубине не говорится.
+                    res.partial = True
+                    continue
+                stack.append((e.path, rel, mine, depth + 1))
             else:
                 left[0] -= 1
     return res
@@ -563,19 +573,29 @@ class Report:
     files: int = 0          # сколько файлов просмотрено в зеркалах и папках
     partial: bool = False   # обход упёрся в потолок или папку не открыли: проверено частично
     current: str = ""       # система этой машины: её корень настоящий, остальные — допущения
+    unreadable: bool = False  # конфиг или хотя бы одна папка не открылись: обход не полный
 
     def keys(self) -> list:
         """Строки конфига с находками — без повторов, в порядке находок."""
         return list(dict.fromkeys(f.key for f in self.findings))
 
     def as_dict(self) -> dict:
+        # `unreadable` в ответе панели есть: страница показывает «не проверено» только
+        # при этом признаке, и молчание поля она приняла бы за «всё открылось».
         return {"findings": [f.as_dict() for f in self.findings], "lines": len(self.keys()),
                 "models": self.models, "resources": self.resources, "files": self.files,
-                "partial": self.partial, "current": self.current}
+                "partial": self.partial, "unreadable": self.unreadable, "current": self.current}
 
     def api(self) -> dict:
-        """Ответ панели: те же находки без русских подписей."""
-        return dict(self.as_dict(), findings=[f.api() for f in self.findings])
+        """Ответ панели: те же находки без русских подписей.
+
+        `interactive_paths_complete` — предикат RFC 0020 §4.1: обход завершён штатно
+        (`partial` не выставлен, ни одна папка не осталась нечитаемой) и конфиг проекта
+        прочитан. Пока он ложен, панель не имеет права говорить «находок нет»: показываются
+        «проверено частично» или «не проверено».
+        """
+        return dict(self.as_dict(), findings=[f.api() for f in self.findings],
+                    interactive_paths_complete=not (self.partial or self.unreadable) and self.resources > 0)
 
 
 class _Owner:
@@ -652,12 +672,13 @@ def _check_folder(root: str, res: Res, models: dict, scans: dict, left: list, re
     tree = res.kind in ("tree", "wiki")
     cache_key = (folder, tree)
     if scannable and cache_key not in scans:
-        scans[cache_key] = scan(folder, tops=tree, left=left, deadline=deadline)
+        scans[cache_key] = scan(folder, tops=tree, left=left, deadline=deadline, max_depth=SCAN_MAX_DEPTH)
         report.files += scans[cache_key].total.files
         report.partial = report.partial or scans[cache_key].partial
     sc = scans.get(cache_key) if scannable else None
     if sc and sc.unreadable:
         report.partial = True       # папку не открыли (права): «всё помещается» по такой папке не говорится
+        report.unreadable = True    # и предикат полноты (`interactive_paths_complete`) ложен
     owner = _Owner(res)
     # Тали: строка внутри источника и её доля зеркала. Корни Confluence — по состоянию синка.
     tallies = []
@@ -775,7 +796,8 @@ def assess(root: str, roots: dict | None = None, current: str | None = None) -> 
         with open(os.path.join(root, "aurora.config.yaml"), encoding="utf-8", errors="ignore") as f:
             text = f.read()
     except OSError:
-        return Report([], root_models(root, current, roots), current=current)
+        # Конфиг не открылся: обход не завершён, и «находок нет» по нему не говорится.
+        return Report([], root_models(root, current, roots), current=current, unreadable=True)
     models = root_models(root, current, roots)
     res = resources(root, text, config_items(text))
     report = Report([], models, resources=len(res), current=current)

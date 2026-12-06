@@ -5085,12 +5085,14 @@ def path_findings(project: str) -> dict:
     """Строки конфига, которым на какой-то системе не хватит места под путь, — для формы «Настройки проекта».
 
     Не блокирует: ответ записи и страница показывают находки красной строкой у поля, а запись
-    прошла. Сбой проверки не должен ронять сохранение — тогда находок просто нет."""
+    прошла. Сбой проверки не должен ронять сохранение — тогда находок просто нет, но
+    `interactive_paths_complete` остаётся ложным: «находок нет» по непройденной проверке
+    не говорится (RFC 0020 §4.1 «Актуальность»)."""
     try:
         return PB.assess(project).api()
     except Exception:  # noqa: BLE001 — справка не имеет права ронять запись настроек
         return {"findings": [], "lines": 0, "models": {}, "resources": 0, "files": 0, "partial": False,
-                "failed": True}
+                "failed": True, "interactive_paths_complete": False}
 
 
 def attachment_answers_error(answers: dict, cfg_text: str) -> str:
