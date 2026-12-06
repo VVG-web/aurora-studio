@@ -1812,5 +1812,9 @@
   "runtime.gate_close_hint": "Hide this screen and go to Install. The red Python bar stays until the cause is fixed.",
   "runtime.open_install_hint": "Open Install, where the Python interpreter is chosen, Pydantic AI is installed and the environment is checked.",
   "runtime.gate_reload_hint": "Restart the panel under the saved Python when the panel process still runs on the previous interpreter. Save unsaved changes beforehand.",
-  "runtime.check_again_hint": "Re-check the saved Python configuration. If it is valid, the panel restarts."
+  "runtime.check_again_hint": "Re-check the saved Python configuration. If it is valid, the panel restarts.",
+  "proj.web_prev": "← previous",
+  "proj.web_next": "next →",
+  "proj.web_jump": "go to row",
+  "proj.web_shown": "Showing {shown} of {n} rows. The rest are saved even when not shown: the list keeps them all, the screen shows a window."
 }

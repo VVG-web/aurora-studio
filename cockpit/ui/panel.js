@@ -8400,6 +8400,12 @@ function webRow(w, i, opts = {}){
     for (const error of webPageErrors(w))
       errorsBox.append(el("div", {class: "pathline"}, webErrorText(error)));
   };
+  if (!w._origUrl && String(w.url || "").trim()){
+    // Прежние строки приходят из конфига без снимка: фиксируем его при первом рисовании,
+    // иначе правка адреса сверится с пустотой и query-секрет сбрасывается зря (AC-1 RFC 0020).
+    w._origUrl = String(w.url).trim();
+    w._origHash = String(w.seed_query_sha256 || "");
+  }
   const urlInput = marked(el("input", {class: "btn mono", style: "flex:1;min-width:220px;font-weight:400",
     "data-field": "web-url", placeholder: "https://example.org/page", value: w.url || "",
     oninput: e => {
@@ -8648,17 +8654,54 @@ async function renderProject(){
   // Гейт по флагу команды: `allow_proxy` рабочий, только если `sync:web` его объявил.
   const webCmd = ((S.state && S.state.commands) || []).find(c => c.cmd === "sync:web");
   const supportsProxy = !webCmd || String(webCmd.flags || "").includes("--allow-proxy");
+  const webRowsBox = el("div", {class: "web-rows"});
+  const webCountBox = el("div", {class: "muted", style: "font-size:12px;margin-top:6px"});
+  const webJump = el("input", {class: "btn", type: "number", min: "1", step: "1",
+    style: "width:110px;font-weight:400;margin-left:8px"});
+  // Виртуальный список: 10 000 строк в DOM — это десятки тысяч узлов на каждый кадр, и панель
+  // перестаёт отвечать (AC-1 RFC 0020: ≤100 строк в DOM, ≤500 мс до интерактивности). В окне
+  // держим не больше WEB_WINDOW строк; данные — в A.web_pages, окно — только вид. Скроллят
+  // окно, а не страница: высота фиксирована, окно рисуется за один проход.
+  const WEB_WINDOW = 40;
+  let webFrom = 0;
+  const webWindow = () => {
+    const n = A.web_pages.length;
+    webFrom = Math.max(0, Math.min(webFrom, Math.max(0, n - WEB_WINDOW)));
+    return {from: webFrom, to: Math.min(n, webFrom + WEB_WINDOW), n};
+  };
   const drawWeb = () => {
     webBox.innerHTML = "";
     webNotes.length = 0;
+    const {from, to, n} = webWindow();
+    webRowsBox.innerHTML = "";
     const plan = webSlugPlan(A.web_pages);
-    A.web_pages.forEach((w, i) => webBox.append(webRow(w, i, {
-      changed: () => { webEdited = true; setDirty("form", t("dirty.form"), true); },
-      drop: () => { webEdited = true; A.web_pages.splice(i, 1); drawWeb();
-                    setDirty("form", t("dirty.form"), true); },
-      collision: plan[i] ? plan[i].collision : false,
-      notes: webNotes,
-    })));
+    for (let i = from; i < to; i++){
+      // Данные живут в A.web_pages, окно — только вид: при удалении строки номер окна
+      // сдвигаем, а номер в списке берём по объекту, чтобы ✕ не удалил чужую строку.
+      const row = A.web_pages[i];
+      webRowsBox.append(webRow(row, i, {
+        changed: () => { webEdited = true; setDirty("form", t("dirty.form"), true); },
+        drop: () => { const at = Math.max(0, A.web_pages.indexOf(row));
+                      webEdited = true; A.web_pages.splice(at, 1);
+                      webFrom = Math.min(webFrom, at); drawWeb();
+                      setDirty("form", t("dirty.form"), true); },
+        collision: plan[i] ? plan[i].collision : false,
+        notes: webNotes,
+      }));
+    }
+    webCountBox.textContent = n > WEB_WINDOW ? t("proj.web_shown", {shown: to - from, n}) : "";
+    if (n > WEB_WINDOW)
+      webBox.append(el("div", {class: "row", style: "margin-top:6px;align-items:center"},
+        el("button", {class: "btn sm", disabled: from <= 0 ? "" : null,
+          onclick: () => { webFrom = Math.max(0, webFrom - WEB_WINDOW); drawWeb(); }},
+          t("proj.web_prev")),
+        el("button", {class: "btn sm", disabled: to >= n ? "" : null,
+          onclick: () => { webFrom = Math.min(n - WEB_WINDOW, webFrom + WEB_WINDOW); drawWeb(); }},
+          t("proj.web_next")),
+        el("span", {class: "muted", style: "font-size:12px;margin-left:10px"}, t("proj.web_jump")),
+        webJump));
+    webBox.append(el("div", {style: "max-height:560px;overflow-y:auto;margin-top:4px"}, webRowsBox),
+                  webCountBox);
     if (A.web_pages.length || !webCfg.legacy)
       webBox.append(webGlobalsRow(A.web_globals, {
         changed: () => { webEdited = true; setDirty("form", t("dirty.form"), true); },
@@ -8666,10 +8709,17 @@ async function renderProject(){
         unsupported: !!webCmd && !supportsProxy,
       }));
     webBox.append(el("button",{class:"btn sm",style:"margin-top:4px",
-      onclick:()=>{webEdited = true; A.web_pages.push(webNewPage()); drawWeb();
-                   setDirty("form", t("dirty.form"), true);}},
+      onclick:()=>{webEdited = true; A.web_pages.push(webNewPage()); webFrom = A.web_pages.length;
+                   drawWeb(); setDirty("form", t("dirty.form"), true);}},
       t("proj.add_web")));
   };
+  webJump.addEventListener("change", () => {
+    const n = A.web_pages.length;
+    const want = webInt(webJump.value, 1);
+    if (!Number.isInteger(want) || want < 1 || want > n){ webJump.value = webFrom + 1; return; }
+    webFrom = Math.min(n - 1, want - 1);
+    drawWeb();
+  });
   drawWeb();
   // Длина путей: сводка под кнопкой и красные строки у корней и адресов. Находки приходят отдельным запросом
   // (обход зеркал не должен держать открытие страницы) и с ответом каждой записи.
