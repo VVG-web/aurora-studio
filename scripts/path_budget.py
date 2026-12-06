@@ -580,9 +580,11 @@ class Report:
         return list(dict.fromkeys(f.key for f in self.findings))
 
     def as_dict(self) -> dict:
+        # `unreadable` в ответе панели есть: страница показывает «не проверено» только
+        # при этом признаке, и молчание поля она приняла бы за «всё открылось».
         return {"findings": [f.as_dict() for f in self.findings], "lines": len(self.keys()),
                 "models": self.models, "resources": self.resources, "files": self.files,
-                "partial": self.partial, "current": self.current}
+                "partial": self.partial, "unreadable": self.unreadable, "current": self.current}
 
     def api(self) -> dict:
         """Ответ панели: те же находки без русских подписей.
