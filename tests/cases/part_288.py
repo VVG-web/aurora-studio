@@ -5725,6 +5725,34 @@ def test_web_asset_types_and_media(tmp: Path):
 
 
 @test
+def test_web_source_srcset_is_an_attachment(tmp: Path):
+    """QA B-4 / QA-07R (AC-4): `srcset` у `<source>` даёт вложения, а не только fallback.
+
+    `to_markdown` перебирал `src`/`data`/`poster` у media-элементов, а `srcset` читал
+    только у `<img>`. `<picture><source srcset="…">` — обычный способ задать источник,
+    и без него скачивался только `<img>` fallback, а реальные картинки терялись.
+    """
+    log: list = []
+    body = ('<p>Текст страницы.</p>'
+            '<picture><source srcset="/pic.webp 1x, /pic2.webp 2x" sizes="100vw">'
+            '<img src="/fallback.png" alt="Картинка"></picture>'
+            '<video><source srcset="/clip.webm 1x, /clip2.webm 2x"></video>')
+    routes = {"https://site.example/": _html("Главная", body),
+              "https://site.example/pic.webp": b"webp1",
+              "https://site.example/pic2.webp": b"webp2",
+              "https://site.example/fallback.png": b"png",
+              "https://site.example/clip.webm": b"webm1",
+              "https://site.example/clip2.webm": b"webm2"}
+    rc, out, text = _run(tmp, _cfg(0, 0), routes, log=log, types=_ASSET_TYPES)
+    assert rc == 0, text
+    man = json.loads((out / "site.example" / "_files" / "manifest.json").read_text())
+    urls = {ent["url"] for ent in man["assets"].values()}
+    for want in ("/pic.webp", "/pic2.webp", "/fallback.png", "/clip.webm", "/clip2.webm"):
+        assert f"https://site.example{want}" in urls, f"{want} не стало вложением: {sorted(urls)}"
+        assert f"https://site.example{want}" in log, f"{want} не запрошен"
+
+
+@test
 def test_web_acceptance_commands_select_by_test_name(tmp: Path):
     """QA-08 (§6.1): команды приёмки RFC вызываются именем теста, а не отображаемым именем.
 
