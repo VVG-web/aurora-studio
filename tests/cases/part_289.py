@@ -54,6 +54,31 @@ def test_web_psl_million_calls_under_5s(tmp):
     assert ac.registrable_domain("Хост.РФ") == "xn--n1agdj.xn--p1ai", "IDN сломан"
 
 
+@test
+def test_web_psl_fast_path_keeps_host_validation(tmp):
+    """PERF-N2: быстрый путь канонизации не принимает пустые и длинные метки.
+
+    До правки `_canon_cached` возвращал любой ASCII-хост в нижнем регистре, и
+    `registrable_domain("a..example.com")` давал `example.com`: граница домена
+    становилась шире, чем у `canon_domain`, который на таком имени отказывает.
+    """
+    ac = _mod("aurora_common")
+    ac._canon_cached.cache_clear()
+    ac._registrable.cache_clear()
+    for host in ("a..example.com", "..example.com", "a" * 64 + ".example.com"):
+        assert ac.registrable_domain(host) == "", f"{host!r} принят как домен"
+        try:
+            ac._canon_cached(host)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{host!r} прошёл быстрый путь канонизации")
+    # Законные хосты быстрый путь по-прежнему отдаёт сам, без IDNA.
+    ac._canon_cached.cache_clear()
+    assert ac.registrable_domain("example.com") == "example.com"
+    assert ac.registrable_domain("xn--e1afmkfd.xn--p1ai") == "xn--e1afmkfd.xn--p1ai"
+
+
 def _run(tmp, cfg, routes, argv=("--apply",)):
     """Прогон `web_export.main()` с подменённым транспортом; cwd — проект внутри tmp."""
     W = _mod("web_export")
