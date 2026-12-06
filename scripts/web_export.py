@@ -6187,6 +6187,36 @@ def _migration_guard(out: str) -> bool:
     return True
 
 
+def _migration_claims_page(out: str, page_rel: str, pid: str) -> bool:
+    """Целевая страница — прежний результат этого же переноса (продолжение после падения).
+
+    Совпадение slug само по себе ничего не доказывает: в дереве могла уже лежать чужая
+    страница. Своя — только та, чья шапка несёт id плана и для которой в карте есть
+    запись `begin`/`apply` (N2).
+    """
+    page = _plain_inside(out, page_rel)
+    if not page:
+        return False
+    head, _state = file_head(page)
+    if head_scalar(head or "", "id") != pid:
+        return False
+    full = _state_full(MIGRATION_MAP)
+    if not full:
+        return False
+    try:
+        with gzip.open(full, "rt", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if (row.get("step") in ("begin", "apply")
+                        and row.get("to") == page_rel and row.get("id") == pid):
+                    return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
 def _open_private_tmp(path: str):
     """Временный файл рядом с целью: не следовать ссылке и не затирать чужой `.part`."""
     try:
@@ -6639,6 +6669,12 @@ def _migrate_layout_locked(a, out) -> int:
             page_full = real_inside(out, page_rel)
             if not src or not page_full:
                 print(f"✗ unsafe-path: {p['from']}")
+                return 2
+            # Чужой `slug/index.md` или каталог `slug/` перенос не затирает: совпадение
+            # slug не доказывает, что это прежний результат ЭТОГО переноса (N2).
+            if ((os.path.lexists(page_full) or os.path.lexists(os.path.join(out, page_dir)))
+                    and not _migration_claims_page(out, page_rel, p["id"])):
+                print(f"✗ {page_rel}: путь занят — перенос остановлен")
                 return 2
             scan = _legacy_body_scan(src)
             if scan is None:
