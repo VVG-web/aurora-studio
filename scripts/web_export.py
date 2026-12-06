@@ -3292,6 +3292,7 @@ class TreeRun:
         self.stop = ""
         self.next_seed = ""
         self.seed_cycle_complete = False
+        self._child_index = None
         self.failed = 0
         self.files_total = 0
         self.unchanged = 0
@@ -3733,17 +3734,31 @@ class TreeRun:
         return is_feed(url)
 
     def _siblings(self, parent_dir, by_id):
+        """Занятые имена среди прямых детей родителя — по индексу, а не перебором.
+
+        Перебор всех `by_id` на каждую новую страницу был квадратичным (PERF-008), а
+        новые страницы в `by_id` не попадали: две ссылки с одним слагом в одном
+        прогоне получали одну папку. Индекс строится один раз из `self.tree` и
+        пополняется после каждой записи.
+        """
         taken = {"_files", "index.md", "manifest.json"}
-        prefix = (parent_dir + "/") if parent_dir else ""
-        for rec in by_id.values():
-            d = rec.get("dir") or ""
-            if d == parent_dir:
-                continue
-            if prefix and d.startswith(prefix) and "/" not in d[len(prefix):]:
-                taken.add(d[len(prefix):].casefold())
-            elif not prefix and d and "/" not in d:
-                taken.add(d.casefold())
+        if self._child_index is None:
+            self._child_index = {}
+            for key, rec in self.tree.items():
+                if key.startswith("path:"):
+                    continue
+                d = rec.get("dir") or ""
+                if d:
+                    parent, _, name = d.rpartition("/")
+                    self._child_index.setdefault(parent, set()).add(name.casefold())
+        taken |= self._child_index.get(parent_dir, set())
         return taken
+
+    def _index_child(self, page_dir: str) -> None:
+        if self._child_index is None:
+            return
+        parent, _, name = page_dir.rpartition("/")
+        self._child_index.setdefault(parent, set()).add(name.casefold())
 
     def _disk_ok(self, known, url: str = "") -> bool:
         """Фактическая шапка и вложения на диске совпадают с кэшем (RFC §3.7, AC-5).
@@ -3867,6 +3882,7 @@ class TreeRun:
                                     "status": note, "title": rec["title"],
                                     "depth": rec["depth"], "parent": rec["parent_id"],
                                     "query": rec["query_sha256"] or rec["seed_query_sha256"]}
+            self._index_child(page_dir)
             print(f"  · {rec['url']} → {idx_rel} (dry-run)")
             return True
         seed = (rec["seed"], rec["seed_query_sha256"])
@@ -3913,6 +3929,7 @@ class TreeRun:
                                 "status": "complete", "title": rec["title"],
                                 "depth": rec["depth"], "parent": rec["parent_id"],
                                 "query": rec["query_sha256"] or rec["seed_query_sha256"]}
+        self._index_child(page_dir)
         try:
             self.budget.page()
         except Stop as e:

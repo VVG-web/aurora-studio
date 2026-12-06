@@ -279,6 +279,32 @@ def test_web_query_page_hits_its_cache_entry(tmp):
 
 
 @test
+def test_web_same_slug_siblings_get_distinct_dirs(tmp):
+    """PERF-008: две ссылки с одним слагом в одном прогоне получают разные папки.
+
+    `_siblings` перебирал все `by_id` на каждую новую страницу, но новые страницы
+    в `by_id` не попадали: вторая ссылка `/two/doc` получала папку первой
+    `/one/doc`, и запись падала на чужом `index.md`. Индекс детей чинит оба.
+    """
+    def page(text):
+        return (f"<html><head><title>{text}</title></head><body><main><p>{text}</p>"
+                "</main></body></html>")
+    root = ('<html><head><title>Корень</title></head><body><main>'
+            '<a href="/one/doc">Первый</a>'
+            '<a href="/two/doc">Второй</a></main></body></html>')
+    routes = {"https://site.example/": root,
+              "https://site.example/one/doc": page("Первый документ"),
+              "https://site.example/two/doc": page("Второй документ")}
+    rc, out, text = _run(tmp, _cfg(1, 2), routes)
+    assert rc == 0, text
+    indexes = sorted((out / "site.example").rglob("index.md"))
+    assert len(indexes) == 3, [str(p.relative_to(out)) for p in indexes]
+    bodies = {p.parent.name: p.read_text(encoding="utf-8") for p in indexes}
+    assert "Первый документ" in bodies["doc"], bodies
+    assert "Второй документ" in next(v for k, v in bodies.items() if k != "doc"), bodies
+
+
+@test
 def test_web_convert_skips_unchanged_asset(tmp):
     """PERF-003: повторный apply не хэширует и не перезаписывает неизменённое вложение.
 
