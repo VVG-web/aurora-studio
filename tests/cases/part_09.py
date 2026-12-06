@@ -3297,7 +3297,7 @@ def test_project_form_compares_attachment_policy_with_what_is_stored_now(tmp: Pa
     panel = (KIT / "cockpit/ui/panel.js").read_text(encoding="utf-8")
     assert "let shownPolicy = null;" in panel
     assert "const {web_pages, web_globals, ...rest} = A;" in panel
-    save = panel[panel.index("const payload = {project: S.project.path, ...rest};"):]
+    save = panel[panel.index("const payload = {project: asked, ...rest};"):]
     save = save[:save.index("renderProjectAfterSave();")]
     assert "confAttachmentsDrop(payload," in save, save[:400]
     assert "shownPolicy || (shownPolicy = confAttachmentsRead(get))" in save, save[:400]
@@ -3429,7 +3429,7 @@ def test_unrelated_form_save_does_not_loosen_confluence_attachment_policy(tmp: P
 def test_confluence_policy_is_not_sent_by_the_form_unless_changed(tmp: Path):
     """Панель присылает `conf_attachments` / `conf_attachment_max_mb`, только если их изменили."""
     panel = (KIT / "cockpit/ui/panel.js").read_text(encoding="utf-8")
-    assert "const payload = {project: S.project.path, ...rest};" in panel
+    assert "const payload = {project: asked, ...rest};" in panel
     assert "confAttachmentsDrop(payload," in panel
     node = shutil.which("node")
     if not node:
