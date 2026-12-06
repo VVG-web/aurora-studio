@@ -58,19 +58,22 @@ CHUNK_PAGES = 500
 
 
 # ----------------------------------------------------------------------- метрики
-def rss_bytes() -> int:
-    """Пик RSS текущего процесса в байтах.
+def rss_from_maxrss(peak: int) -> int:
+    """`ru_maxrss` в байтах: Linux отдаёт кибибайты, macOS — байты, Windows — 0.
 
-    `ru_maxrss` разнороден по платформам: Linux отдаёт кибибайты, macOS — байты,
-    Windows ноль. Неизвестное значение возвращает 0, а не подставную оценку: отсутствие
-    метрики должно быть видно в сводке.
+    Неизвестное значение возвращает 0, а не подставную оценку: отсутствие метрики должно
+    быть видно в сводке.
     """
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if platform.system() == "Linux":
         return int(peak) * 1024
     if platform.system() == "Darwin":
         return int(peak)
     return 0
+
+
+def rss_bytes() -> int:
+    """Пик RSS текущего процесса в байтах."""
+    return rss_from_maxrss(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 
 
 def free_bytes(path: Path) -> int:
@@ -259,16 +262,20 @@ UNSAFE_PATTERNS = (
 )
 
 
-def gate_artifact_safe(summary: dict) -> tuple:
+def gate_artifact_safe(summary: dict, allowed=None) -> tuple:
     """Разрешённые поля и значения: вернуть (безопасно, причина).
 
     Проверяются и ключи, и сериализованное представление: учебная метка реального пути
     или хоста не должна пройти через вложенное значение или экранирование.
+
+    `allowed` — набор полей другого гейта того же семейства (например, замера плана):
+    правила приватности общие, а список разрешённых полей у каждого стенда свой.
     """
+    allowed = SAFE_FIELDS if allowed is None else allowed
 
     def keys_ok(node) -> bool:
         if isinstance(node, dict):
-            return all(key in SAFE_FIELDS and keys_ok(value) for key, value in node.items())
+            return all(key in allowed and keys_ok(value) for key, value in node.items())
         if isinstance(node, list):
             return all(keys_ok(item) for item in node)
         return True
