@@ -6472,7 +6472,7 @@ def _migration_plan(out, key):
                 sp = urllib.parse.urlsplit(url)
                 trusted = bool(meta["trusted"]) and policy.trusts(sp.hostname or "", url_port(url))
                 feed = bool(meta["feed"]) and trusted
-                row = {"from": name, "url": red, "full": url, "id": pid,
+                row = {"from": name, "url": red, "id": pid,
                        "title": redact_markdown(meta["title"]), "trusted": trusted,
                        "feed": feed, "seed": seed_full, "q": qh,
                        "state": state, "assets": assets,

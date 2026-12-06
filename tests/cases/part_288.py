@@ -5023,6 +5023,37 @@ def test_web_migrate_redacts_query_in_the_body(tmp: Path):
 
 
 @test
+def test_web_migration_plan_keeps_no_full_url_with_query(tmp: Path):
+    """SEC-03: потоковый план не хранит полный URL с query вне `.aurora/cache`.
+
+    Merge добавил `MIGRATION_PLAN` со полем `full`, и `?token=` из старой шапки лежал
+    в служебном файле открытым текстом. Плану хватает редакции, id и хеша query.
+    """
+    W = _w()
+    secret = secrets.token_hex(16)
+    proj = tmp / "p"
+    (proj / ".aurora/state").mkdir(parents=True)
+    out = proj / "Sources/Web"
+    out.mkdir(parents=True)
+    _legacy_page(out / "old.md", "Текст страницы.",
+                 url=f"https://site.example/old?token={secret}")
+    old_cwd = os.getcwd()
+    plan_path = None
+    try:
+        os.chdir(proj)
+        plan_path, count = W._migration_plan(str(out), b"k" * 32)
+        assert plan_path and count == 1, (plan_path, count)
+        text = Path(plan_path).read_text(encoding="utf-8")
+        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+    finally:
+        os.chdir(old_cwd)
+        if plan_path:
+            (proj / plan_path).unlink(missing_ok=True)
+    assert rows and "full" not in rows[0], rows
+    assert secret not in text, "полный URL с query попал в план"
+
+
+@test
 def test_web_migrate_refuses_symlinked_write_paths(tmp: Path):
     """SEC-04 / N1 (AC-15, AC-16, AC-18): запись переноса не идёт по ссылке наружу.
 
