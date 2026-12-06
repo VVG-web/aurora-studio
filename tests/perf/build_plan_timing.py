@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import argparse
+import builtins
 import contextlib
 import json
 import os
@@ -129,7 +130,10 @@ def volume_state(scratch: Path, pages: int) -> dict:
     total = st.f_blocks * st.f_frsize
     free = st.f_bavail * st.f_frsize
     used_pct = round(100.0 * (total - free) / total, 1) if total else -1.0
-    need = 2 * required_bytes(pages) + VOLUME_EXTRA_FREE_BYTES
+    # Свободных байт нужно 2×P_est + 20 ГиБ, а P_est уже включает двойную фикстуру и
+    # минимум. Умножать её на два ещё раз — значит завысить границу вдвое и получить
+    # отказ там, где RFC его не требует.
+    need = required_bytes(pages) + VOLUME_EXTRA_FREE_BYTES
     return {"volume_free_before_bytes": free,
             "volume_total_bytes": total,
             "volume_used_pct": used_pct,
@@ -165,10 +169,25 @@ def counters():
     build_plan = importlib.import_module("build_plan")
 
     state = {"web_head_reads": 0, "content_reads": 0,
-             "web_head_wall_s": 0.0, "content_wall_s": 0.0}
+             "web_head_wall_s": 0.0, "content_wall_s": 0.0,
+             "open_total": 0, "open_web": 0}
     # `build_plan` импортирует `file_hash` к себе в пространство имён, поэтому подменять
     # нужно именно там, где его зовёт `state()`, а не только в `aurora_common`.
     real_check, real_hash = build_plan.is_source_file, build_plan.file_hash
+    real_open = builtins.open
+
+    def counting_open(file, *args, **kw):
+        # §6 требует писать, «во сколько проходов» идёт обход. Профилирование показало,
+        # что web-страница открывается пять раз: шапка в `is_source_file`, `converted_from:`
+        # в `is_machine_copy` (один раз напрямую и ещё раз из `human_twin`, который зовёт
+        # то же правило), вся страница в `is_template` и четвёртый раз целиком под хеш.
+        # Счётчик называет это числом вместо догадки: именно эти лишние разы стоят большую
+        # часть времени вне шапок и хешей.
+        state["open_total"] += 1
+        name = str(file)
+        if name.endswith("index.md") and "Sources/Web" in name:
+            state["open_web"] += 1
+        return real_open(file, *args, **kw)
 
     def check(path):
         if str(path).replace("\\", "/").startswith("Sources/Web/"):
@@ -188,11 +207,13 @@ def counters():
 
     build_plan.is_source_file = check
     build_plan.file_hash = digest
+    builtins.open = counting_open
     try:
         yield state
     finally:
         build_plan.is_source_file = real_check
         build_plan.file_hash = real_hash
+        builtins.open = real_open
 
 
 def run_status_in_process(project: Path) -> dict:
@@ -225,6 +246,7 @@ def run_status_in_process(project: Path) -> dict:
             "web_head_reads": state["web_head_reads"], "content_reads": state["content_reads"],
             "web_head_wall_s": round(state["web_head_wall_s"], 3),
             "content_wall_s": round(state["content_wall_s"], 3),
+            "open_total": state["open_total"], "open_web": state["open_web"],
             "left": left_count(text), "sources": source_count(text)}
 
 
@@ -396,6 +418,8 @@ def measure_case(scratch: Path, profile: str, repeat: int) -> dict:
             "web_head_reads": head_reads,
             "web_head_reads_per_page": round(head_reads / pages, 3) if pages else 0,
             "content_reads_per_page": round(warm["content_reads"] / pages, 3) if pages else 0,
+            "open_web_per_page": round(warm["open_web"] / pages, 3) if pages else 0,
+            "open_total_per_page": round(warm["open_total"] / pages, 3) if pages else 0,
             "content_checked": content_checked,
             "changed": change,
             "wall_target_s": STATUS_WALL_TARGET_S,
@@ -415,7 +439,8 @@ SAFE_FIELDS = {"profile", "pages", "fixture", "wall_s", "rss_peak_bytes",
                "web_bytes", "files_on_disk", "marking_wall_s", "initial", "warm",
                "after_change", "repeats", "web_head_wall_s", "content_wall_s", "other_wall_s",
                "web_head_reads", "content_reads", "web_head_reads_per_page",
-               "content_reads_per_page",
+               "content_reads_per_page", "open_total", "open_web",
+               "open_web_per_page", "open_total_per_page",
                "marked", "cases", "platform", "python", "candidate_sha", "host_class",
                "content_checked", "changed", "case", "page_index", "bytes", "rc",
                "stdout_bytes", "left", "sources", "wall_target_s", "rss_target_bytes",
