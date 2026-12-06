@@ -3019,9 +3019,7 @@ def _disk_page_body(text: str):
     body = rest[cut + 2:]
     if "\n\n## Вложения" in body:
         body = body.split("\n\n## Вложения", 1)[0]
-    if body.endswith("\n"):
-        body = body[:-1]
-    return body
+    return body.removesuffix("\n")
 
 
 def load_manifest(root: str, page_dir: str) -> dict:
@@ -6415,10 +6413,9 @@ def _write_migration_map(records):
     dst = _state_full(MIGRATION_MAP)
     if not tmp or not dst:
         raise OSError(f"unsafe-path: {MIGRATION_MAP}")
-    with _open_private_tmp(tmp) as raw:
-        with gzip.GzipFile(fileobj=raw, mode="wb") as f:
-            for r in records:
-                f.write((json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8"))
+    with _open_private_tmp(tmp) as raw, gzip.GzipFile(fileobj=raw, mode="wb") as f:
+        for r in records:
+            f.write((json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8"))
     os.replace(tmp, dst)
 
 
@@ -6589,10 +6586,11 @@ def _copy_legacy_page(src: str, dst: str, header: str, start: int, end: int,
     """
     tmp = dst + ".part"
     h = hashlib.sha256()
-    hash_at = header.find("content_sha256: ")
+    marker = "\ncontent_sha256: "
+    hash_at = header.find(marker)
     if hash_at < 0:
         raise OSError("шапка без content_sha256")
-    hash_at = len(header[:hash_at + len("content_sha256: ")].encode("utf-8"))
+    hash_at = len(header[:hash_at + len(marker)].encode("utf-8"))
     try:
         with open(src, "rb") as f, _open_private_tmp(tmp) as g:
             g.write(header.encode("utf-8"))
