@@ -5191,6 +5191,32 @@ def test_web_migrate_rollback_cleans_crash_orphans_and_pre_tree(tmp: Path):
     assert (out / "old.md").is_file(), "откат не вернул исходник"
     assert not (out / ".pre-tree").exists(), "откат оставил .pre-tree после сироты"
 
+    # 1b. Падение после записи apply, до переноса вложения: откат видит его на старом месте.
+    late = tmp / "late"
+    (late / "p/Sources/Web/_files").mkdir(parents=True)
+    (late / "p/Sources/Web/_files/doc.pdf").write_bytes(b"%PDF-1.4 plain")
+    _legacy_page(late / "p/Sources/Web/old.md", "[x](_files/doc.pdf)")
+    real_map = W._append_migration_map
+
+    def crash_apply(record):
+        if record.get("step") == "apply":
+            raise KeyboardInterrupt()
+        real_map(record)
+
+    with patch.object(W, "_append_migration_map", crash_apply):
+        try:
+            _migrate(late)
+        except KeyboardInterrupt:
+            pass
+    outl = late / "p/Sources/Web"
+    assert (outl / "old/index.md").is_file(), "сценарий не воспроизвёл apply без переноса"
+    assert (outl / "_files/doc.pdf").is_file(), "вложение успело переехать"
+    rc, out, text = _migrate(late, ("--migrate-layout", "--rollback"))
+    assert rc == 0, text
+    assert (out / "old.md").is_file(), "откат не вернул исходник"
+    assert not (out / "old/index.md").exists(), "откат оставил страницу"
+    assert (out / "_files/doc.pdf").read_bytes() == b"%PDF-1.4 plain", text
+
     # 2. Откат возвращает весь старый `_files` и удаляет `.pre-tree`.
     tree = tmp / "tree"
     (tree / "p/Sources/Web/_files").mkdir(parents=True)

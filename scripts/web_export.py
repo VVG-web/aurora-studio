@@ -7032,8 +7032,11 @@ def _rollback_layout(a) -> int:
         for name, sha in (r.get("assets") or {}).items():
             entry = (manifest.get("assets") or {}).get(name)
             asset = os.path.join(page_dir, ASSET_DIR, name)
+            root_asset = os.path.join(a.out, ASSET_DIR, name)
             if (not entry or entry.get("sha256") != sha
-                    or not os.path.isfile(asset) or _sha256_file(asset) != sha):
+                    or not ((os.path.isfile(asset) and _sha256_file(asset) == sha)
+                            or (os.path.isfile(root_asset)
+                                and _sha256_file(root_asset) == sha))):
                 print(f"✗ {r['to']}: вложение {name} изменено — откат остановлен")
                 return 1
         foreign = set(os.listdir(page_dir)) - {"index.md", ASSET_DIR}
@@ -7071,8 +7074,15 @@ def _rollback_layout(a) -> int:
             for name in (r.get("assets") or {}):
                 src_asset = os.path.join(page_dir, ASSET_DIR, name)
                 if os.path.isfile(src_asset):
+                    dst_asset = os.path.join(a.out, ASSET_DIR, name)
                     os.makedirs(os.path.join(a.out, ASSET_DIR), exist_ok=True)
-                    os.replace(src_asset, os.path.join(a.out, ASSET_DIR, name))
+                    if os.path.lexists(dst_asset):
+                        if not _same_bytes(src_asset, dst_asset):
+                            print(f"✗ {r['to']}: FOREIGN {ASSET_DIR}/{name} — откат остановлен")
+                            return 1
+                        os.remove(src_asset)
+                    else:
+                        os.replace(src_asset, dst_asset)
             try:
                 os.remove(os.path.join(page_dir, ASSET_DIR, "manifest.json"))
             except OSError:
