@@ -3704,6 +3704,9 @@ class TreeRun:
             "_links": links, "_new": existing is None, "_assets": assets,
             "_etag": meta.get("etag") or "", "_modified": meta.get("modified") or "",
             "_charset_unknown": charset_unknown,
+            # Ключ кэша — полный запрошенный URL (RFC §4.5), включая query: поиск
+            # идёт по нему же, а `rec["url"]` для шапки query уже не содержит.
+            "_cache_url": url,
         }
         if not self._write_page(rec, body, assets, entry):
             return None
@@ -3925,7 +3928,7 @@ class TreeRun:
                                rec["parent_id"], note))
         print(f"  ✅ {rec['url']} → {idx_rel}"
               + (f" · вложений {len(saved_entries)}" if saved_entries else ""), flush=True)
-        key_url = rec["url"] + (("?" + url_query(rec["url"])) if url_query(rec["url"]) else "")
+        key_url = rec.get("_cache_url") or rec["url"]
         if rec.get("_charset_unknown"):
             # Иначе следующий прогон ответит 304 и предупреждение о кодировке пропадёт.
             self.cache["pages"].pop(key_url, None)
