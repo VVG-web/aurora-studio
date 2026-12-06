@@ -5139,6 +5139,58 @@ def test_web_migrate_refuses_symlinked_write_paths(tmp: Path):
 
 
 @test
+def test_web_migrate_refuses_symlinked_plan_and_rollback_tmp(tmp: Path):
+    """SEC-04 / N1 / MERGE-SEC-01: новые файлы миграции не пишут по ссылке.
+
+    `MIGRATION_PLAN` и `.rollback.tmp` появились в потоковой миграции и выпали из
+    `_migration_guard`: `open(..., "w")` следовал симлинку и писал JSON плана или
+    строки карты во внешний файл. Писатели обязаны отказать до первой записи.
+    """
+    W = _w()
+    proj = tmp / "p"
+    (proj / ".aurora/state").mkdir(parents=True)
+    out = proj / "Sources/Web"
+    out.mkdir(parents=True)
+    _legacy_page(out / "old.md", "Текст страницы.")
+
+    # План: прямой вызов писателя, без CLI-guard.
+    outside = tmp / "outside-plan.jsonl"
+    outside.write_bytes(b"OUTSIDE-PLAN")
+    plan_link = proj / ".aurora/state/web-migration.plan.jsonl"
+    plan_link.symlink_to(outside)
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(proj)
+        plan_path, err = W._migration_plan(str(out), b"k" * 32)
+    finally:
+        os.chdir(old_cwd)
+    assert plan_path is None and "unsafe-path" in str(err), (plan_path, err)
+    assert outside.read_bytes() == b"OUTSIDE-PLAN", "план записан по ссылке"
+    plan_link.unlink()
+
+    # .rollback.tmp: откат читает карту, но временный файл пишет по ссылке.
+    state = proj / ".aurora/state"
+    with gzip.open(state / "web-migration.map.jsonl.gz", "wt", encoding="utf-8") as f:
+        f.write(json.dumps({"step": "begin", "from": "old.md",
+                            "to": "old/index.md", "id": "legacy:x",
+                            "backup": ".pre-tree/pages/old.md"}) + "\n")
+    outside_rollback = tmp / "outside-rollback.jsonl"
+    outside_rollback.write_bytes(b"OUTSIDE-ROLLBACK")
+    rollback_link = state / "web-migration.map.jsonl.gz.rollback.tmp"
+    rollback_link.symlink_to(outside_rollback)
+    buf = io.StringIO()
+    try:
+        os.chdir(proj)
+        with contextlib.redirect_stdout(buf):
+            rc = W._rollback_layout(argparse.Namespace(out=str(out), deep=False))
+    finally:
+        os.chdir(old_cwd)
+    assert rc == 2 and "unsafe-path" in buf.getvalue(), (rc, buf.getvalue())
+    assert outside_rollback.read_bytes() == b"OUTSIDE-ROLLBACK", \
+        "временный файл отката записан по ссылке"
+
+
+@test
 def test_web_migrate_refuses_occupied_target(tmp: Path):
     """SEC-04 / N2 (AC-15, AC-16): занятая страница с тем же slug не затирается.
 

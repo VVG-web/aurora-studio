@@ -88,6 +88,7 @@ MIGRATION_TMP = os.path.join(STATE_DIR, "web-migration.tmp")
 # План переноса пишется потоком в служебный файл и читается по одной строке: список
 # на 100 000 страниц в памяти съедал бы заметную долю предела `max_rss_kb` (§3.11).
 MIGRATION_PLAN = os.path.join(STATE_DIR, "web-migration.plan.jsonl")
+MIGRATION_ROLLBACK_TMP = MIGRATION_MAP + ".rollback.tmp"
 # Страница, которую сервер назвал неизменной (304), заново не качается и не разбирается.
 # Кэш лежит в проекте рядом с кэшем Confluence. Изменили `to_markdown` так, что меняется
 # вывод, — поднимите CONVERTER: кэш сбросится, и следующий прогон пройдёт всё зеркало.
@@ -6325,7 +6326,8 @@ def _ensure_state_dir() -> None:
 
 def _migration_guard(out: str) -> bool:
     """Состояние переноса и `.pre-tree` не пишутся по ссылке (SEC-04, N1)."""
-    for path in (STATE_DIR, MIGRATION_JOURNAL, MIGRATION_MAP, MIGRATION_TMP):
+    for path in (STATE_DIR, MIGRATION_JOURNAL, MIGRATION_MAP, MIGRATION_TMP,
+                 MIGRATION_PLAN, MIGRATION_ROLLBACK_TMP):
         if not _state_full(path):
             print(f"web_export: unsafe-path: {path} — ссылка вне проекта")
             return False
@@ -6424,8 +6426,9 @@ class _MigrationPlanRefused(Exception):
 
 
 def _remove_migration_plan() -> None:
+    full = _state_full(MIGRATION_PLAN)
     try:
-        os.remove(MIGRATION_PLAN)
+        os.remove(full or MIGRATION_PLAN)
     except OSError:
         pass
 
@@ -6440,10 +6443,14 @@ def _migration_plan(out, key):
     files = old_flat_layout(out)
     if os.path.islink(os.path.join(out, ASSET_DIR)):
         return None, f"unsafe-path: {ASSET_DIR}"
+    plan_path = _state_full(MIGRATION_PLAN)
+    if not plan_path:
+        return None, f"unsafe-path: {MIGRATION_PLAN}"
     taken = set()
     count = 0
     try:
-        with open(MIGRATION_PLAN, "w", encoding="utf-8") as f:
+        with _open_private_tmp(plan_path) as raw, \
+                io.TextIOWrapper(raw, encoding="utf-8") as f:
             for name in files:
                 full = _plain_inside(out, name)
                 if not full:
@@ -6479,8 +6486,11 @@ def _migration_plan(out, key):
                        "slug": unique_slug(slug_from_url(url), pid, taken)}
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 count += 1
-        return MIGRATION_PLAN, count
+        return plan_path, count
     except _MigrationPlanRefused as exc:
+        _remove_migration_plan()
+        return None, str(exc)
+    except OSError as exc:
         _remove_migration_plan()
         return None, str(exc)
     except BaseException:
@@ -7176,11 +7186,15 @@ def _rollback_layout(a) -> int:
     _reset_migration_logs()
     # Карту откат читает потоком и разворачивает через временный файл: список всех
     # записей на 100 000 страниц не должен целиком лежать в памяти (§3.11).
-    rows_path = MIGRATION_MAP + ".rollback.tmp"
+    rows_path = _state_full(MIGRATION_ROLLBACK_TMP)
+    if not rows_path:
+        print(f"web_export: unsafe-path: {MIGRATION_ROLLBACK_TMP} — ссылка вне проекта")
+        return 2
     applied = set()
     try:
         with gzip.open(MIGRATION_MAP, "rt", encoding="utf-8") as f, \
-                open(rows_path, "w", encoding="utf-8") as out:
+                _open_private_tmp(rows_path) as raw, \
+                io.TextIOWrapper(raw, encoding="utf-8") as out:
             for line in f:
                 if not line.strip():
                     continue
