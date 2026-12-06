@@ -258,6 +258,11 @@ def test_web_report_budget_stops_run_and_forbids_prune(tmp: Path):
     # фактический итог (пустой журнал) в порог помещается — остановка не является отказом.
     with patch.object(W, "REPORT_BYTES_MAX", W.REPORT_SKIP_MAX):
         rc, out, text = _run(tmp / "narrow", cfg, routes, argv=("--apply", "--prune"))
+    # §6: настроенный Stop даёт RC0 только после подтверждённого завершения либо
+    # восстановления с уборкой без отдельного сбоя. Здесь журнал установлен, staging убран,
+    # отдельного сбоя нет, поэтому RC0 и есть смысл результата для панели и `kit:doctor`;
+    # RC2 был бы отказом и отменил бы установленный комплект.
+    assert rc == 0, (rc, text)
     assert "Stop: report-budget" in text, text
     assert "--prune не выполняется" in text, text
     assert "report-too-large" not in text, text
