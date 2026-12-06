@@ -340,3 +340,48 @@ def test_late_project_answers_never_paint_the_previous_project(tmp: Path):
         before = body[:m.start()].rsplit("\n", 4)[-4:]
         assert any("PROJECT_GEN" in line for line in before), \
             f"проект присвоен без проверки поколения: {before[-1].strip()[:90]}"
+
+
+@test
+def test_unreadable_config_or_folder_is_never_reported_as_a_clean_walk(tmp: Path):
+    """AC-5: нечитаемый конфиг или каталог — явно «не проверено», а не «находок нет».
+
+    Пустой список находок сам по себе неотличим от чистого обхода, поэтому полнота
+    считается по двум флагам: `partial` (потолок глубины, файлов или срока) и
+    `unreadable` (что-то не открылось). Любой из них делает
+    `interactive_paths_complete` ложным, и панель обязана сказать «проверено
+    частично» или «не проверено». Проверка поднимает это на реальных правах доступа:
+    каталог и конфиг с `000` не открываются даже владельцу.
+    """
+    import os
+
+    pb = _pb()
+    root = make_project(tmp)
+    cfg = root / "aurora.config.yaml"
+    locked = root / "Sources" / "Confluence" / "locked"
+    locked.mkdir(parents=True)
+    (locked / "лист.md").write_text("x", encoding="utf-8")
+
+    clean = pb.assess(str(root), current="macos").api()
+    assert clean["interactive_paths_complete"] is True, clean
+
+    os.chmod(locked, 0)
+    try:
+        api = pb.assess(str(root), current="macos").api()
+        assert api["unreadable"] is True, api
+        assert api["interactive_paths_complete"] is False, \
+            "нечитаемый каталог не должен выглядеть полным обходом"
+    finally:
+        os.chmod(locked, 0o755)
+
+    os.chmod(cfg, 0)
+    try:
+        rep = pb.assess(str(root), current="macos")
+        api = rep.api()
+        assert api["unreadable"] is True, api
+        assert api["interactive_paths_complete"] is False, \
+            "нечитаемый конфиг не должен давать «находок нет»"
+        assert api["findings"] == [], \
+            "на нечитаемом конфиге находок не ищем: пустой список здесь — следствие отказа, а не чистый результат"
+    finally:
+        os.chmod(cfg, 0o644)
