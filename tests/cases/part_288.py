@@ -5023,6 +5023,65 @@ def test_web_migrate_redacts_query_in_the_body(tmp: Path):
 
 
 @test
+def test_web_migrate_backup_without_query_is_a_hardlink(tmp: Path):
+    """PERF-004: резерв страницы без query — hardlink, с query — очищенная копия.
+
+    Копирование каждой старой страницы в `.pre-tree/pages` удваивало запись на
+    100k. Если в странице нет `?`, `#` или `@`, резерв не меняется редакцией и
+    может делить inode с исходником; иначе остаётся копия с очисткой.
+    """
+    W = _w()
+    plain = tmp / "plain.md"
+    plain.write_text("---\ntitle: Old\n---\n\n# Old\n\nТекст без query.\n", encoding="utf-8")
+    backup = tmp / "plain.backup.md"
+    W._copy_redacted_file(str(plain), str(backup))
+    assert os.stat(plain).st_ino == os.stat(backup).st_ino, "резерв скопирован, а не связан"
+
+    secret = secrets.token_hex(16)
+    queried = tmp / "queried.md"
+    queried.write_text(f"Текст [x](https://site.example/a?token={secret})\n", encoding="utf-8")
+    qbackup = tmp / "queried.backup.md"
+    W._copy_redacted_file(str(queried), str(qbackup))
+    assert os.stat(queried).st_ino != os.stat(qbackup).st_ino, "резерв с query связан"
+    assert secret not in qbackup.read_text(encoding="utf-8")
+
+
+@test
+def test_web_migrate_no_asset_page_skips_empty_manifest_and_rolls_back(tmp: Path):
+    """PERF-004: страница без вложений не создаёт пустой manifest; откат это терпит."""
+    case = tmp / "case"
+    (case / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(case / "p/Sources/Web/old.md", "Текст страницы.")
+    rc, out, text = _migrate(case)
+    assert rc == 0, text
+    assert (out / "old/index.md").is_file(), text
+    assert not (out / "old/_files/manifest.json").exists(), "пустой manifest записан"
+    rc, out, text = _migrate(case, ("--migrate-layout", "--rollback"))
+    assert rc == 0 and (out / "old.md").is_file(), text
+    assert not (out / "old/index.md").exists(), text
+
+
+@test
+def test_web_migrate_reuses_plan_scan_for_unchanged_page(tmp: Path):
+    """PERF-004: apply не сканирует тело второй раз, если план и файл совпали."""
+    W = _w()
+    case = tmp / "case"
+    (case / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(case / "p/Sources/Web/old.md", "Текст страницы.")
+    calls = []
+    real = W._legacy_body_scan
+
+    def counted(path):
+        calls.append(path)
+        return real(path)
+
+    with patch.object(W, "_legacy_body_scan", counted):
+        rc, _out, text = _migrate(case)
+    assert rc == 0, text
+    assert len(calls) == 1, f"тело просканировано {len(calls)} раз вместо одного"
+
+
+@test
 def test_web_migration_plan_keeps_no_full_url_with_query(tmp: Path):
     """SEC-03: потоковый план не хранит полный URL с query вне `.aurora/cache`.
 
