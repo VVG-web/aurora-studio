@@ -3687,7 +3687,7 @@ class TreeRun:
                 prec = self.tree.get(parent_id) or by_id.get(parent_id)
                 if prec:
                     parent_dir = prec.get("dir", "")
-            taken = self._siblings(parent_dir, by_id)
+            taken = self._siblings(parent_dir)
             slug_name = unique_slug(slug_from_url(final), pid, taken)
             page_dir = f"{parent_dir}/{slug_name}" if parent_dir else slug_name
         rec = {
@@ -3733,7 +3733,7 @@ class TreeRun:
             return bool(entry["feed"])
         return is_feed(url)
 
-    def _siblings(self, parent_dir, by_id):
+    def _siblings(self, parent_dir):
         """Занятые имена среди прямых детей родителя — по индексу, а не перебором.
 
         Перебор всех `by_id` на каждую новую страницу был квадратичным (PERF-008), а
