@@ -305,6 +305,28 @@ def test_web_same_slug_siblings_get_distinct_dirs(tmp):
 
 
 @test
+def test_web_verify_sets_byte_and_time_budgets(tmp):
+    """PERF-007 (§4.6, AC-15): `--verify` не оставляет байты и время без предела.
+
+    Сами два прогона идут минутами и требуют сети; проверяются пределы, которые
+    выставляет гейт: 25 страниц, вложения, `max_total_mb or 2048`, `max_minutes or 120`.
+    """
+    W = _mod("web_export")
+    opt = {"run": {"max_pages": 1000, "max_assets": 9000,
+                   "max_total_mb": 0, "max_minutes": 0}}
+    W._verify_limits(opt)
+    assert opt["run"]["max_pages"] == 25, opt
+    assert opt["run"]["max_assets"] == 5000, opt
+    assert opt["run"]["max_total_mb"] == 2048, opt
+    assert opt["run"]["max_minutes"] == 120, opt
+    opt = {"run": {"max_pages": 1000, "max_assets": 100,
+                   "max_total_mb": 10, "max_minutes": 5}}
+    W._verify_limits(opt)
+    assert (opt["run"]["max_assets"], opt["run"]["max_total_mb"],
+            opt["run"]["max_minutes"]) == (100, 10, 5), opt
+
+
+@test
 def test_web_convert_skips_unchanged_asset(tmp):
     """PERF-003: повторный apply не хэширует и не перезаписывает неизменённое вложение.
 

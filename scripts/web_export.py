@@ -5479,6 +5479,19 @@ def promote_documents(out_dir: str, apply: bool, *, store=None) -> int:
 WebMirror = SiteMirror
 
 
+def _verify_limits(opt: dict) -> None:
+    """§4.6: у `--verify` свои пределы — 25 страниц, вложения и байты/минуты по умолчанию.
+
+    Бюджет байтов `max_total_mb or 2048` и время `max_minutes or 120` держат два
+    временных зеркала в границах AC-15; без них `0` в конфиге означал «без предела».
+    """
+    run = opt["run"]
+    run["max_pages"] = 25
+    run["max_assets"] = min(run.get("max_assets") or 5000, 5000)
+    run["max_total_mb"] = run.get("max_total_mb") or 2048
+    run["max_minutes"] = run.get("max_minutes") or 120
+
+
 def run(a) -> int:
     """Выгрузка с фазой `web.export`; трассер приватный и снимается в `finally`."""
     global _TRACER
@@ -6026,13 +6039,14 @@ def _run_impl(a) -> int:
         learn = bool(token and not hosts and not trusted_hosts("WEB"))
         if token and not hosts:
             hosts = trusted_hosts("WEB")
+        if _VERIFY:
+            # До TreeRun: `Budget` копирует `opt["run"]` в конструкторе, и правка
+            # после него до счётчиков не доходила.
+            _verify_limits(opt)
         mirror = SiteMirror(a.out)
         run = TreeRun(a, opt, mirror, key, seeds, token, env, hosts, learn, area=area)
         if area and not area.win:
             run.admit_prune()
-        if _VERIFY:
-            opt["run"]["max_pages"] = 25
-            opt["run"]["max_assets"] = min(opt["run"]["max_assets"] or 5000, 5000)
         rc = run.run()
         if run.budget.unknown_response:
             primary_rc = _finish_unknown_response(run, rc)
