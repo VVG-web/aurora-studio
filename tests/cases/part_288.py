@@ -4975,10 +4975,24 @@ def test_web_migrate_refuses_symlinked_write_paths(tmp: Path):
     (case / "p/Sources/Web/old").mkdir()
     (case / "p/Sources/Web/old/index.md.part").symlink_to(outside)
     rc, out, text = _migrate(case)
-    assert rc == 2 and "unsafe-path" in text, text
+    assert rc == 2 and ("путь занят" in text or "unsafe-path" in text), text
     assert outside.read_bytes() == b"OUTSIDE-PART", "запись ушла по .part-ссылке"
     assert not (out / "old/index.md").exists(), "отказ оставил страницу"
     assert (out / "old.md").is_file(), "отказ удалил исходник"
+
+    # Сам писатель страницы тоже отказывает на `.part`-ссылке, даже если каталог свободен.
+    dst = tmp / "direct" / "index.md"
+    dst.parent.mkdir()
+    outside = tmp / "outside-direct.part"
+    outside.write_bytes(b"OUTSIDE-DIRECT")
+    (dst.parent / "index.md.part").symlink_to(outside)
+    header = "---\ncontent_sha256: " + "0" * 64 + "\n---\n\n"
+    src_page = case / "p/Sources/Web/old.md"
+    with contextlib.suppress(OSError):
+        W._copy_legacy_page(str(src_page), str(dst), header, 0,
+                            src_page.stat().st_size, {})
+    assert outside.read_bytes() == b"OUTSIDE-DIRECT", "писатель страницы ушёл по .part-ссылке"
+    assert not dst.exists(), "писатель страницы оставил файл после отказа"
 
     # журнал и карта переноса — ссылки на внешние файлы
     for name, target in (("journal", "web-migration.jsonl"),
@@ -5022,6 +5036,40 @@ def test_web_migrate_refuses_symlinked_write_paths(tmp: Path):
             pass
     assert outside.read_bytes() == b"OUTSIDE-ASSET", "копия вложения ушла по .part-ссылке"
     assert src.is_file(), "отказ удалил исходное вложение"
+
+
+@test
+def test_web_migrate_refuses_occupied_target(tmp: Path):
+    """SEC-04 / N2 (AC-15, AC-16): занятая страница с тем же slug не затирается.
+
+    `_migrate_layout_locked` проверял только `real_inside` целевого пути, но не
+    существование. Старая страница `old.md` молча заменяла уже лежащую `old/index.md`
+    (или чужой каталог `old/`), и данные исчезали без следа.
+    """
+    # Существующая страница с тем же slug
+    case = tmp / "page"
+    (case / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(case / "p/Sources/Web/old.md", "Текст страницы.")
+    foreign = case / "p/Sources/Web/old/index.md"
+    foreign.parent.mkdir()
+    foreign.write_text("FOREIGN-EXISTING\n", encoding="utf-8")
+    rc, out, text = _migrate(case)
+    assert rc == 2 and ("занят" in text or "unsafe-path" in text), text
+    assert foreign.read_text(encoding="utf-8") == "FOREIGN-EXISTING\n", "чужую страницу затёрли"
+    assert (out / "old.md").is_file(), "отказ удалил исходник"
+
+    # Каталог slug занят, страницы в нём нет
+    case = tmp / "dir"
+    (case / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(case / "p/Sources/Web/old.md", "Текст страницы.")
+    occupied = case / "p/Sources/Web/old/_files"
+    occupied.mkdir(parents=True)
+    (occupied / "foreign.txt").write_text("FOREIGN-DIR\n", encoding="utf-8")
+    rc, out, text = _migrate(case)
+    assert rc == 2 and ("занят" in text or "unsafe-path" in text), text
+    assert (occupied / "foreign.txt").read_text(encoding="utf-8") == "FOREIGN-DIR\n"
+    assert (out / "old.md").is_file(), "отказ удалил исходник"
+    assert not (out / "old/index.md").exists(), "отказ записал страницу"
 
 
 @test
