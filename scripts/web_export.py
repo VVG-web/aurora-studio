@@ -38,7 +38,6 @@ import os
 import re
 import secrets
 import signal
-import shutil
 import socket
 import ssl
 import stat
@@ -168,6 +167,7 @@ ASSET_DIR = "_files"         # с подчёркивания: движок не 
 PRE_TREE = ".pre-tree"       # старое плоское зеркало после миграции: отчёт и вложения
 RSS_MAX_KB = 262144          # RFC 0019 §3.11: предел памяти миграции, КБ
 MIGRATION_CHUNK = 64 * 1024  # потоковое чтение страницы/вложений
+MIGRATION_LINE_MAX = 8 * 1024 * 1024  # строка без перевода строки: держать в памяти не больше
 # Слова в адресе, по которым раздел опознаётся как ЛЕНТА: новости, пресс-релизы, блог.
 # Лента — поток событий, а не свод знания: «Встреча делегации» и «Назначен заместитель»
 # сущностями предметной области не являются. Признак угадывается по адресу и может быть
@@ -6213,7 +6213,7 @@ def _migration_plan(out, key):
         trusted = bool(meta["trusted"]) and policy.trusts(sp.hostname or "", url_port(url))
         feed = bool(meta["feed"]) and trusted
         plan.append({"from": name, "url": red, "full": url, "id": pid,
-                     "title": meta["title"], "trusted": trusted,
+                     "title": redact_markdown(meta["title"]), "trusted": trusted,
                      "feed": feed, "seed": seed_full,
                      "q": qh, "base": base, "state": state, "assets": assets})
     groups = {}
@@ -6350,41 +6350,67 @@ def _legacy_body_scan(path: str):
         return body_start, body_end, names
 
 
-def _hash_legacy_body(path: str, start: int, end: int):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        f.seek(start)
-        left = end - start
-        while left > 0:
-            chunk = f.read(min(MIGRATION_CHUNK, left))
-            if not chunk:
-                raise OSError("страница короче шапки")
-            h.update(chunk)
-            left -= len(chunk)
-    return h
+def _copy_redacted_body(f, g, left: int, digest) -> None:
+    """Тело старой страницы в новую без query, строкой за строкой (AC-14, B-2.1).
+
+    `redact_markdown` работает построчно: адрес в markdown не содержит перевода строки,
+    поэтому совпадение не рвётся на границе блока. Строка без `\\n` длиннее предела —
+    отказ: иначе пришлось бы держать в памяти файл целиком.
+    """
+    carry = ""
+    while left > 0:
+        chunk = f.read(min(MIGRATION_CHUNK, left))
+        if not chunk:
+            raise OSError("страница короче шапки")
+        left -= len(chunk)
+        text = carry + chunk.decode("utf-8", "surrogateescape")
+        cut = text.rfind("\n")
+        if cut < 0:
+            if len(text) > MIGRATION_LINE_MAX:
+                raise OSError("строка тела длиннее предела")
+            carry = text
+            continue
+        ready, carry = text[:cut + 1], text[cut + 1:]
+        data = redact_markdown(ready).encode("utf-8", "surrogateescape")
+        g.write(data)
+        digest.update(data)
+    if carry:
+        data = redact_markdown(carry).encode("utf-8", "surrogateescape")
+        g.write(data)
+        digest.update(data)
 
 
 def _copy_legacy_page(src: str, dst: str, header: str, start: int, end: int,
-                      assets: list) -> None:
-    """Пишет новую страницу потоком: шапка, тело, блок вложений; без буфера целиком."""
+                      assets: dict) -> str:
+    """Пишет новую страницу потоком: шапка, тело без query, блок вложений.
+
+    `content_sha256` в шапке — от записанного тела и вложений. Дайджест известен только
+    после тела, поэтому место под него в шапке фиксированной длины и переписывается
+    в конце: второго чтения страницы нет.
+    """
     tmp = dst + ".part"
+    h = hashlib.sha256()
+    hash_at = header.find("content_sha256: ")
+    if hash_at < 0:
+        raise OSError("шапка без content_sha256")
+    hash_at = len(header[:hash_at + len("content_sha256: ")].encode("utf-8"))
     try:
         with open(src, "rb") as f, open(tmp, "wb") as g:
             g.write(header.encode("utf-8"))
             f.seek(start)
-            left = end - start
-            while left > 0:
-                chunk = f.read(min(MIGRATION_CHUNK, left))
-                if not chunk:
-                    raise OSError("страница короче шапки")
-                g.write(chunk)
-                left -= len(chunk)
+            _copy_redacted_body(f, g, end - start, h)
             g.write(b"\n")
+            h.update(b"\n")
+            for name in sorted(assets):
+                h.update(b"\0" + name.encode("utf-8") + b"\0"
+                         + assets[name]["sha256"].encode("ascii"))
             if assets:
                 tail = ("\n\n## Вложения\n\n"
                         + "\n".join(f"- [{n}]({ASSET_DIR}/{n})" for n in sorted(assets))
                         + "\n")
                 g.write(tail.encode("utf-8"))
+            g.seek(hash_at)
+            g.write(h.hexdigest().encode("ascii"))
         os.replace(tmp, dst)
     except OSError:
         try:
@@ -6392,6 +6418,19 @@ def _copy_legacy_page(src: str, dst: str, header: str, start: int, end: int,
         except OSError:
             pass
         raise
+    return h.hexdigest()
+
+
+def _copy_redacted_file(src: str, dst: str) -> None:
+    """Копия старой страницы для отката — тоже без query (AC-14).
+
+    Резерв лежит в `.pre-tree/pages` внутри зеркала и попадает в git. Если оставить в нём
+    исходное тело, секрет из `?token=` переезжает из удалённого `old.md` в новый файл и
+    продолжает жить в репозитории. Откат возвращает уже очищенную страницу.
+    """
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(src, "rb") as f, open(dst, "wb") as g:
+        _copy_redacted_body(f, g, os.path.getsize(src), hashlib.sha256())
 
 
 def _move_legacy_asset(src: str, dst: str) -> None:
@@ -6509,11 +6548,6 @@ def _migrate_layout_locked(a, out) -> int:
                     return 2
                 assets[name] = {"sha256": _sha256_file(full),
                                 "bytes": os.path.getsize(full)}
-            h = _hash_legacy_body(src, body_start, body_end)
-            h.update(b"\n")
-            for name in sorted(assets):
-                h.update(b"\0" + name.encode("utf-8") + b"\0"
-                         + assets[name]["sha256"].encode("ascii"))
             manifest = {"version": 2, "shared": False, "assets": {}}
             for name in sorted(assets):
                 manifest["assets"][name] = {
@@ -6526,7 +6560,7 @@ def _migrate_layout_locked(a, out) -> int:
                    "title": p["title"] or p["url"], "seed": p["seed"],
                    "parent_id": "", "trusted": p["trusted"], "status": "complete",
                    "feed": p["feed"], "query_sha256": p["q"],
-                   "content_sha256": h.hexdigest(), "dir": page_dir}
+                   "content_sha256": "0" * 64, "dir": page_dir}
             header = page_header(rec) + f"# {_one_line(rec['title'])}\n\n"
             # Исходная плоская страница нужна откату байт-в-байт: перенесённая
             # страница уже имеет id и не считается старым layout.
@@ -6536,13 +6570,10 @@ def _migrate_layout_locked(a, out) -> int:
                 print(f"✗ unsafe-path: {backup_rel}")
                 return 2
             try:
-                os.makedirs(os.path.dirname(backup), exist_ok=True)
-                try:
-                    os.link(src, backup)
-                except OSError:
-                    shutil.copyfile(src, backup)
+                _copy_redacted_file(src, backup)
                 os.makedirs(os.path.dirname(page_full), exist_ok=True)
-                _copy_legacy_page(src, page_full, header, body_start, body_end, names)
+                rec["content_sha256"] = _copy_legacy_page(
+                    src, page_full, header, body_start, body_end, assets)
             except OSError as exc:
                 print(f"✗ {p['from']}: {exc}")
                 return 2
