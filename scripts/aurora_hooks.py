@@ -424,6 +424,10 @@ exec $PY "$SCAN" --scan-msg "$1"
 # случайные подстроки. Только по содержимому: имена файлов и сообщения коммитов — всегда.
 SKIP_PREFIXES = ("cockpit/vendor/",)
 SKIP_SUFFIXES = (".min.js", ".min.css", ".woff", ".woff2", ".ttf", ".map")
+# Публичный список суффиксов IANA — чужой справочник брендовых TLD. Название проекта может
+# совпасть с брендом, но это не внутреннее имя: файл не наш и править его нельзя.
+# Секреты в нём всё равно проверяются: исключение только для названий.
+PUBLIC_DATA = ("scripts/data/public_suffix_list.dat",)
 ZIP_CAP = 50 * 1024 * 1024        # больше — содержимое архива не читаем и пуш не открываем молча
 ARCHIVE_DEPTH = 3                 # архив в архиве: глубже не заходим и об этом говорим
 UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
@@ -706,6 +710,8 @@ def _scan_payload(pats: list, data: bytes, where: str, hits: dict, errors: list,
     в ANSI), сжатое и вложенное. `member` — содержимое внутри архива: там сырого скана не
     было, и текст читается целиком.
     """
+    if where in PUBLIC_DATA:
+        return
     if member:
         _scan_text(pats, data.decode("utf-8", "replace"), where, hits)
     head = data[:4096]
@@ -789,6 +795,8 @@ def _scan_blobs(pats: list, rng: list, hits: dict, errors: list) -> None:
         # у слияния перед полями стоит по двоеточию на родителя: `::100644 100644 100644 sha sha sha MM`
         n = len(f[0]) - len(f[0].lstrip(":"))
         if len(f) < 2 * n + 3 or "D" in f[2 * n + 2] or f[n] == "160000":   # удалён или подмодуль
+            continue
+        if path in PUBLIC_DATA:
             continue
         paths.setdefault(f[2 * n + 1], path)
     if not paths:
@@ -1024,6 +1032,8 @@ def scan_push(remote: str = "", hook: str = "") -> int:
                 # поставщиков — у кита нет «мест настроек», токен в любом файле пуша — утечка.
                 for rule, _n, shown in scan_secret_text(row[cols:], formats_only=True):
                     leaks.setdefault((path, rule), shown)
+                if path in PUBLIC_DATA:
+                    continue
                 forms = _forms(row)
                 for term, pat in pats:
                     if (path, term) not in hits and any(pat.search(f) for f in forms):
