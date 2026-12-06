@@ -6143,6 +6143,65 @@ def _plain_inside(out: str, rel: str) -> str:
     return full if stat.S_ISREG(info.st_mode) else ""
 
 
+def _real_under(root: str, rel: str) -> str:
+    """Путь внутри `root`, где ни один компонент не является ссылкой.
+
+    `real_inside` разрешает ссылки и проверяет только итог: ссылка на файл ВНУТРИ зеркала
+    проходит и подменяет цель записи. Для записи `realpath` обязан совпасть с путём от
+    `realpath(root)`. Корень-ссылка разрешается (на macOS `/var` -> `/private/var`).
+    """
+    full = real_inside(root, rel)
+    if not full:
+        return ""
+    expected = os.path.normpath(os.path.join(
+        os.path.realpath(root), (rel or "").lstrip("/\\")))
+    return full if os.path.normcase(full) == os.path.normcase(expected) else ""
+
+
+def _state_full(path: str) -> str:
+    root = os.getcwd()
+    return _real_under(root, os.path.relpath(os.path.abspath(path), root))
+
+
+def _ensure_state_dir() -> None:
+    if not _state_full(STATE_DIR):
+        raise OSError(f"unsafe-path: {STATE_DIR}")
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    if not _state_full(STATE_DIR):
+        raise OSError(f"unsafe-path: {STATE_DIR}")
+
+
+def _migration_guard(out: str) -> bool:
+    """Состояние переноса и `.pre-tree` не пишутся по ссылке (SEC-04, N1)."""
+    for path in (STATE_DIR, MIGRATION_JOURNAL, MIGRATION_MAP, MIGRATION_TMP):
+        if not _state_full(path):
+            print(f"web_export: unsafe-path: {path} — ссылка вне проекта")
+            return False
+    pre = _real_under(out, PRE_TREE)
+    if not pre:
+        print(f"web_export: unsafe-path: {PRE_TREE} — ссылка вне зеркала")
+        return False
+    if os.path.lexists(pre) and not stat.S_ISDIR(os.lstat(pre).st_mode):
+        print(f"web_export: unsafe-path: {PRE_TREE} — не каталог")
+        return False
+    return True
+
+
+def _open_private_tmp(path: str):
+    """Временный файл рядом с целью: не следовать ссылке и не затирать чужой `.part`."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"unsafe-path: {os.path.basename(path)} — не обычный файл")
+        os.unlink(path)
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+             | getattr(os, "O_NOFOLLOW", 0))
+    return os.fdopen(os.open(path, flags, 0o600), "wb")
+
+
 def _read_plain(out: str, rel: str, binary: bool = False):
     """Прочитать файл внутри зеркала, отказав на ссылке (`O_NOFOLLOW`)."""
     full = _plain_inside(out, rel)
@@ -6231,12 +6290,16 @@ def _migration_plan(out, key):
 
 
 def _write_migration_map(records):
-    os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = MIGRATION_TMP
-    with gzip.open(tmp, "wt", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    os.replace(tmp, MIGRATION_MAP)
+    _ensure_state_dir()
+    tmp = _state_full(MIGRATION_TMP)
+    dst = _state_full(MIGRATION_MAP)
+    if not tmp or not dst:
+        raise OSError(f"unsafe-path: {MIGRATION_MAP}")
+    with _open_private_tmp(tmp) as raw:
+        with gzip.GzipFile(fileobj=raw, mode="wb") as f:
+            for r in records:
+                f.write((json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8"))
+    os.replace(tmp, dst)
 
 
 def _append_migration_map(record) -> None:
@@ -6246,16 +6309,28 @@ def _append_migration_map(record) -> None:
     `os.remove` и картой оставляло перенесённые страницы без отката. Запись обязана
     пережить падение процесса, поэтому fsync до удаления исходника.
     """
-    os.makedirs(STATE_DIR, exist_ok=True)
-    with gzip.open(MIGRATION_MAP, "at", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
+    _ensure_state_dir()
+    full = _state_full(MIGRATION_MAP)
+    if not full:
+        raise OSError(f"unsafe-path: {MIGRATION_MAP}")
+    flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+             | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(os.open(full, flags, 0o600), "ab") as raw:
+        f = gzip.GzipFile(fileobj=raw, mode="wb")
+        f.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+        f.close()
+        raw.flush()
+        os.fsync(raw.fileno())
 
 
 def _journal(record):
-    os.makedirs(STATE_DIR, exist_ok=True)
-    with open(MIGRATION_JOURNAL, "a", encoding="utf-8") as f:
+    _ensure_state_dir()
+    full = _state_full(MIGRATION_JOURNAL)
+    if not full:
+        raise OSError(f"unsafe-path: {MIGRATION_JOURNAL}")
+    flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+             | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(os.open(full, flags, 0o600), "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
         f.flush()
         os.fsync(f.fileno())
@@ -6264,6 +6339,10 @@ def _journal(record):
 def migrate_layout(a) -> int:
     """План/apply/rollback старого плоского зеркала (RFC §3.9, AC-16)."""
     out = a.out
+    # Guard до lock: сам lock лежит в `.aurora/state`, и ссылка в этом каталоге увела бы
+    # запись PID наружу ещё до первой проверки состояния переноса (SEC-04, N1).
+    if not _migration_guard(out):
+        return 2
     # Перенос перекраивает всё дерево зеркала сразу, поэтому берёт тот же
     # `web-sync.lock`, что и публикация: иначе параллельный sync успевает дописать
     # страницу между планом и переездом, и её данные теряются при удалении.
@@ -6395,7 +6474,7 @@ def _copy_legacy_page(src: str, dst: str, header: str, start: int, end: int,
         raise OSError("шапка без content_sha256")
     hash_at = len(header[:hash_at + len("content_sha256: ")].encode("utf-8"))
     try:
-        with open(src, "rb") as f, open(tmp, "wb") as g:
+        with open(src, "rb") as f, _open_private_tmp(tmp) as g:
             g.write(header.encode("utf-8"))
             f.seek(start)
             _copy_redacted_body(f, g, end - start, h)
@@ -6428,9 +6507,18 @@ def _copy_redacted_file(src: str, dst: str) -> None:
     исходное тело, секрет из `?token=` переезжает из удалённого `old.md` в новый файл и
     продолжает жить в репозитории. Откат возвращает уже очищенную страницу.
     """
+    tmp = dst + ".part"
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    with open(src, "rb") as f, open(dst, "wb") as g:
-        _copy_redacted_body(f, g, os.path.getsize(src), hashlib.sha256())
+    try:
+        with open(src, "rb") as f, _open_private_tmp(tmp) as g:
+            _copy_redacted_body(f, g, os.path.getsize(src), hashlib.sha256())
+        os.replace(tmp, dst)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _move_legacy_asset(src: str, dst: str) -> None:
@@ -6444,7 +6532,7 @@ def _move_legacy_asset(src: str, dst: str) -> None:
             raise
     tmp = dst + ".part"
     try:
-        with open(src, "rb") as f, open(tmp, "wb") as g:
+        with open(src, "rb") as f, _open_private_tmp(tmp) as g:
             while True:
                 chunk = f.read(MIGRATION_CHUNK)
                 if not chunk:
@@ -6464,25 +6552,35 @@ def _move_legacy_asset(src: str, dst: str) -> None:
 
 def _seal_flat_tree(out: str) -> None:
     """Старый отчёт и корневые `_files` уходят в `.pre-tree`, чтобы не быть FOREIGN."""
-    pre = os.path.join(out, PRE_TREE)
+    pre = _real_under(out, PRE_TREE)
+    if not pre:
+        raise OSError(f"unsafe-path: {PRE_TREE} — ссылка вне зеркала")
     for name in ("update_log.md", ASSET_DIR):
         src = os.path.join(out, name)
         if not os.path.exists(src):
             continue
         os.makedirs(pre, exist_ok=True)
+        if not _real_under(out, PRE_TREE):
+            raise OSError(f"unsafe-path: {PRE_TREE} — ссылка вне зеркала")
         dst = os.path.join(pre, name)
+        if os.path.islink(dst):
+            raise OSError(f"unsafe-path: {PRE_TREE}/{name} — ссылка")
         if os.path.exists(dst):
             continue
         os.replace(src, dst)
 
 
 def _restore_flat_tree(out: str) -> None:
-    pre = os.path.join(out, PRE_TREE)
+    pre = _real_under(out, PRE_TREE)
+    if not pre:
+        raise OSError(f"unsafe-path: {PRE_TREE} — ссылка вне зеркала")
     if not os.path.isdir(pre):
         return
     for name in ("update_log.md", ASSET_DIR):
         src = os.path.join(pre, name)
         dst = os.path.join(out, name)
+        if os.path.islink(src) or os.path.islink(dst):
+            raise OSError(f"unsafe-path: {PRE_TREE}/{name} — ссылка")
         if os.path.exists(src) and not os.path.exists(dst):
             os.replace(src, dst)
     try:
@@ -6499,6 +6597,8 @@ def _rss_kb() -> int:
 
 
 def _migrate_layout_locked(a, out) -> int:
+    if not _migration_guard(out):
+        return 2
     if a.rollback:
         return _rollback_layout(a)
     # Ключ здесь только читается: если у старой страницы есть query, а ключа нет,
@@ -6521,8 +6621,13 @@ def _migrate_layout_locked(a, out) -> int:
             print(f"  {p['from']} → {p['slug']}/index.md  (id {p['id'][:20]}…)")
         print(f"\n(dry-run) страниц к переносу: {len(plan)}; "
               f"журнал: {MIGRATION_JOURNAL}, карта: {MIGRATION_MAP}")
-        _write_migration_map([{"step": "plan", "from": p["from"],
-                               "to": f"{p['slug']}/index.md", "id": p["id"]} for p in plan])
+        try:
+            _write_migration_map([{"step": "plan", "from": p["from"],
+                                   "to": f"{p['slug']}/index.md", "id": p["id"]}
+                                  for p in plan])
+        except OSError as exc:
+            print(f"web_export: {exc}")
+            return 2
         return 0
     done = []
     try:
@@ -6585,8 +6690,12 @@ def _migrate_layout_locked(a, out) -> int:
                    "assets": {n: assets[n]["sha256"] for n in sorted(assets)}}
             # Журнал и карта живут до переноса вложений и удаления исходника: падение
             # на любом шаге оставляет откату и старую страницу, и записи о переносе.
-            _journal(row)
-            _append_migration_map(row)
+            try:
+                _journal(row)
+                _append_migration_map(row)
+            except OSError as exc:
+                print(f"✗ состояние переноса не записано: {exc}")
+                return 2
             for name in names:
                 old = _plain_inside(out, f"{ASSET_DIR}/{name}")
                 new = real_inside(out, f"{page_dir}/{ASSET_DIR}/{name}")

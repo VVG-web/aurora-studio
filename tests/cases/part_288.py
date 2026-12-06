@@ -4954,6 +4954,77 @@ def test_web_migrate_redacts_query_in_the_body(tmp: Path):
 
 
 @test
+def test_web_migrate_refuses_symlinked_write_paths(tmp: Path):
+    """SEC-04 / N1 (AC-15, AC-16, AC-18): запись переноса не идёт по ссылке наружу.
+
+    `.part`, журнал, карта и `.pre-tree` открывались по фиксированным путям. Симлинк на
+    любом из них уводил запись за зеркало: внешний файл получал шапку страницы, JSON
+    журнала или gzip карты, а миграция возвращала 0. Отказ обязан быть до записи.
+    """
+    W = _w()
+
+    def legacy(case: Path) -> None:
+        (case / "p/Sources/Web").mkdir(parents=True)
+        _legacy_page(case / "p/Sources/Web/old.md", "Текст страницы.")
+
+    # `.part` страницы — ссылка на внешний файл
+    case = tmp / "part"
+    legacy(case)
+    outside = tmp / "outside-part.txt"
+    outside.write_bytes(b"OUTSIDE-PART")
+    (case / "p/Sources/Web/old").mkdir()
+    (case / "p/Sources/Web/old/index.md.part").symlink_to(outside)
+    rc, out, text = _migrate(case)
+    assert rc == 2 and "unsafe-path" in text, text
+    assert outside.read_bytes() == b"OUTSIDE-PART", "запись ушла по .part-ссылке"
+    assert not (out / "old/index.md").exists(), "отказ оставил страницу"
+    assert (out / "old.md").is_file(), "отказ удалил исходник"
+
+    # журнал и карта переноса — ссылки на внешние файлы
+    for name, target in (("journal", "web-migration.jsonl"),
+                         ("map", "web-migration.map.jsonl.gz")):
+        case = tmp / name
+        legacy(case)
+        state = case / "p/.aurora/state"
+        state.mkdir(parents=True)
+        outside = tmp / f"outside-{name}"
+        outside.write_bytes(b"")
+        (state / target).symlink_to(outside)
+        rc, out, text = _migrate(case)
+        assert rc == 2 and "unsafe-path" in text, (name, rc, text)
+        assert outside.read_bytes() == b"", f"{name}: состояние дописано наружу"
+        assert (out / "old.md").is_file(), f"{name}: отказ удалил исходник"
+        assert not (out / "old/index.md").exists(), f"{name}: отказ оставил страницу"
+
+    # `.pre-tree` — ссылка на внешний каталог
+    case = tmp / "pre"
+    legacy(case)
+    outside_dir = tmp / "outside-pre"
+    outside_dir.mkdir()
+    (case / "p/Sources/Web/.pre-tree").symlink_to(outside_dir)
+    rc, out, text = _migrate(case)
+    assert rc == 2 and "unsafe-path" in text, text
+    assert not any(outside_dir.rglob("*")), "запись ушла через .pre-tree"
+    assert (out / "old.md").is_file(), "отказ удалил исходник"
+
+    # Копия вложения на другой файловой системе тоже пишет через `.part`
+    src = tmp / "asset-src.pdf"
+    src.write_bytes(b"ASSET-BYTES")
+    dst = tmp / "asset-dst" / "doc.pdf"
+    dst.parent.mkdir()
+    outside = tmp / "outside-asset.part"
+    outside.write_bytes(b"OUTSIDE-ASSET")
+    (dst.parent / (dst.name + ".part")).symlink_to(outside)
+    with patch.object(W.os, "replace", side_effect=OSError(errno.EXDEV, "cross-device")):
+        try:
+            W._move_legacy_asset(str(src), str(dst))
+        except OSError:
+            pass
+    assert outside.read_bytes() == b"OUTSIDE-ASSET", "копия вложения ушла по .part-ссылке"
+    assert src.is_file(), "отказ удалил исходное вложение"
+
+
+@test
 def test_web_304_requires_matching_header_on_disk(tmp: Path):
     """SEC-06 / QA-04 (§3.4, §3.7, AC-5): 304 только при совпадении фактической шапки.
 
