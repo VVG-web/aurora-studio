@@ -237,6 +237,44 @@ def test_limit_admits_smaller_positive_level_wins(tmp: Path):
 
 
 @test
+def test_limit_admits_asset_reuse_does_not_consume_the_counter(tmp: Path):
+    """Повторное использование вложения не тратит счётчик: предел 1 на две страницы.
+
+    §6/AC-6, строка Assets: «N уникальных скачиваний … повторное использование
+    не увеличивает счётчик». Счётчик это проверяет только на уникальных вызовах
+    (`test_limit_admits_assets_boundary`), а путь повтора в прогоне не был
+    закреплён: `TreeRun._asset` выходит на `asset_seen` до `budget.asset()`
+    (`web_export.py:4226` против `4251`). Фикстура: две страницы ссылаются на
+    один и тот же адрес при `max_assets: 1` — единственном значении, на котором
+    подмена проверяема: при нуле счётчик нечем ограничить. Если бы повтор тратил
+    счётчик, вторая страница получила бы отказ и Stop; по факту обе ссылки на
+    месте, копия на диске одна, Stop нет.
+    """
+    from cases import part_288 as P
+
+    origin = "https://site.example/"
+    routes = {origin: P._page_links("/p1.html", "/same.jpg"),
+              origin + "p1.html": P._page_links("/same.jpg"),
+              origin + "same.jpg": b"shared-bytes"}
+    cfg = ("web:\n  schema: 2\n  max_assets: 1\n  pages:\n"
+           "    - url: https://site.example/\n      trusted: true\n"
+           "      depth: 1\n      width: 4\n")
+
+    rc, out, text = P._run(tmp, cfg, routes)
+    assert rc == 0, f"rc={rc}\n{text}"
+    report = (out / "update_log.md").read_text(encoding="utf-8")
+    assert re.findall(r"\*\*Stop:\*\* (\S+)", report) == ["-"], (
+        f"повтор вложения породил Stop: {report}")
+    stored = [p.name for p in (out / "_files").glob("*") if p.name != "manifest.json"]
+    assert len(stored) == 1, f"ждали одну копию вложения, на диске {stored}"
+    indexes = [p for p in out.rglob("index.md") if "_files" not in p.parts]
+    assert len(indexes) == 2, f"страниц {len(indexes)}, ждали 2"
+    for page in indexes:
+        assert stored[0].encode("utf-8") in page.read_bytes(), (
+            f"страница {page} не ссылается на единственную копию")
+
+
+@test
 def test_limit_admits_mixed_levels_win_in_a_real_run(tmp: Path):
     """Смешанный source/run в настоящем прогоне: граница уровня видна по факту.
 
