@@ -6354,33 +6354,117 @@ def _migration_claims_page(out: str, page_rel: str, pid: str) -> bool:
     head, _state = file_head(page)
     if head_scalar(head or "", "id") != pid:
         return False
+    return bool(_migration_record(page_rel, pid))
+
+
+def _migration_record(page_rel: str, pid: str) -> dict:
+    """Последняя запись `begin`/`apply` этой миграции для целевой страницы."""
     full = _state_full(MIGRATION_MAP)
     if not full:
-        return False
+        return {}
+    row = {}
     try:
         with gzip.open(full, "rt", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
                     continue
-                row = json.loads(line)
-                if (row.get("step") in ("begin", "apply")
-                        and row.get("to") == page_rel and row.get("id") == pid):
-                    return True
+                item = json.loads(line)
+                if (item.get("step") in ("begin", "apply")
+                        and item.get("to") == page_rel and item.get("id") == pid):
+                    row = item
     except (OSError, ValueError):
+        return {}
+    return row if isinstance(row, dict) else {}
+
+
+def _clear_own_partials(out: str, page_rel: str, pid: str, asset_names=()) -> bool:
+    """Убрать `.part` незавершённой копии, если карта подтверждает владение страницей.
+
+    Без записи `begin`/`apply` тот же `.part` может быть чужим: его не трогают, и
+    вызывающий код сообщает FOREIGN. После очистки пустые каталоги страницы и
+    вложений удаляются, чтобы повторный перенос не принял их за занятый путь.
+    """
+    rec = _migration_record(page_rel, pid)
+    if not rec:
         return False
+    page = _real_under(out, page_rel)
+    if not page:
+        raise OSError(f"unsafe-path: {page_rel} — ссылка вне зеркала")
+    if os.path.lexists(page):
+        page_plain = _plain_inside(out, page_rel)
+        if not page_plain:
+            raise OSError(f"unsafe-path: {page_rel} — не обычный файл")
+        head, _state = file_head(page_plain)
+        if head_scalar(head or "", "id") != pid:
+            return False
+    rels = [page_rel + ".part"]
+    backup_rel = rec.get("backup")
+    if isinstance(backup_rel, str) and backup_rel:
+        rels.append(backup_rel + ".part")
+    assets = rec.get("assets")
+    page_dir_rel = os.path.dirname(page_rel)
+    if isinstance(assets, dict):
+        asset_names = (*asset_names, *assets)
+    for name in asset_names:
+        if isinstance(name, str) and name:
+            rels.append(f"{page_dir_rel}/{ASSET_DIR}/{name}.part")
+    for rel in rels:
+        full = _real_under(out, rel)
+        if not full:
+            raise OSError(f"unsafe-path: {rel} — ссылка вне зеркала")
+        _remove_own_partial(full)
+    for rel in (page_dir_rel, f"{page_dir_rel}/{ASSET_DIR}"):
+        directory = _real_under(out, rel)
+        if not directory or not os.path.isdir(directory):
+            continue
+        for entry in sorted(os.listdir(directory)):
+            if entry.endswith(".part"):
+                full = _real_under(out, f"{rel}/{entry}")
+                if not full:
+                    raise OSError(f"unsafe-path: {rel}/{entry} — ссылка вне зеркала")
+                _remove_own_partial(full)
+    if os.path.lexists(page):
+        return True
+    page_dir = os.path.dirname(page)
+    for directory in (os.path.join(page_dir, ASSET_DIR), page_dir):
+        try:
+            os.rmdir(directory)
+        except OSError:
+            pass
+    return True
+
+
+def _has_named_partial(out: str, page_rel: str, backup_rel: str = "",
+                       asset_names=()) -> bool:
+    """Есть ли `.part` по точным именам плана: без чтения карты на каждой странице."""
+    rels = [page_rel + ".part"]
+    if backup_rel:
+        rels.append(backup_rel + ".part")
+    page_dir_rel = os.path.dirname(page_rel)
+    for name in asset_names:
+        if isinstance(name, str) and name:
+            rels.append(f"{page_dir_rel}/{ASSET_DIR}/{name}.part")
+    for rel in rels:
+        full = _real_under(out, rel)
+        if full and os.path.lexists(full):
+            return True
     return False
+
+
+def _remove_own_partial(path: str) -> None:
+    """Убрать `.part`, принадлежащий этой миграции; ссылку или каталог не трогать."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"unsafe-path: {os.path.basename(path)} — не обычный файл")
+    os.remove(path)
 
 
 def _open_private_tmp(path: str):
     """Временный файл рядом с целью: не следовать ссылке и не затирать чужой `.part`."""
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        info = None
-    if info is not None:
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError(f"unsafe-path: {os.path.basename(path)} — не обычный файл")
-        os.unlink(path)
+    _remove_own_partial(path)
     flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
              | getattr(os, "O_NOFOLLOW", 0))
     return os.fdopen(os.open(path, flags, 0o600), "wb")
@@ -6951,6 +7035,18 @@ def _rollback_begin(out: str, r: dict) -> int:
         print(f"✗ {page_rel}: путь занят ссылкой — откат остановлен")
         return 1
     files_dir = os.path.join(page_dir, ASSET_DIR)
+    has_part = _has_named_partial(out, page_rel, r.get("backup") or "")
+    if not has_part:
+        has_part = any(
+            os.path.isdir(directory)
+            and any(name.endswith(".part") for name in os.listdir(directory))
+            for directory in (page_dir, files_dir))
+    if has_part:
+        try:
+            _clear_own_partials(out, page_rel, pid)
+        except OSError as exc:
+            print(f"✗ {page_rel}: {exc}")
+            return 1
     if os.path.lexists(page_lex):
         page = _plain_inside(out, page_rel)
         if not page:
@@ -7104,6 +7200,20 @@ def _migrate_layout_locked(a, out) -> int:
                 if not src or not page_full:
                     print(f"✗ unsafe-path: {p['from']}")
                     return 2
+                backup_rel = f"{PRE_TREE}/pages/{src_rel}"
+                backup = real_inside(out, backup_rel)
+                if not backup:
+                    print(f"✗ unsafe-path: {backup_rel}")
+                    return 2
+                # Свои `.part` от прерванной копии (страница, резерв, вложение) убираются
+                # до проверки занятости: иначе повторный apply видит свой же хвост как
+                # FOREIGN, а успешный проход оставляет `.part` рядом с готовым файлом.
+                if _has_named_partial(out, page_rel, backup_rel, p.get("assets") or ()):
+                    try:
+                        _clear_own_partials(out, page_rel, p["id"],
+                                            p.get("assets") or ())
+                    except OSError:
+                        pass
                 # Чужой `slug/index.md` или каталог `slug/` перенос не затирает: совпадение
                 # slug не доказывает, что это прежний результат ЭТОГО переноса (N2).
                 if ((os.path.lexists(page_full) or os.path.lexists(os.path.join(out, page_dir)))
@@ -7112,11 +7222,6 @@ def _migrate_layout_locked(a, out) -> int:
                     return 2
                 # Запись `begin` до первой записи в дерево: падение между копией страницы и
                 # `apply` иначе оставляло `slug/index.md`, которого карта не знает (B-2.2).
-                backup_rel = f"{PRE_TREE}/pages/{src_rel}"
-                backup = real_inside(out, backup_rel)
-                if not backup:
-                    print(f"✗ unsafe-path: {backup_rel}")
-                    return 2
                 try:
                     _append_migration_map({"step": "begin", "from": p["from"],
                                            "to": page_rel, "id": p["id"],
@@ -7307,6 +7412,13 @@ def _rollback_layout(a) -> int:
                 print(f"✗ {r['to']} изменён после переноса — откат остановлен")
                 return 1
             page_dir = os.path.dirname(page)
+            if _has_named_partial(a.out, page_rel, r.get("backup") or "",
+                                  r.get("assets") or ()):
+                try:
+                    _clear_own_partials(a.out, page_rel, r.get("id") or "")
+                except OSError as exc:
+                    print(f"✗ {page_rel}: {exc}")
+                    return 1
             manifest = load_manifest(a.out, os.path.dirname(page_rel))
             for name, sha in (r.get("assets") or {}).items():
                 entry = (manifest.get("assets") or {}).get(name)

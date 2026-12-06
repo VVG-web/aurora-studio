@@ -5428,6 +5428,94 @@ def test_web_migrate_rollback_cleans_crash_orphans_and_pre_tree(tmp: Path):
 
 
 @test
+def test_web_migrate_recovers_own_page_and_backup_parts(tmp: Path):
+    """P-1: падение внутри копии страницы/резерва не блокирует повтор и откат.
+
+    `_copy_legacy_page`/`_copy_redacted_file` оставляют `.part` при падении до
+    `os.replace`. Begin-запись доказывает, что каталог и резерв принадлежат этой
+    миграции, поэтому повторный apply удаляет свой `.part` и продолжает, а rollback
+    убирает его перед `rmdir`. Чужой `index.md.part` без begin остаётся FOREIGN.
+    """
+    W = _w()
+
+    def crash_page(_src, dst, *_a, **_kw):
+        Path(dst + ".part").write_bytes(b"PARTIAL-PAGE")
+        raise KeyboardInterrupt("inside page copy")
+
+    def crash_backup(_src, dst):
+        Path(dst + ".part").parent.mkdir(parents=True, exist_ok=True)
+        Path(dst + ".part").write_bytes(b"PARTIAL-BACKUP")
+        raise KeyboardInterrupt("inside backup copy")
+
+    for name, patched, maker, rollback in (
+            ("page-retry", "_copy_legacy_page", crash_page, False),
+            ("page-rollback", "_copy_legacy_page", crash_page, True),
+            ("backup-retry", "_copy_redacted_file", crash_backup, False),
+            ("backup-rollback", "_copy_redacted_file", crash_backup, True)):
+        case = tmp / name
+        (case / "p/Sources/Web").mkdir(parents=True)
+        _legacy_page(case / "p/Sources/Web/old.md", "Текст страницы.")
+        with patch.object(W, patched, maker), contextlib.suppress(KeyboardInterrupt):
+            _migrate(case)
+        out = case / "p/Sources/Web"
+        assert list(out.rglob("*.part")), f"{name}: сценарий не оставил .part"
+        argv = ("--migrate-layout", "--rollback") if rollback else (
+            "--migrate-layout", "--apply")
+        rc, out, text = _migrate(case, argv)
+        assert rc == 0, (name, text)
+        if rollback:
+            assert (out / "old.md").is_file(), (name, text)
+        else:
+            assert (out / "old/index.md").is_file(), (name, text)
+        assert not list(out.rglob("*.part")), (name, "остался .part")
+
+    # Чужой regular `.part` без begin — FOREIGN, а не «свой».
+    foreign = tmp / "foreign"
+    (foreign / "p/Sources/Web/old").mkdir(parents=True)
+    _legacy_page(foreign / "p/Sources/Web/old.md", "Текст страницы.")
+    foreign_part = foreign / "p/Sources/Web/old/index.md.part"
+    foreign_part.write_bytes(b"FOREIGN-PART")
+    rc, out, text = _migrate(foreign)
+    assert rc == 2 and "занят" in text, text
+    assert foreign_part.read_bytes() == b"FOREIGN-PART", "чужой .part удалён"
+    assert (out / "old.md").is_file(), "отказ удалил исходник"
+
+
+@test
+def test_web_migrate_recovers_own_asset_part(tmp: Path):
+    """P-1: `.part` вложения после падения убирается и при повторе, и при откате."""
+    W = _w()
+
+    def crash_asset(src, dst):
+        Path(dst + ".part").parent.mkdir(parents=True, exist_ok=True)
+        Path(dst + ".part").write_bytes(Path(src).read_bytes()[:4])
+        raise KeyboardInterrupt("inside asset move")
+
+    for name, rollback in (("asset-retry", False), ("asset-rollback", True)):
+        case = tmp / name
+        (case / "p/Sources/Web/_files").mkdir(parents=True)
+        (case / "p/Sources/Web/_files/doc.pdf").write_bytes(b"%PDF-1.4 partial")
+        _legacy_page(case / "p/Sources/Web/old.md", "[x](_files/doc.pdf)")
+        with patch.object(W, "_move_legacy_asset", crash_asset), \
+                contextlib.suppress(KeyboardInterrupt):
+            _migrate(case)
+        out = case / "p/Sources/Web"
+        assert list(out.rglob("*.part")), f"{name}: сценарий не оставил .part"
+        argv = ("--migrate-layout", "--rollback") if rollback else (
+            "--migrate-layout", "--apply")
+        rc, out, text = _migrate(case, argv)
+        assert rc == 0, (name, text)
+        if rollback:
+            assert (out / "old.md").is_file(), (name, text)
+            assert (out / "_files/doc.pdf").read_bytes() == b"%PDF-1.4 partial", (name, text)
+        else:
+            assert (out / "old/index.md").is_file(), (name, text)
+            assert (out / "old/_files/doc.pdf").read_bytes() == b"%PDF-1.4 partial", \
+                (name, text)
+        assert not list(out.rglob("*.part")), (name, "остался .part")
+
+
+@test
 def test_web_304_requires_matching_header_on_disk(tmp: Path):
     """SEC-06 / QA-04 (§3.4, §3.7, AC-5): 304 только при совпадении фактической шапки.
 
