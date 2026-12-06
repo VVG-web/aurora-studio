@@ -563,6 +563,7 @@ class Report:
     files: int = 0          # сколько файлов просмотрено в зеркалах и папках
     partial: bool = False   # обход упёрся в потолок или папку не открыли: проверено частично
     current: str = ""       # система этой машины: её корень настоящий, остальные — допущения
+    unreadable: bool = False  # конфиг или хотя бы одна папка не открылись: обход не полный
 
     def keys(self) -> list:
         """Строки конфига с находками — без повторов, в порядке находок."""
@@ -574,8 +575,15 @@ class Report:
                 "partial": self.partial, "current": self.current}
 
     def api(self) -> dict:
-        """Ответ панели: те же находки без русских подписей."""
-        return dict(self.as_dict(), findings=[f.api() for f in self.findings])
+        """Ответ панели: те же находки без русских подписей.
+
+        `interactive_paths_complete` — предикат RFC 0020 §4.1: обход завершён штатно
+        (`partial` не выставлен, ни одна папка не осталась нечитаемой) и конфиг проекта
+        прочитан. Пока он ложен, панель не имеет права говорить «находок нет»: показываются
+        «проверено частично» или «не проверено».
+        """
+        return dict(self.as_dict(), findings=[f.api() for f in self.findings],
+                    interactive_paths_complete=not (self.partial or self.unreadable) and self.resources > 0)
 
 
 class _Owner:
@@ -658,6 +666,7 @@ def _check_folder(root: str, res: Res, models: dict, scans: dict, left: list, re
     sc = scans.get(cache_key) if scannable else None
     if sc and sc.unreadable:
         report.partial = True       # папку не открыли (права): «всё помещается» по такой папке не говорится
+        report.unreadable = True    # и предикат полноты (`interactive_paths_complete`) ложен
     owner = _Owner(res)
     # Тали: строка внутри источника и её доля зеркала. Корни Confluence — по состоянию синка.
     tallies = []
@@ -775,7 +784,8 @@ def assess(root: str, roots: dict | None = None, current: str | None = None) -> 
         with open(os.path.join(root, "aurora.config.yaml"), encoding="utf-8", errors="ignore") as f:
             text = f.read()
     except OSError:
-        return Report([], root_models(root, current, roots), current=current)
+        # Конфиг не открылся: обход не завершён, и «находок нет» по нему не говорится.
+        return Report([], root_models(root, current, roots), current=current, unreadable=True)
     models = root_models(root, current, roots)
     res = resources(root, text, config_items(text))
     report = Report([], models, resources=len(res), current=current)
