@@ -6479,10 +6479,13 @@ def _migration_plan(out, key):
                 sp = urllib.parse.urlsplit(url)
                 trusted = bool(meta["trusted"]) and policy.trusts(sp.hostname or "", url_port(url))
                 feed = bool(meta["feed"]) and trusted
+                st = os.stat(full)
                 row = {"from": name, "url": red, "id": pid,
                        "title": redact_markdown(meta["title"]), "trusted": trusted,
                        "feed": feed, "seed": seed_full, "q": qh,
                        "state": state, "assets": assets,
+                       "body_start": scan[0], "body_end": scan[1],
+                       "size": st.st_size, "mtime_ns": st.st_mtime_ns,
                        "slug": unique_slug(slug_from_url(url), pid, taken)}
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 count += 1
@@ -6513,11 +6516,14 @@ def _write_migration_map(records):
 
 
 _MIGRATION_PENDING = {"journal": 0, "map": 0}
+_MIGRATION_BUFFER = {"journal": [], "map": []}
 
 
 def _reset_migration_logs() -> None:
     _MIGRATION_PENDING["journal"] = 0
     _MIGRATION_PENDING["map"] = 0
+    _MIGRATION_BUFFER["journal"].clear()
+    _MIGRATION_BUFFER["map"].clear()
 
 
 def _fsync_migration(path) -> None:
@@ -6527,9 +6533,37 @@ def _fsync_migration(path) -> None:
         os.fsync(f.fileno())
 
 
+def _write_migration_records(path: str, records: list, kind: str) -> None:
+    """Записать пакет записей журнала или карты одним открытием файла."""
+    if not records:
+        return
+    _ensure_state_dir()
+    full = _state_full(path)
+    if not full:
+        raise OSError(f"unsafe-path: {path}")
+    flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+             | getattr(os, "O_NOFOLLOW", 0))
+    if kind == "map":
+        with os.fdopen(os.open(full, flags, 0o600), "ab") as raw:
+            f = gzip.GzipFile(fileobj=raw, mode="wb")
+            for record in records:
+                f.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+            f.close()
+            raw.flush()
+        return
+    with os.fdopen(os.open(full, flags, 0o600), "a", encoding="utf-8") as f:
+        for record in records:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.flush()
+
+
 def _sync_migration_logs() -> None:
-    """Чекпоинт §3.11: fsync пакетом перед удалением пакета исходников."""
+    """Чекпоинт §3.11: записать пакет и столкнуть его на диск до удаления исходников."""
     for kind, path in (("journal", MIGRATION_JOURNAL), ("map", MIGRATION_MAP)):
+        records = _MIGRATION_BUFFER[kind]
+        if records:
+            _write_migration_records(path, records, kind)
+            records.clear()
         if _MIGRATION_PENDING[kind]:
             _fsync_migration(path)
             _MIGRATION_PENDING[kind] = 0
@@ -6542,37 +6576,21 @@ def _note_migration_log(kind: str) -> None:
 
 
 def _append_migration_map(record) -> None:
-    """Дописать одну запись переноса в карту; fsync — чекпоинтом §3.11.
+    """Дописать запись переноса в карту; `begin` — сразу, `apply` — пакетом.
 
-    Карта писалась один раз в конце, после удаления всех исходников: падение между
-    `os.remove` и картой оставляло перенесённые страницы без отката. Запись обязана
-    попасть в файл до удаления исходника; на диск пакет столкивается перед удалением
-    пакета, а не на каждую строку: на 100 000 страниц fsync на запись — это часы.
+    `begin` должен попасть в файл до первой записи в дерево (B-2.2). `apply` можно
+    копить до чекпоинта: исходник удаляется только после `_sync_migration_logs`,
+    поэтому окно падения закрыто, а открытий файла на 100 000 страниц втрое меньше.
     """
-    _ensure_state_dir()
-    full = _state_full(MIGRATION_MAP)
-    if not full:
-        raise OSError(f"unsafe-path: {MIGRATION_MAP}")
-    flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
-             | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(os.open(full, flags, 0o600), "ab") as raw:
-        f = gzip.GzipFile(fileobj=raw, mode="wb")
-        f.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
-        f.close()
-        raw.flush()
+    if record.get("step") == "begin":
+        _write_migration_records(MIGRATION_MAP, [record], "map")
+    else:
+        _MIGRATION_BUFFER["map"].append(record)
     _note_migration_log("map")
 
 
 def _journal(record):
-    _ensure_state_dir()
-    full = _state_full(MIGRATION_JOURNAL)
-    if not full:
-        raise OSError(f"unsafe-path: {MIGRATION_JOURNAL}")
-    flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
-             | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(os.open(full, flags, 0o600), "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        f.flush()
+    _MIGRATION_BUFFER["journal"].append(record)
     _note_migration_log("journal")
 
 
@@ -6750,6 +6768,12 @@ def _copy_redacted_file(src: str, dst: str) -> None:
     """
     tmp = dst + ".part"
     os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if _backup_can_be_hardlink(src):
+        try:
+            os.link(src, dst)
+            return
+        except OSError:
+            pass
     try:
         with open(src, "rb") as f, _open_private_tmp(tmp) as g:
             _copy_redacted_body(f, g, os.path.getsize(src), hashlib.sha256())
@@ -6760,6 +6784,26 @@ def _copy_redacted_file(src: str, dst: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _backup_can_be_hardlink(src: str) -> bool:
+    """Резерв можно связать с исходником: редакция не изменит ни одного байта.
+
+    Сравнивается точный результат `redact_markdown`: заголовок `#` не мешает, а
+    query, fragment и userinfo в ссылке дают различие и уходят в копию. Большая
+    страница не читается целиком — для неё остаётся потоковая копия.
+    """
+    try:
+        if os.path.getsize(src) > PAGE_MAX_BYTES:
+            return False
+    except OSError:
+        return False
+    try:
+        with open(src, encoding="utf-8", errors="surrogateescape") as f:
+            text = f.read()
+    except OSError:
+        return False
+    return redact_markdown(text) == text
 
 
 def _move_legacy_asset(src: str, dst: str) -> None:
@@ -7080,11 +7124,20 @@ def _migrate_layout_locked(a, out) -> int:
                 except OSError as exc:
                     print(f"✗ состояние переноса не записано: {exc}")
                     return 2
-                scan = _legacy_body_scan(src)
-                if scan is None:
-                    print(f"✗ unsafe-path: {p['from']} — разметка не читается потоком")
-                    return 2
-                body_start, body_end, names = scan
+                src_st = os.stat(src)
+                body_start = p.get("body_start")
+                body_end = p.get("body_end")
+                names = p.get("assets")
+                if (not isinstance(body_start, int) or not isinstance(body_end, int)
+                        or not isinstance(names, list)
+                        or not all(isinstance(n, str) for n in names)
+                        or src_st.st_size != p.get("size")
+                        or src_st.st_mtime_ns != p.get("mtime_ns")):
+                    scan = _legacy_body_scan(src)
+                    if scan is None:
+                        print(f"✗ unsafe-path: {p['from']} — разметка не читается потоком")
+                        return 2
+                    body_start, body_end, names = scan
                 assets = {}
                 for name in names:
                     full = _plain_inside(out, f"{ASSET_DIR}/{name}")
@@ -7117,7 +7170,9 @@ def _migrate_layout_locked(a, out) -> int:
                 except OSError as exc:
                     print(f"✗ {p['from']}: {exc}")
                     return 2
-                save_manifest(out, page_dir, manifest)
+                files_dir = os.path.join(out, page_dir, ASSET_DIR)
+                if assets or os.path.lexists(os.path.join(files_dir, "manifest.json")):
+                    save_manifest(out, page_dir, manifest)
                 st = os.stat(page_full)
                 row = {"step": "apply", "from": p["from"], "to": page_rel, "id": p["id"],
                        "size": st.st_size, "mtime": int(st.st_mtime),
@@ -7267,8 +7322,10 @@ def _rollback_layout(a) -> int:
             if foreign:
                 print(f"✗ {r['to']}: новые файлы {sorted(foreign)} — откат остановлен")
                 return 1
-            extra = set(os.listdir(os.path.join(page_dir, ASSET_DIR))) - {
-                "manifest.json"} - set(manifest.get("assets") or {})
+            files_dir = os.path.join(page_dir, ASSET_DIR)
+            extra = (set(os.listdir(files_dir)) - {"manifest.json"}
+                     - set(manifest.get("assets") or {})
+                     if os.path.isdir(files_dir) else set())
             if extra:
                 print(f"✗ {r['to']}: FOREIGN {sorted(extra)} — откат остановлен")
                 return 1
