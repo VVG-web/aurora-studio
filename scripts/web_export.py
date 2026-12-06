@@ -3761,6 +3761,7 @@ class TreeRun:
             "content_sha256": known.get("content_sha256") or "",
             "status": known.get("status", "complete"),
             "id_scheme": str(known.get("id_scheme", "1")),
+            "source_kind": "web",
         }
         for key, value in want.items():
             if (head_scalar(head, key) or "") != value:

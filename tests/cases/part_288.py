@@ -5264,6 +5264,15 @@ def test_web_304_requires_matching_header_on_disk(tmp: Path):
     assert "не менялась" not in text, "304 принял подменённый url"
     assert "url: https://site.example/" in index.read_text(encoding="utf-8"), "url не восстановлен"
 
+    # `source_kind` решает, доверять ли источнику: подмена тоже не переживает 304.
+    forged = original.replace("source_kind: web", "source_kind: raw", 1)
+    assert forged != original
+    index.write_text(forged, encoding="utf-8")
+    rc, out, text = _run(tmp, _cfg(0, 0), routes)
+    assert rc == 0, text
+    assert "не менялась" not in text, "304 принял подменённый source_kind"
+    assert "source_kind: web" in index.read_text(encoding="utf-8"), "source_kind не восстановлен"
+
     # Поле манифеста вложения подменено: сверяются все поля, а не только имена.
     man_path = out / "site.example" / "_files" / "manifest.json"
     man = json.loads(man_path.read_text(encoding="utf-8"))
