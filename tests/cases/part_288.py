@@ -5482,6 +5482,51 @@ def test_web_migrate_recovers_own_page_and_backup_parts(tmp: Path):
 
 
 @test
+def test_web_migrate_keeps_foreign_part_next_to_own_part(tmp: Path):
+    """P-2: очистка своих `.part` не трогает чужой `other.part` в каталоге страницы.
+
+    Прежняя очистка удаляла любой `*.part` внутри `slug/` и `_files/`. Теперь
+    удаляются только точные имена плана (страница, резерв, вложения), а чужой
+    `other.part` остаётся и блокирует перенос как FOREIGN.
+    """
+    W = _w()
+
+    def crash_page(_src, dst, *_a, **_kw):
+        Path(dst + ".part").write_bytes(b"PARTIAL-PAGE")
+        raise KeyboardInterrupt("inside page copy")
+
+    case = tmp / "foreign-part"
+    (case / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(case / "p/Sources/Web/old.md", "Текст страницы.")
+    with patch.object(W, "_copy_legacy_page", crash_page), \
+            contextlib.suppress(KeyboardInterrupt):
+        _migrate(case)
+    out = case / "p/Sources/Web"
+    own = out / "old/index.md.part"
+    foreign = out / "old/other.part"
+    assert own.is_file(), "сценарий не оставил свой .part"
+    foreign.write_bytes(b"FOREIGN-PART")
+
+    rc, out, text = _migrate(case)
+    assert rc == 2 and "занят" in text, text
+    assert not own.exists(), "свой .part не убран"
+    assert foreign.read_bytes() == b"FOREIGN-PART", "чужой other.part удалён"
+    assert (out / "old.md").is_file(), "отказ удалил исходник"
+
+    # Завершённая страница с чужим `.part` тоже не откатывается молча.
+    done = tmp / "foreign-part-done"
+    (done / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(done / "p/Sources/Web/old.md", "Текст страницы.")
+    rc, out, text = _migrate(done)
+    assert rc == 0, text
+    foreign = out / "old/other.part"
+    foreign.write_bytes(b"FOREIGN-PART")
+    rc, out, text = _migrate(done, ("--migrate-layout", "--rollback"))
+    assert rc == 1 and "other.part" in text, text
+    assert foreign.read_bytes() == b"FOREIGN-PART", "откат удалил чужой other.part"
+
+
+@test
 def test_web_migrate_recovers_own_asset_part(tmp: Path):
     """P-1: `.part` вложения после падения убирается и при повторе, и при откате."""
     W = _w()

@@ -6341,7 +6341,7 @@ def _migration_guard(out: str) -> bool:
     return True
 
 
-def _migration_claims_page(out: str, page_rel: str, pid: str) -> bool:
+def _migration_claims_page(out: str, page_rel: str, pid: str, index=None) -> bool:
     """Целевая страница — прежний результат этого же переноса (продолжение после падения).
 
     Совпадение slug само по себе ничего не доказывает: в дереве могла уже лежать чужая
@@ -6354,37 +6354,50 @@ def _migration_claims_page(out: str, page_rel: str, pid: str) -> bool:
     head, _state = file_head(page)
     if head_scalar(head or "", "id") != pid:
         return False
-    return bool(_migration_record(page_rel, pid))
+    return bool(_migration_record(page_rel, pid, index))
 
 
-def _migration_record(page_rel: str, pid: str) -> dict:
+def _migration_record(page_rel: str, pid: str, index=None) -> dict:
     """Последняя запись `begin`/`apply` этой миграции для целевой страницы."""
+    if index is not None:
+        row = index.get((page_rel, pid), {})
+        return row if isinstance(row, dict) else {}
+    return _migration_index().get((page_rel, pid), {})
+
+
+def _migration_index() -> dict:
+    """Однопроходный индекс `(to, id)` → последняя `begin`/`apply` запись карты.
+
+    Восстановление после падения не должно перечитывать всю карту на каждую
+    страницу: иначе 1000 ожидающих страниц дают O(страниц × карта).
+    """
     full = _state_full(MIGRATION_MAP)
     if not full:
         return {}
-    row = {}
+    index = {}
     try:
         with gzip.open(full, "rt", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
                     continue
                 item = json.loads(line)
-                if (item.get("step") in ("begin", "apply")
-                        and item.get("to") == page_rel and item.get("id") == pid):
-                    row = item
+                if (isinstance(item, dict)
+                        and item.get("step") in ("begin", "apply")):
+                    index[(item.get("to"), item.get("id"))] = item
     except (OSError, ValueError):
         return {}
-    return row if isinstance(row, dict) else {}
+    return index
 
 
-def _clear_own_partials(out: str, page_rel: str, pid: str, asset_names=()) -> bool:
+def _clear_own_partials(out: str, page_rel: str, pid: str, asset_names=(),
+                        index=None) -> bool:
     """Убрать `.part` незавершённой копии, если карта подтверждает владение страницей.
 
     Без записи `begin`/`apply` тот же `.part` может быть чужим: его не трогают, и
     вызывающий код сообщает FOREIGN. После очистки пустые каталоги страницы и
     вложений удаляются, чтобы повторный перенос не принял их за занятый путь.
     """
-    rec = _migration_record(page_rel, pid)
+    rec = _migration_record(page_rel, pid, index)
     if not rec:
         return False
     page = _real_under(out, page_rel)
@@ -6403,26 +6416,18 @@ def _clear_own_partials(out: str, page_rel: str, pid: str, asset_names=()) -> bo
         rels.append(backup_rel + ".part")
     assets = rec.get("assets")
     page_dir_rel = os.path.dirname(page_rel)
+    names = [name for name in asset_names if isinstance(name, str) and name]
     if isinstance(assets, dict):
-        asset_names = (*asset_names, *assets)
-    for name in asset_names:
-        if isinstance(name, str) and name:
-            rels.append(f"{page_dir_rel}/{ASSET_DIR}/{name}.part")
+        names.extend(assets)
+    rels.extend(f"{page_dir_rel}/{ASSET_DIR}/{name}.part"
+                for name in set(names))
     for rel in rels:
+        if not os.path.lexists(os.path.join(out, rel.lstrip("/\\"))):
+            continue
         full = _real_under(out, rel)
         if not full:
             raise OSError(f"unsafe-path: {rel} — ссылка вне зеркала")
         _remove_own_partial(full)
-    for rel in (page_dir_rel, f"{page_dir_rel}/{ASSET_DIR}"):
-        directory = _real_under(out, rel)
-        if not directory or not os.path.isdir(directory):
-            continue
-        for entry in sorted(os.listdir(directory)):
-            if entry.endswith(".part"):
-                full = _real_under(out, f"{rel}/{entry}")
-                if not full:
-                    raise OSError(f"unsafe-path: {rel}/{entry} — ссылка вне зеркала")
-                _remove_own_partial(full)
     if os.path.lexists(page):
         return True
     page_dir = os.path.dirname(page)
@@ -6436,7 +6441,7 @@ def _clear_own_partials(out: str, page_rel: str, pid: str, asset_names=()) -> bo
 
 def _has_named_partial(out: str, page_rel: str, backup_rel: str = "",
                        asset_names=()) -> bool:
-    """Есть ли `.part` по точным именам плана: без чтения карты на каждой странице."""
+    """Есть ли `.part` по точным именам плана: по одному `lstat`, без `realpath`."""
     rels = [page_rel + ".part"]
     if backup_rel:
         rels.append(backup_rel + ".part")
@@ -6445,8 +6450,7 @@ def _has_named_partial(out: str, page_rel: str, backup_rel: str = "",
         if isinstance(name, str) and name:
             rels.append(f"{page_dir_rel}/{ASSET_DIR}/{name}.part")
     for rel in rels:
-        full = _real_under(out, rel)
-        if full and os.path.lexists(full):
+        if os.path.lexists(os.path.join(out, rel.lstrip("/\\"))):
             return True
     return False
 
@@ -7016,7 +7020,7 @@ def _same_bytes(left: str, right: str) -> bool:
         return False
 
 
-def _rollback_begin(out: str, r: dict) -> int:
+def _rollback_begin(out: str, r: dict, index=None) -> int:
     """Откатить запись `begin`: убрать частичную страницу, вернуть исходник (B-2.2)."""
     page_rel = r["to"]
     old_rel = r["from"]
@@ -7043,7 +7047,7 @@ def _rollback_begin(out: str, r: dict) -> int:
             for directory in (page_dir, files_dir))
     if has_part:
         try:
-            _clear_own_partials(out, page_rel, pid)
+            _clear_own_partials(out, page_rel, pid, index=index)
         except OSError as exc:
             print(f"✗ {page_rel}: {exc}")
             return 1
@@ -7183,6 +7187,7 @@ def _migrate_layout_locked(a, out) -> int:
         rss = _report_migration_rss()
         return 2 if _migration_over_budget(rss) else 0
     _reset_migration_logs()
+    migration_index = _migration_index()
     moved = 0
     pending = []
     rss = 0
@@ -7211,13 +7216,14 @@ def _migrate_layout_locked(a, out) -> int:
                 if _has_named_partial(out, page_rel, backup_rel, p.get("assets") or ()):
                     try:
                         _clear_own_partials(out, page_rel, p["id"],
-                                            p.get("assets") or ())
+                                            p.get("assets") or (), migration_index)
                     except OSError:
                         pass
                 # Чужой `slug/index.md` или каталог `slug/` перенос не затирает: совпадение
                 # slug не доказывает, что это прежний результат ЭТОГО переноса (N2).
                 if ((os.path.lexists(page_full) or os.path.lexists(os.path.join(out, page_dir)))
-                        and not _migration_claims_page(out, page_rel, p["id"])):
+                        and not _migration_claims_page(out, page_rel, p["id"],
+                                                       migration_index)):
                     print(f"✗ {page_rel}: путь занят — перенос остановлен")
                     return 2
                 # Запись `begin` до первой записи в дерево: падение между копией страницы и
@@ -7359,6 +7365,7 @@ def _rollback_layout(a) -> int:
         print(f"web_export: unsafe-path: {MIGRATION_ROLLBACK_TMP} — ссылка вне проекта")
         return 2
     applied = set()
+    migration_index = {}
     try:
         with gzip.open(MIGRATION_MAP, "rt", encoding="utf-8") as f, \
                 _open_private_tmp(rows_path) as raw, \
@@ -7372,6 +7379,7 @@ def _rollback_layout(a) -> int:
                     continue
                 if step == "apply":
                     applied.add(row.get("to"))
+                migration_index[(row.get("to"), row.get("id"))] = row
                 out.write(line if line.endswith("\n") else line + "\n")
     except (OSError, ValueError) as e:
         try:
@@ -7390,7 +7398,7 @@ def _rollback_layout(a) -> int:
             if r.get("step") == "begin":
                 if r.get("to") in applied:
                     continue
-                rc = _rollback_begin(a.out, r)
+                rc = _rollback_begin(a.out, r, migration_index)
                 if rc:
                     return rc
                 continue
@@ -7415,7 +7423,8 @@ def _rollback_layout(a) -> int:
             if _has_named_partial(a.out, page_rel, r.get("backup") or "",
                                   r.get("assets") or ()):
                 try:
-                    _clear_own_partials(a.out, page_rel, r.get("id") or "")
+                    _clear_own_partials(a.out, page_rel, r.get("id") or "",
+                                        index=migration_index)
                 except OSError as exc:
                     print(f"✗ {page_rel}: {exc}")
                     return 1
