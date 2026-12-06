@@ -4926,6 +4926,34 @@ def test_web_migrate_moves_plain_flat_page(tmp: Path):
 
 
 @test
+def test_web_migrate_redacts_query_in_the_body(tmp: Path):
+    """SEC-03 / QA-02R (B-2.1, AC-14): перенос чистит query в теле старой страницы.
+
+    `_copy_legacy_page` писал тело старой плоской страницы байт-в-байт: `redact_markdown`
+    на этом пути не вызывался, `query_sha256` попадал только в шапку, а `?token=` оставался
+    в новом `index.md` и уходил в git. Формы — обычная ссылка, верхний регистр и `//`.
+    """
+    (tmp / "p/Sources/Web/_files").mkdir(parents=True)
+    (tmp / "p/Sources/Web/_files/doc.pdf").write_bytes(b"%PDF-1.4 plain")
+    secret = secrets.token_hex(16)
+    body = (f"Текст страницы. [x](_files/doc.pdf) и "
+            f"[y](https://site.example/doc.pdf?token={secret}) и "
+            f"HTTPS://site.example/a?access_token={secret} и "
+            f"//site.example/b?jwt={secret}")
+    _legacy_page(tmp / "p/Sources/Web/old.md", body)
+    rc, out, text = _migrate(tmp)
+    assert rc == 0, text
+    page = (out / "old/index.md").read_text(encoding="utf-8")
+    assert secret not in page, page
+    assert "?" not in page.split("---", 2)[2], page
+    assert _head(out / "old/index.md")["content_sha256"] != "pending", page
+    for path in out.rglob("*"):
+        if path.is_file():
+            assert secret not in path.read_text(encoding="utf-8", errors="ignore"), path
+    assert secret not in text, "секрет в отчёте переноса"
+
+
+@test
 def test_web_304_requires_matching_header_on_disk(tmp: Path):
     """SEC-06 / QA-04 (§3.4, §3.7, AC-5): 304 только при совпадении фактической шапки.
 
