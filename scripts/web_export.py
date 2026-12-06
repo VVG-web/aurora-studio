@@ -5002,6 +5002,10 @@ def to_markdown(html: str, base_url: str = "") -> tuple:
         for attr in ("src", "data", "poster"):
             if node.get(attr):
                 assets.append((resolve(node[attr]), attr))
+        # `<picture><source srcset="…">` — обычный способ задать источник; без него
+        # скачивался только `<img>` fallback (QA-07R, B-4).
+        for cand in _srcset_urls(node.get("srcset")):
+            assets.append((resolve(cand), "srcset"))
 
     _strip_query_attrs(main)
     md = markdownify(str(main), heading_style="ATX")
