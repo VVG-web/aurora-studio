@@ -5073,6 +5073,27 @@ def test_web_migrate_refuses_occupied_target(tmp: Path):
 
 
 @test
+def test_web_migrate_rollback_refuses_foreign_root(tmp: Path):
+    """SEC-04 / N3 (AC-15, AC-16): откат не затирает чужой файл по старому пути.
+
+    `_rollback_layout` восстанавливал `backup` в `old.md` через `os.replace`, не проверяя,
+    что старый путь свободен. Файл, появившийся там после переноса, молча исчезал.
+    """
+    case = tmp / "case"
+    (case / "p/Sources/Web").mkdir(parents=True)
+    _legacy_page(case / "p/Sources/Web/old.md", "Текст страницы.")
+    rc, out, text = _migrate(case)
+    assert rc == 0, text
+    page = (out / "old/index.md").read_bytes()
+    foreign = out / "old.md"
+    foreign.write_text("FOREIGN-NEW-ROOT\n", encoding="utf-8")
+    rc, out, text = _migrate(case, ("--migrate-layout", "--rollback"))
+    assert rc == 1 and "занят" in text, text
+    assert foreign.read_text(encoding="utf-8") == "FOREIGN-NEW-ROOT\n", "чужой old.md затёрт"
+    assert (out / "old/index.md").read_bytes() == page, "откат тронул страницу при отказе"
+
+
+@test
 def test_web_304_requires_matching_header_on_disk(tmp: Path):
     """SEC-06 / QA-04 (§3.4, §3.7, AC-5): 304 только при совпадении фактической шапки.
 

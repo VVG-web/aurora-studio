@@ -6619,6 +6619,22 @@ def _restore_flat_tree(out: str) -> None:
         pass
 
 
+def _same_bytes(left: str, right: str) -> bool:
+    """Два файла побайтово равны (потоком, без чтения целиком)."""
+    try:
+        if os.path.getsize(left) != os.path.getsize(right):
+            return False
+        with open(left, "rb") as a, open(right, "rb") as b:
+            while True:
+                x, y = a.read(MIGRATION_CHUNK), b.read(MIGRATION_CHUNK)
+                if x != y:
+                    return False
+                if not x:
+                    return True
+    except OSError:
+        return False
+
+
 def _rss_kb() -> int:
     import resource
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -6812,12 +6828,23 @@ def _rollback_layout(a) -> int:
         if extra:
             print(f"✗ {r['to']}: FOREIGN {sorted(extra)} — откат остановлен")
             return 1
+        old_lex = os.path.abspath(os.path.join(a.out, old_rel))
+        if os.path.islink(old_lex):
+            print(f"✗ {old_rel}: путь занят ссылкой — откат остановлен")
+            return 1
+        occupied = os.path.lexists(old_lex)
+        backup_rel = r.get("backup") or ""
+        backup = real_inside(a.out, backup_rel) if backup_rel else ""
+        if occupied and not (backup and os.path.isfile(backup)
+                             and _same_bytes(backup, old_lex)):
+            # Файл на старом месте — не наш исходник: откат его не затирает (N3).
+            print(f"✗ {old_rel}: файл занят — откат остановлен")
+            return 1
         try:
             os.makedirs(os.path.dirname(old), exist_ok=True)
-            backup_rel = r.get("backup") or ""
-            backup = real_inside(a.out, backup_rel) if backup_rel else ""
             if backup and os.path.isfile(backup):
-                os.replace(backup, old)
+                if not occupied:
+                    os.replace(backup, old)
                 try:
                     os.remove(page)
                 except OSError:
