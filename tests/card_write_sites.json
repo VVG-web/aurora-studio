@@ -1717,34 +1717,28 @@
    "calls": 3,
    "git": "shared"
   },
-  "scripts/web_export.py:_journal": {
-   "kind": "other",
-   "reason": "журнал переноса старого веб-зеркала в .aurora/state: служебная запись, не карточка",
-   "calls": 1,
-   "git": "local"
-  },
   "scripts/web_export.py:_fsync_migration": {
    "kind": "other",
    "reason": "fsync закрытого журнала/карты переноса в .aurora/state: служебная запись без новых данных, не карточка",
    "calls": 1,
    "git": "local"
   },
-  "scripts/web_export.py:_migration_plan": {
-   "kind": "other",
-   "reason": "план переноса старого веб-зеркала в .aurora/state: служебная запись, не карточка",
-   "calls": 1,
-   "git": "local"
-  },
   "scripts/web_export.py:_rollback_layout": {
    "kind": "other",
    "reason": "откат переноса веб-зеркала в Sources/: источник, не карточка",
-   "calls": 4,
+   "calls": 3,
    "git": "none"
+  },
+  "scripts/web_export.py:_rollback_begin": {
+   "kind": "other",
+   "reason": "возврат исходника и удаление частичной страницы при откате в Sources/: источник, не карточка",
+   "calls": 1,
+   "git": "shared"
   },
   "scripts/web_export.py:_write_migration_map": {
    "kind": "other",
    "reason": "карта переноса старого веб-зеркала в .aurora/state: служебная запись, не карточка",
-   "calls": 2,
+   "calls": 1,
    "git": "local"
   },
   "scripts/web_export.py:fetch_asset": {
@@ -1765,22 +1759,16 @@
    "calls": 1,
    "git": "none"
   },
-  "scripts/web_export.py:_append_migration_map": {
-   "kind": "other",
-   "reason": "журнал/карта переноса старого веб-зеркала в .aurora/state: служебная запись, не карточка",
-   "calls": 1,
-   "git": "local"
-  },
   "scripts/web_export.py:_copy_legacy_page": {
    "kind": "other",
    "reason": "перенос старой веб-страницы в Sources/: источник, не карточка",
    "calls": 2,
    "git": "shared"
   },
-  "scripts/web_export.py:_migrate_layout_locked": {
+  "scripts/web_export.py:_copy_redacted_file": {
    "kind": "other",
-   "reason": "перенос старого плоского веб-зеркала в Sources/: источник, не карточка",
-   "calls": 2,
+   "reason": "резерв страницы в .pre-tree/pages без query для отката: источник, не карточка",
+   "calls": 1,
    "git": "shared"
   },
   "scripts/web_export.py:_move_legacy_asset": {
@@ -1791,8 +1779,8 @@
   },
   "scripts/web_export.py:_restore_flat_tree": {
    "kind": "other",
-   "reason": "возврат старого отчёта и вложений при откате в Sources/: источник, не карточка",
-   "calls": 1,
+   "reason": "возврат старого отчёта и вложений при откате в Sources/: два места записи, не карточка",
+   "calls": 2,
    "git": "shared"
   },
   "scripts/web_export.py:_seal_flat_tree": {
