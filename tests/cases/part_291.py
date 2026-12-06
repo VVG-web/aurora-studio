@@ -137,3 +137,81 @@ def test_build_plan_status_counts_web_pages_once(tmp: Path):
     assert len(head_parses) == pages, \
         f"шапок web-файлов разобрано {len(head_parses)} на {pages} — обход не один"
     assert wall < 60, f"обход {pages} web-файлов занял {wall:.1f} с"
+
+
+@test
+def test_sync_audit_reads_each_web_file_once(tmp: Path):
+    """AC-3: связанный аудит web-дерева делает один обход и читает шапку файла один раз.
+
+    Аудит обязан собрать страницы, проверить шапки на подлог и сверить журнал. Если
+    шапка читается второй раз или дерево обходится дважды, на 100k страниц время
+    удваивается. Считаем `head_text` (он и читает файл) и `os.walk`.
+    """
+    import importlib
+    import sys
+    from harness import SCRIPTS
+
+    for path in (str(SCRIPTS),):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    audit = importlib.import_module("sync_audit")
+    common = importlib.import_module("aurora_common")
+
+    root = make_project(tmp)
+    site = root / "Sources/Web"
+    pages = 80
+    for n in range(pages):
+        folder = site / f"s{n:04d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "index.md").write_text(
+            f'---\ntitle: "Страница {n}"\nsource_kind: web\nurl: https://a.test/s{n:04d}\n'
+            "id: " + f"{n:064x}" + "\nstatus: complete\n---\n\n" + "Тело страницы. " * 20 + "\n",
+            encoding="utf-8")
+    # Подделка в одном файле: поле записано дважды — аудит обязан её заметить и из одного чтения.
+    forged = site / "s0001" / "index.md"
+    forged.write_text(
+        '---\ntitle: "Страница 1"\nsource_kind: web\nurl: https://a.test/s0001\n'
+        'title: "Заголовок прежней страницы\nза пределами строки"\n'
+        "id: " + f"{1:064x}" + "\nstatus: complete\n---\n\nТело.\n",
+        encoding="utf-8")
+    (site / "update_log.md").write_text(
+        "<!-- баннер -->\n**Sync Date:** 2026-01-01\n**Pages:** 1\n\n"
+        "| # | ID | URL | Query | Trusted | Depth | Parent | Local Path | Status |\n"
+        "|---|---|---|---|---|---|---|---|---|\n"
+        f"| 1 | {'0' * 64} | https://a.test/s0000 | - | no | 1 | - | s0000/index.md | new |\n",
+        encoding="utf-8")
+
+    reads: list = []
+    walks: list = []
+    real_head_text = common.head_text
+    real_walk = audit.os.walk
+
+    def counting(path, *args, **kwargs):
+        reads.append(os.path.realpath(str(path)))
+        return real_head_text(path, *args, **kwargs)
+
+    def walking(*args, **kwargs):
+        walks.append(args[0])
+        return real_walk(*args, **kwargs)
+
+    audit.head_text = counting
+    common.head_text = counting
+    audit.os.walk = walking
+    try:
+        out, stats = [], {}
+        src = {"id": "site", "kind": "site", "path": str(site), "state": "update_log.md",
+               "command": "sync:web"}
+        problems = audit.audit_site(src, 14, out, stats)
+    finally:
+        audit.head_text = real_head_text
+        common.head_text = real_head_text
+        audit.os.walk = real_walk
+
+    index_reads = [p for p in reads if p.endswith("/index.md")]
+    assert len(index_reads) <= pages, \
+        f"web-файлов прочитано {len(index_reads)} на {pages} — чтение не одно"
+    assert len(walks) == 1, f"web-дерево обойдено {len(walks)} раз — обход не один"
+    # Единственное чтение не должно спрятать подлог: `trusted` в веб-зеркале замечен.
+    assert stats["site"].get("dup_head") == 1, \
+        f"подделка в шапке не найдена из одного чтения: {stats.get('site')}"
+    assert problems >= 1, "аудит не посчитал подозрительную шапку проблемой"

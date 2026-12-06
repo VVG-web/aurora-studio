@@ -1043,7 +1043,7 @@ def test_web_disk_unconfirmed_header_rollback_blocks_all_readers(tmp):
     audit = importlib.import_module("sync_audit")
     assert not build_plan.is_source_file(str(index))
     assert kb_trust.declared_trust(str(index)) is False
-    pages, blocked, _ = audit._site_inventory(str(root), "update_log.md")
+    pages, blocked, *_ = audit._site_inventory(str(root), "update_log.md")
     assert not pages and blocked == {folder.name}
     _assert_public_recovery(tmp, cfg, routes, index)
     stage = tmp / "p/.aurora/state/web-stage"
