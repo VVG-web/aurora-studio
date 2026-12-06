@@ -170,7 +170,7 @@ PAGE_EXT = frozenset((".html", ".htm", ".xhtml"))
 ASSET_DIR = "_files"         # с подчёркивания: движок не считает это карточками
 PRE_TREE = ".pre-tree"       # старое плоское зеркало после миграции: отчёт и вложения
 RSS_MAX_KB = 262144          # RFC 0019 §3.11: предел памяти миграции, КБ
-_MIGRATION_RSS_GATE = __name__ == "__main__"  # ru_maxrss — пик процесса, судим только свой
+_MIGRATION_RSS_GATE = __name__ == "__main__"  # пик процесса (VmHWM/ru_maxrss) — судим только свой
 MIGRATION_CHUNK = 64 * 1024  # потоковое чтение страницы/вложений
 MIGRATION_LINE_MAX = 8 * 1024 * 1024  # строка без перевода строки: держать в памяти не больше
 MIGRATION_MAP_MAX_BYTES = 120 * 1024 * 1024  # §3.11: предел сжатой карты
@@ -7139,7 +7139,7 @@ def _report_migration_rss() -> int:
 def _migration_over_budget(rss: int) -> bool:
     """RFC §3.11/AC-11: превышение RSS или сжатой карты — код 2, не предупреждение.
 
-    `ru_maxrss`/`PeakWorkingSetSize` — пик всего процесса, а не переноса: в тестовом
+    `VmHWM`/`ru_maxrss`/`PeakWorkingSetSize` — пик всего процесса, а не переноса: в тестовом
     раннере и библиотечном вызове он мог быть высоким до миграции. Гейт AC-11 относится
     к отдельному процессу `web_export.py --migrate-layout`, там он и включён.
     """
