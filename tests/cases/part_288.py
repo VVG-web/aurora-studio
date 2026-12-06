@@ -498,6 +498,138 @@ def test_web_disk_enospc(tmp):
     assert rc == 2 and "Stop: disk-budget" not in text, text
 
 
+@contextlib.contextmanager
+def _short_page_write(origin):
+    """Короткая запись стадии страниц: `write` возвращает меньше байт, чем попросили.
+
+    Отличается от `test_web_disk_enospc`: там отказывает ОС (`errno=ENOSPC`), здесь запись
+    обрывается без ошибки ОС и движок обязан заметить это сам. Метка происхождения пишется в
+    `origin`, чтобы отказ нельзя было выдать за нативный ENOSPC (§6: «короткую запись вводит
+    отдельная фикстура с отметкой происхождения, даже если код оборачивает её в ENOSPC»).
+    """
+    W = _w()
+    original = W._PageStage._create
+    seen = []
+
+    def create(self, target):
+        handle = original(self, target)
+        real = handle.write
+
+        def write(block):
+            seen.append(len(block))
+            if len(seen) == 2:
+                origin.append(("_PageStage", len(block)))
+                return real(block[:1])
+            return real(block)
+
+        handle.write = write
+        return handle
+
+    with patch.object(W._PageStage, "_create", create):
+        yield seen
+
+
+@contextlib.contextmanager
+def _short_body_write(origin, stage_root):
+    """Короткая запись тела вложения в `_StagedBody` (тот же признак, другой писатель).
+
+    Фикстура транспорта подменяет `_call_get`, поэтому тело вложения до `_StagedBody._flush`
+    в прогоне не доходит: потоковый писатель включается только у настоящего HTTP-ответа.
+    Проверка бьёт по этому писателю напрямую, с отметкой происхождения.
+    """
+    W = _w()
+    stage_root.mkdir(parents=True, exist_ok=True)
+
+    class Stage:
+        added = 0
+        pending = {}
+
+        def _path(self, name):
+            return str(stage_root / name)
+
+        def _disk_room(self, scopes):
+            return 10 * 1024 * 1024
+
+        def _create(self, target):
+            return os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                             "wb", buffering=0)
+
+        def _add(self, *args, **kwargs):
+            pass
+
+        class area:
+            @staticmethod
+            def unlink(path):
+                pass
+
+    stage = Stage()
+    body = W._StagedBody(stage, "asset-0", ".jpg", lambda: None)
+    body._open()
+    handle = body.file
+    real = handle.write
+
+    def write(block):
+        origin.append(("_StagedBody", len(block)))
+        return real(block[:1])
+
+    handle.write = write
+    try:
+        yield body
+    finally:
+        body.file = None
+        body.path = None
+
+
+@test
+def test_web_short_write_is_refused_as_enospc_and_keeps_the_previous_bundle(tmp):
+    """Короткая запись стадии страниц: RC2, прежний комплект байт в байт, курсор не продвинут."""
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    names = ("one.jpg", "two.jpg", "three.jpg")
+    routes = {seed: _page_links(*(f"/{name}" for name in names)),
+              **{seed + name: name.encode() for name in names}}
+    before = _bundle(folder)
+    log = folder.parent / "update_log.md"
+    prev_log = log.read_bytes()
+    cursor = tmp / "p" / ".aurora/state/web_cursor.json"
+    prev_cursor = cursor.read_text() if cursor.exists() else None
+    origin = []
+    with _short_page_write(origin) as seen:
+        rc, out, text = _run(tmp, cfg, routes, argv=("--apply", "--prune"))
+    assert origin and origin[0][0] == "_PageStage", (origin, seen, text)
+    assert rc == 2, text
+    assert "ENOSPC" in text and "Stop: disk-budget" not in text, text
+    assert _bundle(folder) == before, (rc, text)
+    assert log.read_bytes() == prev_log
+    assert not list(out.rglob("*.part")) and not list(out.glob(".web-stage-*"))
+    if prev_cursor is None:
+        assert not cursor.exists()
+    else:
+        assert cursor.read_text() == prev_cursor
+    retry_rc, _, retry_text = _run(tmp, cfg, routes)
+    assert retry_rc == 0, retry_text
+    assets = json.loads((folder / "_files/manifest.json").read_text())["assets"]
+    assert {row["url"] for row in assets.values()} == {seed + name for name in names}
+    for name, row in assets.items():
+        data = (folder / "_files" / name).read_bytes()
+        assert row["bytes"] == len(data) and row["sha256"] == W._sha256_bytes(data)
+
+
+@test
+def test_web_short_write_in_asset_body_is_refused_as_enospc(tmp):
+    """Короткая запись тела вложения: та же отбраковка, происхождение — фикстура, не ОС."""
+    W = _w()
+    origin = []
+    with _short_body_write(origin, tmp / "body-stage") as body:
+        try:
+            body.write(b"x" * 65536)
+            raise AssertionError("короткая запись тела не отбракована")
+        except W._AssetStageIO as exc:
+            assert exc.error.errno == errno.ENOSPC, exc.error
+            assert "short write" in str(exc.error), exc.error
+    assert origin and origin[0][0] == "_StagedBody", origin
+
+
 @test
 def test_web_disk_sigint_after_replace(tmp):
     rc, text = _disk_fault(tmp, KeyboardInterrupt(), after_replace=True)
