@@ -6123,6 +6123,7 @@ def test_web_migrate_flat_layout(tmp: Path):
     assert head["status"] == "complete" and head["content_sha256"] != "pending", head
     man = json.loads((out / "old/_files/manifest.json").read_text())
     assert list(man["assets"]) == ["doc.pdf"], man
+    assert man["assets"]["doc.pdf"]["stored"] == "copy", man
     assert not (out / "update_log.md").exists()
     assert (out / ".pre-tree/update_log.md").read_text(encoding="utf-8") == "старый журнал\n"
     assert (out / ".pre-tree/_files").is_dir()
@@ -6239,6 +6240,8 @@ def test_web_legacy_adapter(tmp: Path):
     assert not (out / "old").exists(), "отказ создал дерево"
     assert (out / "old.md").is_file(), "отказ тронул исходник"
     assert not key_path.exists(), "отказ создал ключ"
+    assert not (qcase / "p/.aurora/state/web-migration.plan.jsonl").exists(), \
+        "отказ оставил план переноса"
     # страница без query переносится и без ключа
     nq = tmp / "nokey"
     (nq / "p/Sources/Web").mkdir(parents=True)
@@ -6314,6 +6317,69 @@ def test_web_migration_rss_budget(tmp: Path):
     assert cp.returncode == 0, cp.stdout + cp.stderr
     m = re.search(r"max_rss_kb: (\d+)", cp.stdout)
     assert m and int(m.group(1)) <= 262144, cp.stdout
+
+
+@test
+def test_web_migration_batches_logs_and_streams_the_plan(tmp: Path):
+    """PERF-004 (AC-11): план и откат идут потоком, fsync — пакетами по чекпоинту.
+
+    До правки каждая запись журнала и карты делала fsync (на HDD это часы), план
+    переноса и карта отката собирались в списки на весь перенос, а временный план
+    не убирался. Проверка режет чекпоинт до двух записей и блок отката до семи
+    байт, чтобы увидеть пакетную границу и разворот строк на границе блока.
+    """
+    W = _w()
+    case = tmp / "batch"
+    web = case / "p/Sources/Web"
+    web.mkdir(parents=True)
+    names = []
+    for i in range(5):
+        name = f"p{i}.md"
+        names.append(name)
+        _legacy_page(web / name, f"Текст {i}.", url=f"https://site.example/p{i}")
+    real_sync = W._sync_migration_logs
+    seen = []
+
+    def sync():
+        seen.append(sorted(p.name for p in web.glob("*.md")))
+        real_sync()
+
+    with patch.object(W, "MIGRATION_CHECKPOINT", 2), \
+            patch.object(W, "_sync_migration_logs", sync):
+        rc, out, text = _migrate(case)
+    assert rc == 0, text
+    assert "перенесено страниц: 5" in text, text
+    assert seen[0] == names, f"первый fsync до переноса пакета: {seen[0]}"
+    assert 3 <= len(seen) < 10, f"fsync не пакетный: {len(seen)} вызовов"
+    state = case / "p/.aurora/state"
+    assert not (state / "web-migration.plan.jsonl").exists(), "план переноса остался"
+    assert not list(state.glob("*.rollback.tmp")), "временная карта отката осталась"
+
+    # Откат читает карту потоком; маленький блок режет строки на границах.
+    with patch.object(W, "MIGRATION_CHUNK", 7):
+        rc, out, text = _migrate(case, ("--migrate-layout", "--rollback"))
+    assert rc == 0, text
+    assert sorted(p.name for p in web.glob("*.md")) == names, sorted(web.glob("*.md"))
+    assert not list(state.glob("*.rollback.tmp")), "временная карта отката осталась"
+
+
+@test
+def test_web_migration_refuses_over_rss_and_map_limits(tmp: Path):
+    """PERF-004 (AC-11): превышение RSS или сжатой карты даёт код 2, а не предупреждение."""
+    W = _w()
+    for name, attr, limit, needle in (
+            ("rss", "RSS_MAX_KB", 1, "предел памяти"),
+            ("map", "MIGRATION_MAP_MAX_BYTES", 1, "предел сжатой карты")):
+        case = tmp / name
+        web = case / "p/Sources/Web"
+        web.mkdir(parents=True)
+        _legacy_page(web / "old.md", "Текст страницы.")
+        with patch.object(W, attr, limit), \
+                patch.object(W, "_MIGRATION_RSS_GATE", attr == "RSS_MAX_KB"):
+            rc, out, text = _migrate(case)
+        assert rc == 2, (name, rc, text)
+        assert needle in text, (name, text)
+        assert re.search(r"max_rss_kb: \d+", text), (name, text)
 
 
 @test
