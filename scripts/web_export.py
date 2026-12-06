@@ -5319,11 +5319,11 @@ def promote_documents(out_dir: str, apply: bool, *, store=None) -> int:
     # какая страница на какое вложение ссылается и с каким доверием
     owner: dict = {}
     for page_dir in _page_dirs(out_dir):
-        idx = os.path.join(out_dir, page_dir, "index.md") if page_dir else \
-            os.path.join(out_dir, "index.md")
-        if not os.path.isfile(idx) or web_page_blocked(idx):
+        idx_rel = f"{page_dir}/index.md" if page_dir else "index.md"
+        idx = _plain_inside(out_dir, idx_rel)
+        if not idx or web_page_blocked(idx):
             continue
-        text = open(idx, encoding="utf-8", errors="ignore").read()
+        text = _read_plain(out_dir, idx_rel) or ""
         # Доверие — поле шапки, а не подстрока в ней: заголовок `Отзывы, trusted: true` в одну
         # строку иначе делал доверенными расшифровки всех вложений чужой страницы. Шапку
         # читаем тем же `file_head`, что и `kb:trust`: оборванная или незакрытая шапка
@@ -5333,7 +5333,13 @@ def promote_documents(out_dir: str, apply: bool, *, store=None) -> int:
         trusted = state == "ok" and head_flag(head)
         page_url = (head_scalar(head, "url") or "").split(" ")[0]
         page_seed = (head_scalar(head, "seed") or page_url).split(" ")[0]
-        man = load_manifest(out_dir, page_dir)
+        man_rel = (f"{page_dir}/{ASSET_DIR}/manifest.json" if page_dir
+                   else f"{ASSET_DIR}/manifest.json")
+        man_path = os.path.join(out_dir, man_rel)
+        if os.path.lexists(man_path) and not _plain_inside(out_dir, man_rel):
+            man = {"assets": {}}
+        else:
+            man = load_manifest(out_dir, page_dir)
         for m in re.finditer(rf"\((?:\.\./)*{re.escape(ASSET_DIR)}/([^)]+)\)", text):
             asset_url = ((man.get("assets") or {}).get(m.group(1)) or {}).get("url") or ""
             owner.setdefault(m.group(1), (trusted, page_url, asset_url, page_seed))
@@ -5341,12 +5347,14 @@ def promote_documents(out_dir: str, apply: bool, *, store=None) -> int:
     for name in sorted(os.listdir(out_dir)):
         if not name.endswith(".md") or name == "update_log.md":
             continue
-        full = os.path.join(out_dir, name)
+        full = _plain_inside(out_dir, name)
+        if not full:
+            continue
         head, state = file_head(full)
         head = head or ""
         if head_scalar(head, "source_kind") == "web-document":
             continue
-        text = open(full, encoding="utf-8", errors="ignore").read()
+        text = _read_plain(out_dir, name) or ""
         trusted = state == "ok" and head_flag(head)
         page_url = (head_scalar(head, "url") or "").split(" ")[0]
         page_seed = (head_scalar(head, "seed") or page_url).split(" ")[0]
@@ -5354,17 +5362,28 @@ def promote_documents(out_dir: str, apply: bool, *, store=None) -> int:
             owner.setdefault(m.group(1), (trusted, page_url, "", page_seed))
 
     for rel in files_dirs:
-        files_dir = os.path.join(out_dir, rel)
-        for name in sorted(os.listdir(files_dir)):
+        files_dir = _real_under(out_dir, rel)
+        if not files_dir or not os.path.isdir(files_dir):
+            continue
+        names = sorted(os.listdir(files_dir))
+        for name in names:
             if not name.endswith(".md"):
                 continue
+            src = _read_plain(out_dir, f"{rel}/{name}")
+            if src is None:
+                continue
             stem = name[:-3]
-            binary = next((f for f in os.listdir(files_dir)
-                           if f.startswith(stem) and not f.endswith(".md")), "")
+            binary = next((f for f in names if f.startswith(stem)
+                           and not f.endswith(".md")
+                           and _plain_inside(out_dir, f"{rel}/{f}")), "")
             if not binary:
                 continue
             document_rel = f"{rel}/{binary}"
-            dest = os.path.join(out_dir, f"{stem}.md")
+            dest_rel = f"{stem}.md"
+            if (os.path.lexists(os.path.join(out_dir, dest_rel))
+                    and not _plain_inside(out_dir, dest_rel)):
+                continue
+            dest = os.path.join(out_dir, dest_rel)
             superseded = ""
             trusted = False
             page_url = ""
@@ -5404,7 +5423,6 @@ def promote_documents(out_dir: str, apply: bool, *, store=None) -> int:
                     page_url = (was_url or "").split(" ")[0]
                 else:
                     trusted, page_url = False, ""
-            src = open(os.path.join(files_dir, name), encoding="utf-8", errors="ignore").read()
             body = body_of(src).strip()
             title = re.sub(r"-[0-9a-f]{8}$", "", stem).replace("-", " ").strip()
             text = ("---\n"
@@ -5419,7 +5437,7 @@ def promote_documents(out_dir: str, apply: bool, *, store=None) -> int:
                     f"> Текст документа, снятый машиной с `{binary}`. Истина — оригинал; "
                     "при верификации цитировать следует его.\n\n"
                     f"{body}\n")
-            was = open(dest, encoding="utf-8").read() if os.path.isfile(dest) else None
+            was = _read_plain(out_dir, dest_rel) if os.path.isfile(dest) else None
             if was != text:
                 if store and was is not None and not is_promoted_document(dest):
                     continue
