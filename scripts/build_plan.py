@@ -372,11 +372,14 @@ def sources() -> list:
                 # документа она вышла в три с половиной раза короче копии.
                 # Копия обязана быть годным источником сама (тот же порог, что ниже):
                 # пропустив расшифровку при пустой копии, потеряли бы документ целиком.
-                if human_twin(os.path.join(dirpath, f)):
+                # Правило машинной расшифровки спрашивается один раз на файл: `human_twin`
+                # проверяет то же самое, а соседняя строка ниже спрашивает его снова.
+                machine = is_machine_copy(path)
+                if human_twin(os.path.join(dirpath, f), machine):
                     continue
                 # Транскрипт, где текста нет или он не читается (скан без распознавания, битая кодировка), в
                 # разбор молча не идёт: он называется в плане и в `kit:doctor`, и человек решает, что с ним делать.
-                if is_machine_copy(path) and low_quality(path):
+                if machine and low_quality(path):
                     LOW_QUALITY.append(path)
                     continue
                 if retired_page(path):
@@ -456,7 +459,7 @@ def is_machine_copy(path: str) -> bool:
         return False
 
 
-def human_twin(path: str) -> str:
+def human_twin(path: str, machine: "bool | None" = None) -> str:
     """Копия того же документа, сделанная человеком, рядом с машинной. → путь или пусто.
 
     Правило заказчика: есть копия — машинную расшифровку не разбирать. Копию узнавали по
@@ -465,8 +468,14 @@ def human_twin(path: str) -> str:
     не нашёл копии, положил свою как `X.md`, и одна бумага разбиралась дважды — на PRJ-C
     шесть документов, госконтракт в их числе (6 + 6 карточек), на PRJ-B четыре. Копия
     узнаётся по имени без разделителей; своя шапка у неё без `converted_from:`.
+
+    `machine` — уже известный ответ `is_machine_copy(path)`. План спрашивает его сам,
+    соседняя проверка ниже спрашивает его же, и без этого параметра шапка читалась дважды
+    на каждый файл.
     """
-    if not is_machine_copy(path):
+    if machine is None:
+        machine = is_machine_copy(path)
+    if not machine:
         return ""
     folder, name = os.path.split(path)
     key = _doc_key(name)
@@ -487,16 +496,24 @@ def human_twin(path: str) -> str:
     return ""
 
 
+# Сколько знаков шапки смотрит `is_template`: раньше читался весь файл, хотя вердикт
+# берётся по началу. Окно вынесено в константу, чтобы чтение и проверка не разъезжались.
+TEMPLATE_HEAD_CHARS = 600
+
+
 def is_template(path: str, text: str = "") -> bool:
     """Источник — незаполненная форма, а не знание."""
     if TEMPLATE_NAME.search(os.path.basename(path)):
         return True
     if not text:
         try:
-            text = open(path, encoding="utf-8", errors="ignore").read()
+            # Читается ровно то окно, которое потом смотрятся: вердикт берётся по `text[:600]`,
+            # а весь файл на web-зеркале — это четвёртое полное чтение каждой страницы
+            # за обход (замер `tests/perf/build_plan_timing.py`: 5 открытий на страницу).
+            text = open(path, encoding="utf-8", errors="ignore").read(TEMPLATE_HEAD_CHARS)
         except OSError:
             return False
-    fm = text[:600]
+    fm = text[:TEMPLATE_HEAD_CHARS]
     # Прежде шаблоном считалась и страница с «меткой заполнения» в тексте (`XXX`,
     # `<КНД>`, `yyyy-MM-dd`) короче 4000 знаков. На трёх проектах правило сработало 13 раз
     # и все 13 — мимо: формат имени файла `ON_<КНД>_<УИД>.xml`, версия `XXX`, «Порядок
