@@ -6313,7 +6313,7 @@ def _real_under(root: str, rel: str) -> str:
 
 def _state_full(path: str) -> str:
     root = os.getcwd()
-    return _real_under(root, os.path.relpath(os.path.abspath(path), root))
+    return _real_under(root, os.path.relpath(os.path.abspath(path), os.path.abspath(root)))
 
 
 def _ensure_state_dir() -> None:
