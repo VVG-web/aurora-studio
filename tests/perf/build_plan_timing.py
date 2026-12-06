@@ -38,6 +38,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -448,7 +449,7 @@ SAFE_FIELDS = {"profile", "pages", "fixture", "wall_s", "rss_peak_bytes",
                "stand", "gate_wall_s", "complete", "repeat_count", "mode", "wall_ok", "rss_ok",
                "repeat_wall_max_s", "repeat_rc_ok", "volume_required_bytes", "cache_claim",
                "volume_total_bytes", "volume_used_pct", "volume_required_free_bytes",
-               "volume_compliant"}
+               "volume_compliant", "cleanup", "cleaned", "freed_bytes", "reason"}
 
 
 def build_summary(cases: list, repeat: int) -> dict:
@@ -487,6 +488,37 @@ def self_test() -> int:
     return 0
 
 
+def cleanup_fixtures(scratch: Path, profiles: list, keep: bool) -> dict:
+    """Убрать тяжёлую фикстуру после замера, оставив сводку.
+
+    Стенд на `100k` пишет около `1,2 ГиБ`; без уборки его же прогон исчерпывает том и
+    следующий полный прогон тестов падает с `ENOSPC` (так и случилось 2026-12-06).
+    Сырые замеры — маленький JSON, он остаётся: без него цифру не перепроверить.
+    """
+    if keep:
+        return {"cleaned": False, "reason": "--keep"}
+    freed = 0
+    for profile in profiles:
+        target = scratch / f"plan-{profile}"
+        if not target.exists():
+            continue
+        freed += dir_bytes(target)
+        shutil.rmtree(target, ignore_errors=True)
+    return {"cleaned": True, "freed_bytes": freed}
+
+
+def dir_bytes(path: Path) -> int:
+    """Сколько байт занимает дерево (по файлам, симлинки не считаем дважды)."""
+    total = 0
+    for dirpath, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(dirpath, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Раздельные замеры холодного и прогретого build_plan --status (RFC 0020, решение 2A)")
@@ -496,6 +528,8 @@ def main(argv=None) -> int:
     parser.add_argument("--repeat", type=int, default=3, metavar="N",
                         help="повторов отдельным процессом после прогревания (по умолчанию 3)")
     parser.add_argument("--scratch", default="", help="приватный каталог вне checkout")
+    parser.add_argument("--keep", action="store_true",
+                        help="не удалять фикстуру после замера (по умолчанию она убирается)")
     parser.add_argument("--self-test", action="store_true",
                         help="проверить gate_artifact_safe и разбор строки счётчика")
     args = parser.parse_args(argv)
@@ -515,6 +549,8 @@ def main(argv=None) -> int:
     summary["gate_wall_s"] = gate.wall
 
     raw = scratch / "plan-measurements.json"
+    cleanup = cleanup_fixtures(scratch, profiles, args.keep)
+    summary["cleanup"] = cleanup
     raw.write_text(json.dumps({"gate": summary, "scratch": str(scratch)},
                               ensure_ascii=False, indent=1), encoding="utf-8")
     safe, reason = G.gate_artifact_safe(summary, SAFE_FIELDS)
@@ -535,7 +571,9 @@ def main(argv=None) -> int:
     if failed:
         print(f"build_plan_timing: порог AC-2 не выполнен по профилям {failed}", file=sys.stderr)
         return 1
-    print(f"build_plan_timing: gate_artifact_safe ok; сырые замеры: {raw.name} в приватном scratch")
+    print(f"build_plan_timing: gate_artifact_safe ok; сырые замеры: {raw.name} в приватном scratch"
+          + (f", фикстура убрана ({cleanup.get('freed_bytes', 0)} Б)" if cleanup["cleaned"]
+             else ", фикстура оставлена"))
     return 0
 
 
