@@ -1477,6 +1477,75 @@ def test_web_cross_domain_asset_loses_trust(tmp: Path):
 
 
 @test
+def test_web_promote_documents_refuses_symlinked_sources(tmp: Path):
+    """SEC-05 / N4 / QA-M7 (AC-15, AC-14): подъём документа не читает ссылку и не доверяет ей.
+
+    `promote_documents` открывал `index.md`, старую плоскую страницу, манифест и
+    расшифровку напрямую. Симлинк `index.md` на внешний файл с `trusted: true` отдавал
+    доверие расшифровке вложения, а файл вне проекта никто не скачивал и не проверял.
+    """
+    W = _w()
+
+    # Страница-симлинк: доверие внешней шапки не переходит расшифровке.
+    out = tmp / "page"
+    files = out / "site.example/_files"
+    files.mkdir(parents=True)
+    outside = tmp / "outside-page.md"
+    outside.write_text(W.card_text(
+        "https://site.example/outside", "Outside", True,
+        "[x](_files/doc-11111111.pdf)", "https://site.example/",
+        ["doc-11111111.pdf"]), encoding="utf-8")
+    (out / "site.example/index.md").symlink_to(outside)
+    (files / "doc-11111111.pdf").write_bytes(b"%PDF-1.4")
+    (files / "doc-11111111.md").write_text("Текст документа.\n", encoding="utf-8")
+    made = W.promote_documents(str(out), apply=True)
+    assert made == 1, made
+    head = (out / "doc-11111111.md").read_text(encoding="utf-8").split("---")[1]
+    assert "trusted: false" in head, head
+    assert "url: https://site.example/outside" not in head, head
+
+    # Старая плоская страница-симлинк: то же правило.
+    out = tmp / "flat"
+    (out / "_files").mkdir(parents=True)
+    outside = tmp / "outside-flat.md"
+    outside.write_text(W.card_text(
+        "https://site.example/flat", "Flat", True,
+        "[x](_files/doc-22222222.pdf)", "https://site.example/",
+        ["doc-22222222.pdf"]), encoding="utf-8")
+    (out / "old.md").symlink_to(outside)
+    (out / "_files/doc-22222222.pdf").write_bytes(b"%PDF-1.4")
+    (out / "_files/doc-22222222.md").write_text("Текст документа.\n", encoding="utf-8")
+    made = W.promote_documents(str(out), apply=True)
+    assert made == 1, made
+    head = (out / "doc-22222222.md").read_text(encoding="utf-8").split("---")[1]
+    assert "trusted: false" in head, head
+
+    # Расшифровка-симлинк наружу не читается и не поднимается.
+    out = tmp / "transcript"
+    files = out / "site.example/_files"
+    files.mkdir(parents=True)
+    (out / "site.example/index.md").write_text(W.card_text(
+        "https://site.example/", "Page", False, "Текст."), encoding="utf-8")
+    (files / "doc-33333333.pdf").write_bytes(b"%PDF-1.4")
+    outside = tmp / "outside-transcript.md"
+    outside.write_text("OUTSIDE-TRANSCRIPT\n", encoding="utf-8")
+    (files / "doc-33333333.md").symlink_to(outside)
+    W.promote_documents(str(out), apply=True)
+    assert not (out / "doc-33333333.md").exists(), "расшифровка прочитана по ссылке"
+
+    # `_files`-каталог-симлинк не обходится.
+    out = tmp / "filesdir"
+    outside_dir = tmp / "outside-files"
+    outside_dir.mkdir()
+    (outside_dir / "doc-44444444.pdf").write_bytes(b"%PDF-1.4")
+    (outside_dir / "doc-44444444.md").write_text("OUTSIDE-FILES\n", encoding="utf-8")
+    (out / "linked").mkdir(parents=True)
+    (out / "linked/_files").symlink_to(outside_dir)
+    W.promote_documents(str(out), apply=True)
+    assert not (out / "doc-44444444.md").exists(), "каталог _files обойдён по ссылке"
+
+
+@test
 def test_web_unknown_psl_host_narrows_to_exact_host(tmp: Path):
     """SEC-02 (ADR-071 §3): если PSL не знает хост seed или список не прочитан,
     граница — точный хост с предупреждением, а не запасной «последний ярлык».
