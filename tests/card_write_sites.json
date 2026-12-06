@@ -1723,10 +1723,22 @@
    "calls": 1,
    "git": "local"
   },
+  "scripts/web_export.py:_fsync_migration": {
+   "kind": "other",
+   "reason": "fsync закрытого журнала/карты переноса в .aurora/state: служебная запись без новых данных, не карточка",
+   "calls": 1,
+   "git": "local"
+  },
+  "scripts/web_export.py:_migration_plan": {
+   "kind": "other",
+   "reason": "план переноса старого веб-зеркала в .aurora/state: служебная запись, не карточка",
+   "calls": 1,
+   "git": "local"
+  },
   "scripts/web_export.py:_rollback_layout": {
    "kind": "other",
    "reason": "откат переноса веб-зеркала в Sources/: источник, не карточка",
-   "calls": 3,
+   "calls": 4,
    "git": "none"
   },
   "scripts/web_export.py:_write_migration_map": {

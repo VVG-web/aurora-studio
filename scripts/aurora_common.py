@@ -1960,12 +1960,23 @@ def _canon_cached(host: str) -> str:
     обхода стоили дороже самого PSL. Уже канонический хост (ascii, нижний регистр,
     без скобок IPv6 и хвостовой точки) проходит без NFC и без IDNA: IDNA нужен
     только не-ascii меткам.
+
+    Быстрый путь проверяет метки (PERF-N2): пустая метка и метка длиннее 63
+    раньше проходили как есть, и `registrable_domain("a..example.com")` давал
+    `example.com` — шире, чем граница `canon_domain`, который на таком имени
+    отказывает. Сомнительное имя уходит в `canon_domain`, и его отказ сохраняется.
     """
     h = str(host or "")
     if (h and h == h.strip() and h == h.lower() and h.isascii()
-            and not h.startswith("[") and not h.endswith("]") and not h.endswith(".")):
+            and not h.startswith("[") and not h.endswith("]") and not h.endswith(".")
+            and all(_CANON_LABEL.fullmatch(label) for label in h.split("."))):
         return h
     return canon_domain(h)
+
+
+# Метка хоста после канонизации: непустая, <=63, ASCII LDH. Всё остальное — в
+# `canon_domain`, чтобы решение об отказе принимал один код.
+_CANON_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 
 
 def psl_rules() -> tuple:

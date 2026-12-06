@@ -54,6 +54,31 @@ def test_web_psl_million_calls_under_5s(tmp):
     assert ac.registrable_domain("Хост.РФ") == "xn--n1agdj.xn--p1ai", "IDN сломан"
 
 
+@test
+def test_web_psl_fast_path_keeps_host_validation(tmp):
+    """PERF-N2: быстрый путь канонизации не принимает пустые и длинные метки.
+
+    До правки `_canon_cached` возвращал любой ASCII-хост в нижнем регистре, и
+    `registrable_domain("a..example.com")` давал `example.com`: граница домена
+    становилась шире, чем у `canon_domain`, который на таком имени отказывает.
+    """
+    ac = _mod("aurora_common")
+    ac._canon_cached.cache_clear()
+    ac._registrable.cache_clear()
+    for host in ("a..example.com", "..example.com", "a" * 64 + ".example.com"):
+        assert ac.registrable_domain(host) == "", f"{host!r} принят как домен"
+        try:
+            ac._canon_cached(host)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{host!r} прошёл быстрый путь канонизации")
+    # Законные хосты быстрый путь по-прежнему отдаёт сам, без IDNA.
+    ac._canon_cached.cache_clear()
+    assert ac.registrable_domain("example.com") == "example.com"
+    assert ac.registrable_domain("xn--e1afmkfd.xn--p1ai") == "xn--e1afmkfd.xn--p1ai"
+
+
 def _run(tmp, cfg, routes, argv=("--apply",)):
     """Прогон `web_export.main()` с подменённым транспортом; cwd — проект внутри tmp."""
     W = _mod("web_export")
@@ -82,11 +107,20 @@ def _run(tmp, cfg, routes, argv=("--apply",)):
             if meta is not None:
                 meta.update(_status="error", _reason="http_404", _http_status=404)
             return b"", "", "HTTP 404"
+        etag = ""
+        if isinstance(route, tuple):
+            route, etag = route
+        if etag and headers and headers.get("If-None-Match") == etag:
+            if meta is not None:
+                meta.update(_status="ok", _http_status=304)
+            return b"", "", W.NOT_MODIFIED
         data = route if isinstance(route, bytes) else route.encode("utf-8")
         if operation is not None:
             operation.count(len(data), *operation.budget.byte_room())
         if meta is not None:
             meta["_bytes"] = len(data)
+            if etag:
+                meta["etag"] = etag
         return data, "utf-8", ""
 
     old_get, old_private, old_cwd, old_argv = W._get, W.ALLOW_PRIVATE, os.getcwd(), sys.argv
@@ -174,6 +208,122 @@ def test_web_cache_trimmed_to_byte_limit(tmp):
     assert "снято" in note, f"нет предупреждения об ужатии: {note!r}"
 
 
+@test
+def test_web_cache_trim_is_linear(tmp):
+    """PERF-N1: ужатие кэша не сериализует весь кэш на каждую снятую запись.
+
+    До правки 2000 страниц по 50 ссылок и лимит 1 МБ ужимались 46.85 с и 1321
+    полным `json.dumps`: каждая снятая запись заново сериализовала весь кэш.
+    Проверка считает полные сериализации, их суммарные байты, время и сохранение
+    порядка снятия (самые давние — первыми).
+    """
+    W = _mod("web_export")
+    pages = {}
+    for i in range(2000):
+        pages[f"https://site.example/p{i:04d}"] = {
+            "at": f"2026-01-{i:04d}",
+            "links": [f"https://site.example/x{j}" + "y" * 60 for j in range(50)]}
+    data = {"version": 3, "seeds": {}, "pages": pages}
+    calls, dumped = [0], [0]
+    real = json.dumps
+    original = len(real(data, ensure_ascii=False))
+
+    def counting(*args, **kwargs):
+        text = real(*args, **kwargs)
+        calls[0] += 1
+        dumped[0] += len(text)
+        return text
+
+    started = time.perf_counter()
+    with patch.object(W, "CACHE_MAX_BYTES", 1024 * 1024), \
+            patch.object(json, "dumps", counting):
+        dropped = W._clamp_cache(data)
+    spent = time.perf_counter() - started
+    size = len(real(data, ensure_ascii=False))
+    assert dropped > 0, "кэш не ужат"
+    assert size <= 1_048_576, f"кэш {size} байт, лимит 1 МБ"
+    assert spent <= 5.0, f"ужатие {spent:.2f} с (лимит 5 с)"
+    assert dumped[0] <= original * 2, (
+        f"суммарно сериализовано {dumped[0]} байт при кэше {original} байт")
+    assert "https://site.example/p1999" in pages, "снята самая свежая запись"
+    assert "https://site.example/p0000" not in pages, "не снята самая давняя запись"
+
+
+@test
+def test_web_query_page_hits_its_cache_entry(tmp):
+    """PERF-006: страница с query находит запись кэша по полному URL и отвечает 304.
+
+    Ключ кэша строился из редактированного URL без query, а искался по полному:
+    `?x=1` каждый прогон скачивался телом, и 304 не было.
+    """
+    root = ('<html><head><title>Корень</title></head><body><main><p>Корень</p>'
+            '<a href="/doc?x=1">Документ</a></main></body></html>')
+    v1 = ('<html><head><title>Документ</title></head><body><main>'
+          '<p>Версия 1</p></main></body></html>')
+    routes = {"https://site.example/": (root, "etag-root"),
+              "https://site.example/doc?x=1": (v1, "etag-doc")}
+    rc, out, text = _run(tmp, _cfg(1, 1), routes)
+    assert rc == 0, text
+    cache_path = tmp / "p" / ".aurora" / "cache" / "web_pages.json"
+    cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert "https://site.example/doc?x=1" in cache["pages"], sorted(cache["pages"])
+    doc = next(p for p in (out / "site.example").rglob("index.md")
+               if "Версия 1" in p.read_text(encoding="utf-8"))
+
+    # Сервер отдаёт тот же ETag с другим телом: правильный кэш обязан ответить 304.
+    routes["https://site.example/doc?x=1"] = (v1.replace("Версия 1", "Версия 2"), "etag-doc")
+    rc, out, text = _run(tmp, _cfg(1, 1), routes)
+    assert rc == 0, text
+    assert text.count("не менялась") == 2, text
+    assert "Версия 1" in doc.read_text(encoding="utf-8"), "query-страницу скачали заново"
+
+
+@test
+def test_web_same_slug_siblings_get_distinct_dirs(tmp):
+    """PERF-008: две ссылки с одним слагом в одном прогоне получают разные папки.
+
+    `_siblings` перебирал все `by_id` на каждую новую страницу, но новые страницы
+    в `by_id` не попадали: вторая ссылка `/two/doc` получала папку первой
+    `/one/doc`, и запись падала на чужом `index.md`. Индекс детей чинит оба.
+    """
+    def page(text):
+        return (f"<html><head><title>{text}</title></head><body><main><p>{text}</p>"
+                "</main></body></html>")
+    root = ('<html><head><title>Корень</title></head><body><main>'
+            '<a href="/one/doc">Первый</a>'
+            '<a href="/two/doc">Второй</a></main></body></html>')
+    routes = {"https://site.example/": root,
+              "https://site.example/one/doc": page("Первый документ"),
+              "https://site.example/two/doc": page("Второй документ")}
+    rc, out, text = _run(tmp, _cfg(1, 2), routes)
+    assert rc == 0, text
+    indexes = sorted((out / "site.example").rglob("index.md"))
+    assert len(indexes) == 3, [str(p.relative_to(out)) for p in indexes]
+    bodies = {p.parent.name: p.read_text(encoding="utf-8") for p in indexes}
+    assert "Первый документ" in bodies["doc"], bodies
+    assert "Второй документ" in next(v for k, v in bodies.items() if k != "doc"), bodies
+
+
+@test
+def test_web_verify_sets_byte_and_time_budgets(tmp):
+    """PERF-007 (§4.6, AC-15): `--verify` не оставляет байты и время без предела.
+
+    Сами два прогона идут минутами и требуют сети; проверяются пределы, которые
+    выставляет гейт: 25 страниц, вложения, `max_total_mb or 2048`, `max_minutes or 120`.
+    """
+    W = _mod("web_export")
+    opt = {"run": {"max_pages": 1000, "max_assets": 9000,
+                   "max_total_mb": 0, "max_minutes": 0}}
+    W._verify_limits(opt)
+    assert opt["run"]["max_pages"] == 25, opt
+    assert opt["run"]["max_assets"] == 5000, opt
+    assert opt["run"]["max_total_mb"] == 2048, opt
+    assert opt["run"]["max_minutes"] == 120, opt
+    opt = {"run": {"max_pages": 1000, "max_assets": 100,
+                   "max_total_mb": 10, "max_minutes": 5}}
+    W._verify_limits(opt)
+    assert (opt["run"]["max_assets"], opt["run"]["max_total_mb"],
+            opt["run"]["max_minutes"]) == (100, 10, 5), opt
 
 
 @test
