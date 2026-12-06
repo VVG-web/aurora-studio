@@ -3010,8 +3010,11 @@ def test_web_symlink_posix_prune_rechecks_confirmed_origin_after_sigint(tmp):
             write = W._PublicationArea._write_prune_receipt
 
             def interrupt(area, *args, **kwargs):
-                write(area, *args, **kwargs)
+                # Возврат обязателен: движок разбирает пару-свидетельство (`receipt, _ = proof`),
+                # а обёртка без `return` отдаёт `None` — и вместо прерывания выходит `TypeError`.
+                proof = write(area, *args, **kwargs)
                 signal.raise_signal(signal.SIGINT)
+                return proof
 
             with patch.object(W._PublicationArea, '_write_prune_receipt', interrupt):
                 rc, _, text = apply()
