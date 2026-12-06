@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import importlib
+import re
 import sys
 from pathlib import Path
 
@@ -233,3 +234,51 @@ def test_limit_admits_smaller_positive_level_wins(tmp: Path):
     b = W.Budget({"max_total_mb": 2}, {"max_total_mb": 5})
     room = b.byte_room()
     assert room == (2 * 1024 ** 2, "run-bytes"), f"меньшая граница run не победила: {room}"
+
+
+@test
+def test_limit_admits_mixed_levels_win_in_a_real_run(tmp: Path):
+    """Смешанный source/run в настоящем прогоне: граница уровня видна по факту.
+
+    Проверки выше бьют по счётчику допусков. Здесь те же комбинации проходят
+    через `web_export.main()` с подменённым транспортом: уровни берутся из
+    конфига (`run: max_pages` и `max_pages` у страницы), допуск применяется
+    там же, где в прогоне, и в журнале остаётся ровно одна причина Stop.
+    Граница «предел N против N+1 опубликованных страниц» здесь намеренно не
+    закрепляется: она ждёт решения владельца. Закрепляется другое — победил
+    именно меньший уровень, а не больший и не нулевой.
+    """
+    from cases import part_288 as P
+
+    origin = "https://site.example/"
+    routes = {origin: P._page_links(*[f"/p{i}.html" for i in range(8)])}
+    for i in range(8):
+        routes[origin + f"p{i}.html"] = P._page_links()
+
+    def cfg(run_pages: int, src_pages: int) -> str:
+        # нуль пишется явно: он и есть проверяемое «снять свою границу»
+        return ("web:\n  schema: 2\n" + f"  max_pages: {run_pages}\n"
+                + "  pages:\n    - url: https://site.example/\n      trusted: true\n"
+                "      depth: 1\n      width: 6\n" + f"      max_pages: {src_pages}\n")
+
+    # (run, source, ожидаемая причина, выигравший предел) — ноль снимает свою границу
+    for run_pages, src_pages, reason, winner in ((6, 2, "source-pages", 2),
+                                                 (4, 6, "run-pages", 4),
+                                                 (0, 2, "source-pages", 2),
+                                                 (4, 0, "run-pages", 4)):
+        opts = _w().web_config(cfg(run_pages, src_pages))
+        assert opts["run"]["max_pages"] == run_pages, "конфиг run не дошёл"
+        assert opts["pages"][0]["limits"]["max_pages"] == src_pages, "конфиг источника не дошёл"
+        rc, out, text = P._run(tmp / f"{run_pages}-{src_pages}", cfg(run_pages, src_pages), routes)
+        assert rc == 0, f"run={run_pages} src={src_pages}: rc={rc}\n{text}"
+        report = (out / "update_log.md").read_text(encoding="utf-8")
+        stops = re.findall(r"\*\*Stop:\*\* (\S+)", report)
+        assert stops == [reason], f"run={run_pages} src={src_pages}: журнал {stops}, ждали [{reason}]"
+        pages = len([p for p in out.rglob("index.md") if "_files" not in p.parts])
+        assert 1 < pages <= winner + 1, (
+            f"run={run_pages} src={src_pages}: победивший предел {winner} не ограничен, страниц {pages}")
+        positives = [v for v in (run_pages, src_pages) if v]
+        if len(positives) == 2:
+            # оба предела положительны: больший не имел права победить
+            assert pages < max(positives) + 1, (
+                f"run={run_pages} src={src_pages}: победил больший предел {max(positives)}, страниц {pages}")
