@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import errno
 from email.message import Message
+import functools
 import importlib
 import io
 import json
@@ -29,6 +30,28 @@ def _w():
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
     return importlib.import_module("web_export")
+
+
+def _sigint_default(fn):
+    """Проверка шлёт SIGINT своему процессу: распорядитель сигналом обязан быть штатным.
+
+    Фоновый запуск прогона (неинтерактивная оболочка POSIX ставит фоновому заданию
+    `SIG_IGN`) приходит с проигнорированным SIGINT: `raise_signal(SIGINT)` не делает
+    ничего, а проверка падает на чужом симптоме — `rc` без 130 или `TypeError` на
+    неразобранном свидетельстве карантина. Штатный распорядитель ставится на время
+    проверки, найденный возвращается: проверка перестаёт зависеть от способа запуска.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        saved = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            signal.signal(signal.SIGINT, saved)
+
+    return wrapper
 
 
 def _on_mutation(operation, hook):
@@ -2633,6 +2656,7 @@ def test_web_foreign_posix_prune_migrates_verified_legacy_receipt(tmp):
 
 
 @test
+@_sigint_default
 def test_web_disk_posix_prune_sigint_after_migrating_confirmed_quarantine(tmp):
     W = _w()
     with _posix_prune_fixture(tmp) as (path, apply):
@@ -2833,6 +2857,7 @@ def test_web_symlink_posix_prune_requires_controlled_rmdir_parent(tmp):
 
 
 @test
+@_sigint_default
 def test_web_disk_posix_prune_sigint_during_recovery(tmp):
     W = _w()
     for when in ('before', 'after'):
@@ -2865,6 +2890,7 @@ def test_web_disk_posix_prune_sigint_during_recovery(tmp):
 
 
 @test
+@_sigint_default
 def test_web_disk_posix_prune_sigint_restores_and_retries(tmp):
     W = _w()
     for window in ('mkdir', 'origin', 'rename', 'restore'):
@@ -2915,6 +2941,7 @@ def test_web_disk_posix_prune_sigint_restores_and_retries(tmp):
 
 
 @test
+@_sigint_default
 def test_web_symlink_posix_prune_rejects_new_directory_at_old_path(tmp):
     W = _w()
     for changed in ('mirror', 'parent'):
@@ -2968,6 +2995,7 @@ def test_web_symlink_posix_prune_rejects_new_directory_at_old_path(tmp):
 
 
 @test
+@_sigint_default
 def test_web_symlink_posix_prune_rechecks_confirmed_origin_after_sigint(tmp):
     W = _w()
     for changed in ('mirror', 'parent'):
@@ -3751,6 +3779,7 @@ def test_web_fuses_deadline_batches_chunked_attachment_and_rolls_back_flush(tmp)
 
 
 @test
+@_sigint_default
 def test_web_fuses_deadline_staging_failure_reports_disk_error_and_first_stop(tmp):
     W = _w()
     clock = [0.0]
@@ -3899,6 +3928,7 @@ def test_web_fuses_deadline_cli_minutes_bounds(tmp):
 
 
 @test
+@_sigint_default
 def test_web_fuses_deadline_unknown_apply_report_matrix(tmp):
     W = _w()
     old = True
@@ -4264,6 +4294,7 @@ def test_web_fuses_deadline_crawl_delay_has_stable_status_without_publishing(tmp
 
 
 @test
+@_sigint_default
 def test_web_fuses_deadline_late_attachment_preserves_bundle(tmp):
     W = _w()
     clock = [0.0]
@@ -4627,6 +4658,7 @@ def test_web_fuses_deadline_rechecks_after_real_trace_emit(tmp):
 
 
 @test
+@_sigint_default
 def test_web_fuses_deadline_retry_backoff_sigint_is_prompt_and_releases_writer(tmp):
     from threading import Event, Thread
     from time import monotonic
