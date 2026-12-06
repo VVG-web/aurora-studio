@@ -5911,16 +5911,20 @@ def test_web_prune_accepts_a_plain_tree(tmp: Path):
     с вложениями, а тест `test_web_foreign_and_read_paths` был зелёным именно
     благодаря manifests.
     """
-    routes = {"https://site.example/": _page_links("/doc.pdf", "/child"),
-              "https://site.example/doc.pdf": b"%PDF-1.4\n",
+    # Вложение — обычный текст: встроенный конвертер есть на любой машине.
+    # PDF здесь требовал `markitdown`/`pdftotext`, которых нет в CI, и проверка
+    # падала не на prune, а на отсутствии необязательного конвертера.
+    routes = {"https://site.example/": _page_links("/doc.txt", "/child"),
+              "https://site.example/doc.txt": "Текст документа достаточно длинный.",
               "https://site.example/child": _page_links()}
-    rc, out, text = _run(tmp, _cfg(1, 1), routes)
+    rc, out, text = _run(tmp, _cfg(1, 1), routes, types={".txt": "text/plain"})
     assert rc == 0, text
     page = out / "site.example"
     assert (page / "_files" / "manifest.json").is_file()
     transcripts = [p for p in (page / "_files").iterdir() if p.suffix == ".md"]
-    assert transcripts, "расшифровка PDF не поднята — проверять нечего"
-    rc2, _out, text2 = _run(tmp, _cfg(1, 1), routes, argv=("--apply", "--prune"))
+    assert transcripts, "расшифровка документа не поднята — проверять нечего"
+    rc2, _out, text2 = _run(tmp, _cfg(1, 1), routes,
+                            argv=("--apply", "--prune"), types={".txt": "text/plain"})
     assert rc2 == 0, text2
     assert "FOREIGN" not in text2 and "неучтённые" not in text2, text2
     assert "manifest.json" not in text2, text2
@@ -5930,7 +5934,8 @@ def test_web_prune_accepts_a_plain_tree(tmp: Path):
     # FOREIGN по-прежнему блокирует prune, но манифест больше не называется причиной.
     foreign = page / "child" / "чужое.txt"
     foreign.write_text("не трогать", encoding="utf-8")
-    rc3, _out, text3 = _run(tmp, _cfg(1, 1), routes, argv=("--apply", "--prune"))
+    rc3, _out, text3 = _run(tmp, _cfg(1, 1), routes,
+                            argv=("--apply", "--prune"), types={".txt": "text/plain"})
     assert rc3 == 1 and "FOREIGN" in text3 and foreign.is_file(), text3
     assert "manifest.json" not in text3, text3
 
