@@ -1565,6 +1565,25 @@ def head_odd(head: str) -> list:
 HEAD_SPLIT_RE = re.compile(r"\n---[^\n]*\n[ \t]*[\w_]+[ \t]*:")
 
 
+def file_head_text(text: str) -> tuple:
+    """(шапка | None, состояние) по уже прочитанному тексту файла зеркала.
+
+    Отдельно от чтения: обход web-дерева читает файл один раз и разбирает прочитанное
+    и для плана, и для проверки на подделку (AC-3 — не больше одного разбора шапки
+    на web-файл). Состояния и смысл — как у `file_head`.
+    """
+    if not text.startswith("---"):
+        return None, "none"
+    head, rest = split_frontmatter(text)
+    if head is None:
+        return text[3:], "open"
+    if any(k in WEB_SOURCE_KINDS for k in head_kinds(head_pairs(head))) and HEAD_SPLIT_RE.match(rest):
+        return head, "split"
+    if head_broken(head):
+        return head, "quote"
+    return head, "ok"
+
+
 def file_head(path: str) -> tuple:
     """Шапка файла зеркала целиком: (шапка | None, состояние).
 
@@ -1578,17 +1597,7 @@ def file_head(path: str) -> tuple:
     (`kb_trust.declared_trust`, `web_export`) и обнаружение (`sync_audit`): раньше они читали
     разные окна, и заполнитель шапки прятал подделку от обоих.
     """
-    text = head_text(path, tail=600)
-    if not text.startswith("---"):
-        return None, "none"
-    head, rest = split_frontmatter(text)
-    if head is None:
-        return text[3:], "open"
-    if any(k in WEB_SOURCE_KINDS for k in head_kinds(head_pairs(head))) and HEAD_SPLIT_RE.match(rest):
-        return head, "split"
-    if head_broken(head):
-        return head, "quote"
-    return head, "ok"
+    return file_head_text(head_text(path, tail=600))
 
 
 def split_inline_items(inner: str) -> list:
