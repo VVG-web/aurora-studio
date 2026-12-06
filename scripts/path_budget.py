@@ -233,8 +233,9 @@ def scan(folder: str, tops: bool = False, left: list | None = None, deadline: fl
     обход останавливается, результат помечен `partial`; так же — когда вышел срок `deadline` (`time.monotonic()`).
     `tops` — отдельно по первому уровню.
     `max_depth` — глубина от корня папки: глубже не заходим, и обход помечен `partial`.
-    Интерактивная проверка путей ограничена `SCAN_MAX_DEPTH`; полный обход (`--full-site`) этот
-    предел не берёт (§4.1 RFC 0020)."""
+    Предел берёт только интерактивная проверка путей (`SCAN_MAX_DEPTH`); обход без `max_depth`
+    в глубину не ограничен (§4.1 RFC 0020: полный проход отдельного CLI ещё требует
+    дополняющего ADR и не реализован)."""
     res = Scan()
     if left is None:
         left = [SCAN_FILES_MAX]
