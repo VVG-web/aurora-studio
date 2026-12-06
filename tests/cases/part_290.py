@@ -263,3 +263,36 @@ def test_web_report_budget_stops_run_and_forbids_prune(tmp: Path):
     assert "report-too-large" not in text, text
     assert "цикл seed завершён" not in text, text
     assert (out / "update_log.md").is_file(), "остановка не отказ: журнал обязан остаться"
+
+
+@test
+def test_web_report_row_reserve_covers_first_and_last_page_rows(tmp: Path):
+    """Резерв строки не зависит от позиции: покрывает и первую, и последнюю страницу.
+
+    AC-4 требует проверить «отдельно строки первой/последней страницы». Номер строки пишется
+    порядковым счётчиком (`state_rows`: `enumerate(..., 1)`), поэтому на первой странице он
+    `1` (один разряд), а на последней при `REPORT_ROWS_MAX` — `100 000` (шесть разрядов):
+    та же строка стоит разных байтов в зависимости от того, какой она по счёту. Допуск обязан
+    резервировать самый широкий номер, иначе расчёт расходится с фактом ровно на поздних
+    страницах — там, где отчёт ближе всего к порогу. `row_bytes` резервирует `9 * digits`, и
+    проверка закрепляет это равенство для обоих устанавливаемых образов.
+    """
+    W = _w()
+    mirror = W.SiteMirror(str(tmp / "нет"))
+    rec = {"id": "7", "url": "https://site.example/x", "query": "-", "trusted": False,
+           "depth": 0, "parent": "-", "rel": "p7", "status": "new"}
+    assert W.REPORT_DIGITS == len(str(W.REPORT_ROWS_MAX)), "резерв обязан брать ширину предельного номера"
+    for compact in (False, True):
+        mirror.compact = compact
+        budget = W.ReportBudget(mirror, compact=compact)
+        cells = mirror.row_cells(rec)
+        reserved = budget.row_bytes(cells)
+        first = budget.line_bytes(mirror.data_row(["1", *cells]))
+        last = budget.line_bytes(mirror.data_row([str(W.REPORT_ROWS_MAX), *cells]))
+        label = "компактная" if compact else "обычная"
+        assert last == reserved, f"{label}: резерв {reserved} Б не покрывает последнюю строку {last} Б"
+        assert first < reserved, f"{label}: первая строка {first} Б обязана быть уже резерва {reserved} Б"
+        # Между крайними ширинами резерв тоже покрывает строку: разрядов не больше предельных.
+        for n in (9, 10, 999, 1000, 99_999):
+            mid = budget.line_bytes(mirror.data_row([str(n), *cells]))
+            assert mid <= reserved, f"{label}: номер {n} даёт {mid} Б против резерва {reserved} Б"
