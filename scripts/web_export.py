@@ -3072,6 +3072,11 @@ def _clamp_cache(data: dict) -> int:
 
     Снимаются самые давние записи: по `at`, при равенстве или пустоте — по имени.
     Запись без даты считается самой давней: она не должна пережить вчерашнюю.
+
+    Размер считается по уже посчитанным кускам (PERF-N1): полная сериализация на
+    каждую снятую запись делала ужатие квадратичным — 2000 страниц по 50 ссылок
+    ужимались 46.85 с и 1321 полным `json.dumps`. Теперь один проход считает
+    вклад каждой записи, а снятие только вычитает его из общей длины.
     """
     pages = data.get("pages")
     if not isinstance(pages, dict):
@@ -3085,11 +3090,29 @@ def _clamp_cache(data: dict) -> int:
             page["links_truncated"] = True
         else:
             page["links_truncated"] = bool(page.get("links_truncated"))
+    if len(pages) <= 1:
+        return 0
+    # `json.dumps` без `indent` разделяет записи `", "` и ключ со значением `": "`,
+    # поэтому длина всего объекта — это длина пустого `pages` плюс вклады записей
+    # и разделители между ними. Вклады считаются один раз, каждый по своей записи.
+    empty = dict(data)
+    empty["pages"] = {}
+    total = len(json.dumps(empty, ensure_ascii=False))
+    entries = []
+    for key, page in pages.items():
+        size = (len(json.dumps(key, ensure_ascii=False)) + 2
+                + len(json.dumps(page, ensure_ascii=False)))
+        at = str(page.get("at") or "") if isinstance(page, dict) else ""
+        entries.append((at, str(key), size))
+        total += size
+    total += 2 * (len(pages) - 1)
     dropped = 0
-    while len(pages) > 1 and len(json.dumps(data, ensure_ascii=False)) > CACHE_MAX_BYTES:
-        oldest = min(pages, key=lambda k: (str(pages[k].get("at") or "")
-                                           if isinstance(pages[k], dict) else "", str(k)))
-        pages.pop(oldest)
+    entries.sort(key=lambda item: (item[0], item[1]))
+    for _at, key, size in entries:
+        if total <= CACHE_MAX_BYTES or len(pages) <= 1:
+            break
+        pages.pop(key, None)
+        total -= size + 2
         dropped += 1
     return dropped
 

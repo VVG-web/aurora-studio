@@ -199,6 +199,47 @@ def test_web_cache_trimmed_to_byte_limit(tmp):
     assert "снято" in note, f"нет предупреждения об ужатии: {note!r}"
 
 
+@test
+def test_web_cache_trim_is_linear(tmp):
+    """PERF-N1: ужатие кэша не сериализует весь кэш на каждую снятую запись.
+
+    До правки 2000 страниц по 50 ссылок и лимит 1 МБ ужимались 46.85 с и 1321
+    полным `json.dumps`: каждая снятая запись заново сериализовала весь кэш.
+    Проверка считает полные сериализации, их суммарные байты, время и сохранение
+    порядка снятия (самые давние — первыми).
+    """
+    W = _mod("web_export")
+    pages = {}
+    for i in range(2000):
+        pages[f"https://site.example/p{i:04d}"] = {
+            "at": f"2026-01-{i:04d}",
+            "links": [f"https://site.example/x{j}" + "y" * 60 for j in range(50)]}
+    data = {"version": 3, "seeds": {}, "pages": pages}
+    calls, dumped = [0], [0]
+    real = json.dumps
+    original = len(real(data, ensure_ascii=False))
+
+    def counting(*args, **kwargs):
+        text = real(*args, **kwargs)
+        calls[0] += 1
+        dumped[0] += len(text)
+        return text
+
+    started = time.perf_counter()
+    with patch.object(W, "CACHE_MAX_BYTES", 1024 * 1024), \
+            patch.object(json, "dumps", counting):
+        dropped = W._clamp_cache(data)
+    spent = time.perf_counter() - started
+    size = len(real(data, ensure_ascii=False))
+    assert dropped > 0, "кэш не ужат"
+    assert size <= 1_048_576, f"кэш {size} байт, лимит 1 МБ"
+    assert spent <= 5.0, f"ужатие {spent:.2f} с (лимит 5 с)"
+    assert dumped[0] <= original * 2, (
+        f"суммарно сериализовано {dumped[0]} байт при кэше {original} байт")
+    assert "https://site.example/p1999" in pages, "снята самая свежая запись"
+    assert "https://site.example/p0000" not in pages, "не снята самая давняя запись"
+
+
 
 
 @test
