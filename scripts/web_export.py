@@ -6635,7 +6635,7 @@ def _migrate_layout_locked(a, out) -> int:
                         "sha256": assets[name]["sha256"],
                         "bytes": assets[name]["bytes"],
                         "content_type": "", "etag": "", "modified": "",
-                        "stored": "move", "owner_page": p["id"]}
+                        "stored": "copy", "owner_page": p["id"]}
                 rec = {"id": p["id"], "id_scheme": "legacy", "url": p["url"],
                        "title": p["title"] or p["url"], "seed": p["seed"],
                        "parent_id": "", "trusted": p["trusted"], "status": "complete",

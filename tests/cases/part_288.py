@@ -5698,6 +5698,7 @@ def test_web_migrate_flat_layout(tmp: Path):
     assert head["status"] == "complete" and head["content_sha256"] != "pending", head
     man = json.loads((out / "old/_files/manifest.json").read_text())
     assert list(man["assets"]) == ["doc.pdf"], man
+    assert man["assets"]["doc.pdf"]["stored"] == "copy", man
     assert not (out / "update_log.md").exists()
     assert (out / ".pre-tree/update_log.md").read_text(encoding="utf-8") == "старый журнал\n"
     assert (out / ".pre-tree/_files").is_dir()
