@@ -851,6 +851,7 @@
   "pathlen.advice_dir": "Shorten the folder path in the config or move the project closer to the disk root.",
   "pathlen.advice_name": "Shorten the name.",
   "pathlen.partial": "Checked partially: the walk hit the file ceiling.",
+  "pathlen.unverified": "Paths not checked: the walk did not complete — no findings does not mean all clear.",
   "proj.roots_note": "The sync's root pages · a page is pulled with its whole subtree, so there are usually several of them",
   "proj.root_trust_hint": "Checked — the whole section is trusted at once, above tasks: reference sections such as the logical model or data formats. Unchecked — trust follows the rules: a reference branch, a linked Jira task or the user story the page implements",
   "proj.f_jira_url": "Jira: the address",

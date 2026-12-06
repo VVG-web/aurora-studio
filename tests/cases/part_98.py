@@ -102,7 +102,8 @@ console.log(JSON.stringify({rootLines, none, webLines, text, klass, emptyKids: e
         cp = subprocess.run([node, str(src)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         assert cp.returncode == 0 and cp.stdout.strip(), (cp.stderr or cp.stdout)[:1500]
         out = json.loads(cp.stdout.strip().splitlines()[-1])
-        assert out["none"] == 0 and out["emptyKids"] == 0, out
+        # Пустой ответ без `interactive_paths_complete` — «не проверено», а не «находок нет» (RFC 0020 §4.1)
+        assert out["none"] == 0 and out["emptyKids"] == 1, out
         assert "img" not in out["made"] and set(out["made"]) <= {"div", "ul", "li", "b"}, out["made"]
         assert "<img src=x onerror=alert(1)>" in out["text"], "разметка из данных остаётся текстом, а не узлом"
         assert out["webLines"][0][0] == "pathline", out["webLines"]

@@ -7896,12 +7896,15 @@ function confAttachmentsFields(A, inp){
    `/api/paths`. Запись не блокируется — находка стоит красной строкой у своей строки формы (корень
    Confluence, адрес сайта) и сводкой под кнопкой «Сохранить»: запуск возможен, но не всё будет загружено.
    Слова — из каталога языка; сервер не присылает ни русских подписей, ни готовых фраз. */
-const PATHS = {map: {}, lines: 0, partial: false, models: {}};
+const PATHS = {map: {}, lines: 0, partial: false, complete: false, models: {}};
 function pathsSet(d){
   PATHS.map = {};
   for (const f of (d && d.findings) || []) (PATHS.map[f.key] = PATHS.map[f.key] || []).push(f);
   PATHS.lines = Object.keys(PATHS.map).length;
   PATHS.partial = !!(d && d.partial);
+  // «Находок нет» говорится только при подтверждённо полном обходе (`interactive_paths_complete`);
+  // при потолках и нечитаемости — «проверено частично» или «не проверено» (§4.1 RFC 0020).
+  PATHS.complete = !!(d && d.interactive_paths_complete);
   PATHS.models = (d && d.models) || {};
 }
 function pathWhere(f){            // «atlassian → confluence → sync_roots → строка 2»
@@ -7933,6 +7936,17 @@ function noteBox(list, keyOf){
 }
 function pathBoxFill(box){
   box.innerHTML = "";
+  // Обход не подтверждён (`interactive_paths_complete` ложен): «находок нет» не говорится —
+  // при частичном обходе показываем «проверено частично», при неудаче — «не проверено».
+  // Уже доказанные находки показываются в обоих случаях (§4.1 RFC 0020).
+  if (!PATHS.complete){
+    const text = PATHS.partial ? t("pathlen.partial") : t("pathlen.unverified");
+    if (!PATHS.lines){
+      box.append(el("div", {class: "warnbox pathbox"},
+        el("div", {class: "muted"}, text)));
+      return;
+    }
+  }
   if (!PATHS.lines) return;
   const list = el("ul", {});
   const advice = new Set();
