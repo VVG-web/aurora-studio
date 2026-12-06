@@ -7109,6 +7109,18 @@ def _rollback_begin(out: str, r: dict, index=None) -> int:
 
 
 def _rss_kb() -> int:
+    # На Linux `ru_maxrss` наследуется от родителя через fork+exec: тестовый
+    # раннер с полным suite держит сотни мегабайт, и дочерний `web_export.py`
+    # показывал его пик вместо своего. `VmHWM` живёт в новом mm после exec и
+    # измеряет именно этот процесс.
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/self/status", encoding="ascii", errors="ignore") as f:
+                for line in f:
+                    if line.startswith("VmHWM:"):
+                        return int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            pass
     import resource
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # macOS считает байты, Linux — килобайты.
