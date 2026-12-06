@@ -5949,7 +5949,8 @@ def test_web_migration_refuses_over_rss_and_map_limits(tmp: Path):
         web = case / "p/Sources/Web"
         web.mkdir(parents=True)
         _legacy_page(web / "old.md", "Текст страницы.")
-        with patch.object(W, attr, limit):
+        with patch.object(W, attr, limit), \
+                patch.object(W, "_MIGRATION_RSS_GATE", attr == "RSS_MAX_KB"):
             rc, out, text = _migrate(case)
         assert rc == 2, (name, rc, text)
         assert needle in text, (name, text)
