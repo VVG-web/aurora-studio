@@ -17,10 +17,10 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import re
 import shutil
 import subprocess
 import sys
-import time
 
 from harness import KIT, SCRIPTS, make_project, set_home, test  # noqa: F401
 
@@ -297,3 +297,46 @@ def test_the_setup_body_is_read_whole_and_rejected_by_size_before_reading(tmp: P
     h2.rfile = FakeStream(data)
     assert h2.read_json_body() == payload
     assert h2.rfile.read_calls == 1
+
+def _function_body(src: str, name: str) -> str:
+    """Тело функции по имени: от `{` заголовка до парной `}` (строки не парсим — в панели они без `\\``)."""
+    a = src.index(f"async function {name}(){{")
+    i, depth = a, 0
+    while True:
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[a:i + 1]
+        i += 1
+
+
+@test
+def test_late_project_answers_never_paint_the_previous_project(tmp: Path):
+    """AC-1 «Актуальность»: каждый ответ внутри `renderProject` проверен до дорисовки.
+
+    Панель ловит поздние ответы счётчиком поколений `PROJECT_GEN`: переключение A→B
+    делает прежний ответ чужим. Проверка структурная и злонамеренная — стоит убрать
+    любой `if (gen !== PROJECT_GEN) return` после `await api(...)`, проверка падает.
+    Иначе ответ A дорисовывается в экран B: там остаются корни, находки и заголовки
+    прежнего проекта.
+    """
+    panel = PANEL.read_text(encoding="utf-8")
+    body = _function_body(panel, "renderProject")
+    assert "const gen = ++PROJECT_GEN;" in body, "поколение отрисовки не берётся из счётчика"
+    awaits = list(re.finditer(r"await api\(", body))
+    assert len(awaits) >= 5, f"слишком мало запросов — разбор тела сломался: {len(awaits)}"
+    lines = body.splitlines()
+    starts = sorted({body[:m.start()].count("\n") for m in awaits})
+    unguarded = []
+    for ln in starts:
+        window = "\n".join(lines[ln:ln + 8])
+        if "PROJECT_GEN" not in window:
+            unguarded.append((ln + 1, lines[ln].strip()[:90]))
+    assert not unguarded, f"ответ ждёт без проверки поколения: {unguarded}"
+    # присвоение проекта после чтения состояния — только после проверки поколения
+    for m in re.finditer(r"S\.project = S\.state\.projects\.find", body):
+        before = body[:m.start()].rsplit("\n", 4)[-4:]
+        assert any("PROJECT_GEN" in line for line in before), \
+            f"проект присвоен без проверки поколения: {before[-1].strip()[:90]}"

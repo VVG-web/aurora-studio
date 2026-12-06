@@ -8849,6 +8849,7 @@ async function renderProject(){
                 PATHS.lines ? "warn" : "ok");
           setDirty("form", t("dirty.form"), false);
           S.state = await api("/api/state");
+          if (gen !== PROJECT_GEN) return;   // проект сменился, пока читалось состояние: A обратно в экран B не возвращаем
           S.project = S.state.projects.find(p=>p.path===asked) || S.project;
           renderOverview(); renderProjectAfterSave();
         }
@@ -8880,6 +8881,7 @@ async function renderProject(){
       if (gen !== PROJECT_GEN) return;   // проект сменился, пока шли токены: результат A в экран B не рисуем
       if (r.ok){ toast(t("tokens.saved")); setDirty("tokens", t("dirty.tokens"), false);
         S.state = await api("/api/state");
+        if (gen !== PROJECT_GEN) return;   // проект сменился на чтении состояния: строка A в экран B не вернётся
         S.project = S.state.projects.find(p=>p.path===asked) || S.project;
         renderProjectAfterSave(); }
     })));
@@ -8907,6 +8909,7 @@ async function renderProject(){
                 + (PATHS.lines ? " · " + t("pathlen.toast", {n: PATHS.lines}) : ""), PATHS.lines ? "warn" : "ok");
           setDirty("yaml", t("dirty.yaml"), false);
           S.state = await api("/api/state");
+          if (gen !== PROJECT_GEN) return;   // проект сменился на чтении состояния: строка A в экран B не вернётся
           S.project = S.state.projects.find(p=>p.path===asked) || S.project;
           renderOverview(); }
       }),
