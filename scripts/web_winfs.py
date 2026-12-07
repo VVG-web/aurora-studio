@@ -60,6 +60,7 @@ def _bind(dll, name, result, *args):
 
 
 def local_volume(path):
+    path = os.fspath(path)
     root, fs = C.create_unicode_buffer(32768), C.create_unicode_buffer(32)
     k = C.windll.kernel32
     if (not k.GetVolumePathNameW(C.c_wchar_p(path), root, len(root))

@@ -143,8 +143,18 @@ def _web_query_key_path(project) -> Path:
     return Path(project) / ".aurora" / "state" / "web_query.key"
 
 
-def _win_user() -> str:
-    return os.environ.get("USERNAME") or os.environ.get("USER") or ""
+def _win_user_sid() -> str:
+    """SID пользователя процесса, а не имя: на CI имя может быть коротким `RUNNER~1`."""
+    try:
+        r = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            return ""
+        row = (r.stdout or "").strip().splitlines()[-1]
+        sid = row.rsplit(",", 1)[-1].strip().strip('"')
+        return sid if re.fullmatch(r"S-1-(?:\d+-)+\d+", sid) else ""
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return ""
 
 
 def _win_restrict(path: Path, directory: bool = False) -> bool:
@@ -155,34 +165,34 @@ def _win_restrict(path: Path, directory: bool = False) -> bool:
     """
     if os.name != "nt":
         return True
-    user = _win_user()
-    if not user:
+    sid = _win_user_sid()
+    if not sid:
         return False
     try:
-        r = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+        r = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"],
                            capture_output=True, text=True, timeout=30)
         if r.returncode != 0:
             return False
-        q = subprocess.run(["icacls", str(path)], capture_output=True, text=True, timeout=30)
-        if q.returncode != 0:
-            return False
-        grants = [ln for ln in q.stdout.splitlines()
-                  if user.casefold() in ln.casefold() and "(F)" in ln]
-        if len(grants) != 1 or "(" + "I" + ")" in grants[0]:
-            return False
-        # `Get-Acl` подтверждает, что FullControl не унаследован и принадлежит только user.
-        acl = ("$a=Get-Acl -LiteralPath $env:AURORA_ACL_PATH; "
-               "$a.Access | ForEach-Object { \"$($_.IdentityReference)|$($_.FileSystemRights)|"
-               "$($_.IsInherited)\" }")
-        g = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", acl],
+        # SDDL не зависит от локали и краткой формы имени; `/inheritance:r` уже снял
+        # наследование, поэтому ожидается ровно один ACE на текущего пользователя.
+        acl = (f"$a=Get-Acl -LiteralPath $env:AURORA_ACL_PATH; "
+               f"$a.Sddl")
+        q = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", acl],
                            capture_output=True, text=True, timeout=30,
                            env={**os.environ, "AURORA_ACL_PATH": str(path)})
-        lines = [ln.strip() for ln in (g.stdout or "").splitlines() if ln.strip()]
-        if g.returncode != 0 or len(lines) != 1:
+        if q.returncode != 0:
             return False
-        who, rights, inherited = (part.strip() for part in lines[0].split("|"))
-        return (who.casefold().endswith(user.casefold()) and "FullControl" in rights
-                and inherited.casefold() == "false")
+        sddl = (q.stdout or "").strip()
+        # ConvertSecurityDescriptorToStringSecurityDescriptor сокращает встроенные
+        # учётные записи: `LA` — Administrator (`...-500`), `BA` — Administrators.
+        aliases = {sid}
+        if re.fullmatch(r"S-1-5-21(?:-\d+){3}-500", sid):
+            aliases.add("LA")
+        if sid == "S-1-5-32-544":
+            aliases.add("BA")
+        flags = "OICI" if directory else ""
+        return any(sddl == f"O:{owner}D:P(A;{flags}FA;;;{ace})"
+                   for owner in aliases for ace in aliases)
     except (OSError, subprocess.SubprocessError):
         return False
 
