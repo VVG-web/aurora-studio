@@ -6,6 +6,7 @@ import errno
 import os
 import struct
 import sys
+import time
 from contextlib import contextmanager
 from functools import lru_cache
 
@@ -180,8 +181,18 @@ class WinFS:
         # Absolute names are used only to obtain a handle, never to mutate.
         if os.name == 'nt' and not path.startswith('\\\\'):
             path = '\\\\?\\' + path
-        handle = self._open_dir(path, access, SHARE_READ_WRITE, None, 3,
-                                BACKUP_SEMANTICS | OPEN_REPARSE_POINT, None)
+        handle = None
+        for attempt in range(4):
+            handle = self._open_dir(path, access, SHARE_READ_WRITE, None, 3,
+                                    BACKUP_SEMANTICS | OPEN_REPARSE_POINT, None)
+            if handle not in (None, HANDLE(-1).value):
+                break
+            code = self._last_error()
+            if code != 32 or attempt == 3:  # ERROR_SHARING_VIOLATION
+                raise self._error(f'CreateFileW {path}', code or 0)
+            # Windows Defender/Indexer открывают свежий каталог на мгновение;
+            # повторяем только конфликт совместного доступа, не отказ прав.
+            time.sleep(0.05 * (2 ** attempt))
         self._ok('CreateFileW', handle not in (None, HANDLE(-1).value))
         with self.owned(handle):
             self._assert_kind(handle, directory=True)

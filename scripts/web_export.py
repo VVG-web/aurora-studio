@@ -2662,6 +2662,7 @@ class _PublicationArea:
 
 
 def _publication_path(root, rel):
+    root = _canonical_publication_root(root)
     path = real_inside(root, rel)
     literal = os.path.join(root, rel)
     if (not path or os.path.islink(literal)
