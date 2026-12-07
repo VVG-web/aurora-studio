@@ -2076,6 +2076,16 @@ def test_web_disk_windows_apply_uses_relative_winapi_and_preserves_previous_on_f
 
 
 @test
+def test_web_private_sddl_accepts_builtin_administrator_alias(tmp: Path):
+    """Windows Server 2025 abbreviates the built-in Administrator as `LA`."""
+    W = _w()
+    sid = 'S-1-5-21-1-2-3-500'
+    assert W._private_windows_sddl(f'O:LAD:P(A;OICI;FA;;;LA)', sid)
+    assert W._private_windows_sddl(f'O:LAD:PAI(A;OICI;FA;;;LA)', sid)
+    assert not W._private_windows_sddl('O:LAD:P(A;OICI;FA;;;WD)', sid)
+
+
+@test
 def test_web_disk_windows_api_preflight_failures_never_mutate(tmp):
     W = _w()
     for failure in ('directory', 'identity', 'volume', 'dacl', 'remote'):
