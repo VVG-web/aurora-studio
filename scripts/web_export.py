@@ -1388,6 +1388,10 @@ def _require_local_linux(volume):
 def _private_windows_sddl(text, sid):
     # ConvertSecurityDescriptorToStringSecurityDescriptor can abbreviate these principals.
     aliases = {"S-1-5-18": "SY", "S-1-5-19": "LS", "S-1-5-20": "NS"}
+    if re.fullmatch(r"S-1-5-21(?:-\d+){3}-500", sid):
+        aliases[sid] = "LA"          # встроенный Administrator
+    if sid == "S-1-5-32-544":
+        aliases[sid] = "BA"          # BUILTIN\Administrators
     principals = {sid, aliases.get(sid, sid)}
     return any(text == f"O:{owner}D:{flags}(A;OICI;FA;;;{ace})"
                for owner in principals for ace in principals for flags in ("P", "PAI"))
