@@ -182,6 +182,10 @@ class WinFS:
         access = READ_ATTRIBUTES | SYNCHRONIZE | DIRECTORY_LIST | TRAVERSE
         if mutate:
             access |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD
+            # Для остальных каталогов сохраняем прежний доступ: он нужен
+            # некоторым проверкам прав и не конфликтует с handle текущего каталога.
+            if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.getcwd()):
+                access |= DELETE
         if private:
             access |= READ_CONTROL
         # Absolute names are used only to obtain a handle, never to mutate.
