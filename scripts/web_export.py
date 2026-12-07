@@ -6508,7 +6508,7 @@ def _read_plain(out: str, rel: str, binary: bool = False):
     if not full:
         return None
     try:
-        fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
         return None
     try:

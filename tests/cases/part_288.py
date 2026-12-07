@@ -6316,7 +6316,7 @@ def test_web_fuses(tmp: Path):
     assert "Stop: source-assets" in text and text.count("Stop:") == 1, text
     page = _indexes(out)[0]
     assert "status: complete" in page.read_text(encoding="utf-8"), page.read_text()
-    saved = json.loads((page.parent / "_files" / "manifest.json").read_text())["assets"]
+    saved = json.loads((page.parent / "_files" / "manifest.json").read_text(encoding="utf-8"))["assets"]
     assert len(saved) == 1, saved
 
     # (c) байты источника: `max_total_mb` называет `source-bytes`, а не общее «не влезло».
