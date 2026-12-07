@@ -1434,6 +1434,27 @@ def _physical_lstat(path):
     return info
 
 
+def _canonical_publication_root(out):
+    """Физический корень зеркала: короткие имена Windows (`RUNNER~1`) и буква диска.
+
+    Сначала проверяем литеральную цепочку на ссылки/junction, затем разрешаем
+    псевдонимы ФС. Так 8.3-имя временного каталога не выглядит подменой пути,
+    а настоящий reparse-точка по-прежнему отвергается до первой записи.
+    """
+    literal = os.path.abspath(out)
+    cur = literal
+    while True:
+        try:
+            _physical_lstat(cur)
+        except FileNotFoundError:
+            pass
+        upper = os.path.dirname(cur)
+        if upper == cur:
+            break
+        cur = upper
+    return os.path.realpath(literal)
+
+
 def _posix_fd_path(fd):
     if sys.platform == "darwin":
         import fcntl
@@ -1602,7 +1623,7 @@ class _PublicationArea:
         self.win = _windows_publication_api()
         if not self.win and (not self._dir_fd_supported or not hasattr(os, "O_NOFOLLOW")):
             raise _UnsafePublicationPath("платформа не подтверждает мутации через закреплённые каталоги")
-        self.out = os.path.realpath(out) if _VERIFY else os.path.abspath(out)
+        self.out = _canonical_publication_root(out)
         state = os.path.join(os.path.dirname(self.out), STATE_DIR) if _VERIFY else STATE_DIR
         self.base = os.path.abspath(os.path.join(state, "web-stage"))
         self.prune_receipts = os.path.abspath(os.path.join(state, 'web-preserved'))
