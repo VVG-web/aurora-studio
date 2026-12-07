@@ -1403,12 +1403,23 @@ def cited_by_cards(mirror_dir: str, rels) -> set:
 
 # ---------------------------------------------------------- гейт детерминизма
 
-def verify(run, skip=()) -> int:
+def verify(run, skip=(), admit=None) -> int:
     """Выгрузить дважды во временные папки и сверить побайтово. → код возврата.
 
     Смысл гейта: пока markdown писала модель, один и тот же текст выгружался
     по-разному и git показывал правку там, где её нет. Проверяем это машинно.
+
+    `admit(temp_root) -> причина` — допуск по месту до создания temp (RFC 0020 §4.3):
+    корень temp известен заранее (`tempfile.gettempdir()`), поэтому томы и границы
+    сверяются до первой записи, а не после того, как каталог уже создан. Пустая
+    причина или `None` — допуск пройден; иначе temp не создаётся и возвращается 2.
     """
+    temp_root = os.path.abspath(tempfile.gettempdir())
+    if admit is not None:
+        refused = admit(temp_root)
+        if refused:
+            print(f"❌ Допуск по месту не пройден: {refused}")
+            return 2
     with tempfile.TemporaryDirectory() as td:
         one, two = os.path.join(td, "a"), os.path.join(td, "b")
         run(one)
