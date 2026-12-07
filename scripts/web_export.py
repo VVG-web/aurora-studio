@@ -1406,6 +1406,11 @@ def volume_available(path):
 
     `f_bavail` (не `f_bfree`): это то, чем реально может воспользоваться обычный
     пользователь, а не всё, что осталось включая резерв root.
+
+    Пробел платформы: `os.statvfs` есть только на POSIX. На нативной Windows остаток
+    надо брать из `GetDiskFreeSpaceExW` удерживаемого каталога, а цепь тома — из
+    reparse-данных junction; на macOS это не проверяется и синтетикой не подменяется
+    (RFC 0020 AC-7, ревью 0cf002fe B04).
     """
     try:
         usage = os.statvfs(path)
@@ -1438,7 +1443,10 @@ def volume_bind(path):
         info = os.lstat(here)
     except OSError:
         raise _DiskVolumeUnverified() from None
-    return {"path": here, "bind": (info.st_dev, info.st_ino), "missing_tail": list(reversed(tail))}
+    # `dev` — номер тома, а не путь: два пути на одном томе делят одно свободное место,
+    # и их вклады обязаны складываться, а не считаться независимыми томами.
+    return {"path": here, "bind": (info.st_dev, info.st_ino), "dev": info.st_dev,
+            "missing_tail": list(reversed(tail))}
 def disk_admission(targets, *, reserve_mib=DISK_ADMIT_RESERVE_MIB, copies=(), extra=()):
     """Допуск по свободному месту для каждого задействованного тома (RFC 0020 §4.3).
 
@@ -1463,6 +1471,7 @@ def disk_admission(targets, *, reserve_mib=DISK_ADMIT_RESERVE_MIB, copies=(), ex
             bind = volume_bind(path)
             row["verified"] = True
             row["bind"] = bind["bind"]
+            row["dev"] = bind["dev"]
             row["anchor"] = bind["path"]
             row["missing_tail"] = bind["missing_tail"]
             row["available"] = volume_available(bind["path"])
@@ -1481,7 +1490,23 @@ def disk_admission(targets, *, reserve_mib=DISK_ADMIT_RESERVE_MIB, copies=(), ex
     for path, mib in extra:
         entry(path)["extra"] += max(0, int(mib)) * 1024**2
     reserve = reserve_mib * 1024**2
+    # Группировка по фактическому тому, а не по строке пути: цель, кэш, temp и state
+    # почти всегда лежат на одном томе и делят один остаток. Без привязки к устройству
+    # один и тот же остаток засчитывается несколько раз как независимые тома (B04).
+    merged: dict = {}
+    rows: list = []
     for row in volumes.values():
+        key = row.get("dev") if row.get("dev") is not None else ("path:" + str(row["path"]))
+        keep = merged.get(key)
+        if keep is not None:
+            keep["copies"] += row["copies"]
+            keep["extra"] += row["extra"]
+            if row.get("copies_unbounded"):
+                keep["copies_unbounded"] = True
+            continue
+        merged[key] = row
+        rows.append(row)
+    for row in rows:
         row["reserve"] = reserve + row["extra"]
         row["threshold"] = row["reserve"] + row["copies"]
         if not row["verified"]:
@@ -1492,7 +1517,7 @@ def disk_admission(targets, *, reserve_mib=DISK_ADMIT_RESERVE_MIB, copies=(), ex
             row["result"] = "disk-low"
         else:
             row["result"] = "ok"
-    return list(volumes.values())
+    return rows
 def disk_admission_report(rows) -> str:
     """Сообщение допуска: порог и измеренный остаток при нехватке, отдельная причина при
     неизвестном. Чужой том не раскрывается: названа только причина и числа."""
@@ -1549,15 +1574,18 @@ def verify_copy_bound(opt):
     if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
         return None
     return cap * 1024**2
-def verify_disk_admission(opt, out):
+def verify_disk_admission(opt, out, temp_root=None):
     """Допуск `--verify`: физические места обеих копий и их temp проверяются до
     `TemporaryDirectory`, отдельно от штатной цели (RFC 0020 §4.3).
 
     Обе копии удерживаются до сравнения и лежат в одном temp: на temp-томе их вклады
     складываются, `Uᵥ` считается один раз. Штатная цель проверяется отдельно и только на
     запас: `verify` пишет в temp, а не в неё. При общем томе вклады те же и запас один раз.
+
+    `temp_root` — корень temp, который будет использован (CLI передаёт его заранее, чтобы
+    допуск случился до создания каталога). Без него берётся `tempfile.gettempdir()`.
     """
-    temp_root = os.path.abspath(tempfile.gettempdir())
+    temp_root = os.path.abspath(temp_root or tempfile.gettempdir())
     bound = verify_copy_bound(opt)
     rows = disk_admission([out, STATE_DIR, CACHE_DIR, os.path.dirname(LOCK_FILE), temp_root],
                           copies=[(temp_root, bound), (temp_root, bound)],
@@ -8311,14 +8339,32 @@ def main() -> int:
         class VerifyFailed(Exception):
             pass
 
+        goal = a.out
+
         def verify_once(out):
             rc = run(argparse.Namespace(out=out, apply=True, prune=False))
             if rc:
                 raise VerifyFailed(rc)
 
+        def verify_admit(temp_root):
+            """Допуск `--verify` до создания temp (RFC 0020 §4.3, B04).
+
+            Корень temp известен заранее, поэтому томы и границы сверяются до первой
+            записи. Штатная цель передаётся исходным `--out`: внутри копий `a.out`
+            заменён на каталог копии, и цель оттуда не видна.
+
+            Пределы `--verify` (§4.6) применяются здесь же: граница копии обязана
+            считаться из тех же `opt["run"]`, с которыми копии потом побегут, иначе
+            допуск проверяет одну границу, а прогон живёт по другой.
+            """
+            opt = web_config(config_text())
+            _verify_limits(opt)
+            refused, _rows = verify_disk_admission(opt, goal, temp_root)
+            return refused
+
         _VERIFY = True
         try:
-            return verify(verify_once)
+            return verify(verify_once, admit=verify_admit)
         except VerifyFailed as exc:
             return exc.args[0]
         finally:

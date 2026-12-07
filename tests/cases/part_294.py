@@ -49,13 +49,15 @@ def test_web_disk_admission_threshold_is_reserve_plus_copies(tmp: Path):
     plain = W.disk_admission([tmp])[0]
     assert plain["threshold"] == 256 * MIB, plain
 
-    # Раздельные тома: свой вклад и свой запас у каждого.
+    # Раздельные ТОМЫ (разные `st_dev`): свой вклад и свой запас у каждого.
     other = tmp / "other"
     other.mkdir()
-    split = {os.path.normcase(os.path.abspath(r["path"])): r for r in
-             W.disk_admission([tmp, other], reserve_mib=0,
-                              copies=[(tmp, 1024 * MIB), (other, 512 * MIB)],
-                              extra=[(tmp, 128), (other, 64)])}
+    with _other_device(W, other):
+        split = {os.path.normcase(os.path.abspath(r["path"])): r for r in
+                 W.disk_admission([tmp, other], reserve_mib=0,
+                                  copies=[(tmp, 1024 * MIB), (other, 512 * MIB)],
+                                  extra=[(tmp, 128), (other, 64)])}
+    assert len(split) == 2, split
     assert split[os.path.normcase(os.path.abspath(tmp))]["threshold"] == 1024 * MIB + 128 * MIB
     assert split[os.path.normcase(os.path.abspath(other))]["threshold"] == 512 * MIB + 64 * MIB
 
@@ -183,10 +185,23 @@ def test_web_disk_verify_admission_bounds_both_copies(tmp: Path):
 
     refused, rows = W.verify_disk_admission(opt, tmp)
     assert refused == "", refused
-    temp_root = os.path.abspath(__import__("tempfile").gettempdir())
+    # Цель и temp на одном томе (так бывает в каждом локальном прогоне): это ОДИН том,
+    # поэтому обе границы копии и запас считаются против одного измеренного остатка.
+    assert len(rows) == 1, rows
+    assert rows[0]["threshold"] == 2 * 1024 * MIB + 128 * MIB + 256 * MIB, rows[0]
+
+    # Разные тома: temp несёт две границы и запас Uᵥ, цель — только базовый запас.
+    # temp берётся отдельным каталогом внутри tmp: иначе он предок цели, и модель
+    # «свой том у temp» перенесла бы на другой том и саму цель.
+    temp_vol = tmp / "tempvol"
+    temp_vol.mkdir()
+    with _other_device(W, temp_vol):
+        refused, rows = W.verify_disk_admission(opt, tmp, temp_root=temp_vol)
+    assert refused == "", refused
     by_path = {os.path.normcase(os.path.abspath(r["path"])): r for r in rows}
-    temp_row = by_path[os.path.normcase(temp_root)]
-    # Две копии по 1 ГиБ плюс Utemp 128 МиБ на temp-томе; цель — только запас.
+    assert len(rows) == 2, rows
+    temp_row = by_path[os.path.normcase(os.path.abspath(temp_vol))]
+    # Свой том несёт две границы копии, свой запас Uᵥ и свой базовый запас 256 МиБ.
     assert temp_row["threshold"] == 2 * 1024 * MIB + 128 * MIB + 256 * MIB, temp_row
     goal_row = by_path[os.path.normcase(os.path.abspath(tmp))]
     assert goal_row["threshold"] == 256 * MIB, goal_row
@@ -198,6 +213,125 @@ def test_web_disk_verify_admission_bounds_both_copies(tmp: Path):
     # Копия без доказуемой границы (run-квота диска снята) — допуска нет.
     refused, _ = W.verify_disk_admission({"run": {"max_disk_mb": 0}}, tmp)
     assert "disk-space-unverified" in refused, refused
+
+
+def _other_device(W, path):
+    """Модель отдельного тома: у `path` и его потомков свой `st_dev`.
+
+    Настоящее перемонтирование в проверке недоступно, а номер устройства — ровно та
+    величина, по которой допуск группирует пути. Подменяется только она.
+    """
+    real = W.volume_bind
+    prefix = os.path.normcase(path if os.path.isabs(path)
+                              else os.path.join(os.getcwd(), path))
+
+    def probe(target):
+        abs_target = target if os.path.isabs(target) else os.path.join(os.getcwd(), target)
+        info = real(target)
+        if os.path.normcase(abs_target).startswith(prefix):
+            info = dict(info, dev=info["dev"] + 99, bind=(info["bind"][0] + 99, info["bind"][1]))
+        return info
+
+    return patch.object(W, "volume_bind", probe)
+
+
+@test
+def test_web_disk_admission_groups_by_device_not_path_string(tmp: Path):
+    """Пути на одном томе — одна запись допуска: остаток нельзя засчитать несколько раз.
+
+    Зеркало, кэш, state и temp почти всегда на одном томе. Группировка по строке пути
+    давала бы каждому пути собственный допуск против одного и того же остатка и
+    пропускала бы запись, когда вместе они место уже не влезают (ревью 0cf002fe B04).
+    """
+    W = _w()
+    other = tmp / "other"
+    other.mkdir()
+    rows = W.disk_admission([tmp, other], reserve_mib=0,
+                            copies=[(tmp, 1024 * MIB), (other, 512 * MIB)],
+                            extra=[(tmp, 128), (other, 64)])
+    assert len(rows) == 1, f"один том разбился по строкам пути: {rows}"
+    assert rows[0]["copies"] == 1024 * MIB + 512 * MIB, rows[0]
+    assert rows[0]["threshold"] == 1024 * MIB + 512 * MIB + 192 * MIB, rows[0]
+
+    # Суммарный вклад двух путей одного тома против одного остатка: `T−1` → отказ.
+    threshold = rows[0]["threshold"]
+    with patch.object(W, "volume_available", return_value=threshold - 1):
+        rows = W.disk_admission([tmp, other], reserve_mib=0,
+                                copies=[(tmp, 1024 * MIB), (other, 512 * MIB)],
+                                extra=[(tmp, 128), (other, 64)])
+    assert len(rows) == 1 and rows[0]["result"] == "disk-low", rows
+
+
+@test
+def test_web_verify_admission_runs_before_temp_and_keeps_out(tmp: Path):
+    """CLI `--verify`: допуск по месту до `TemporaryDirectory`, штатная цель — исходный `--out`.
+
+    Порядок проверяется на входе `main()`, а не на helper: общий `verify` создавал temp
+    раньше любого допуска, а копия получала свой `--out`, из-за чего штатная цель в
+    допуск не попадала вовсе.
+    """
+    import importlib
+
+    W = _w()
+    core = importlib.import_module("sources_core")
+    seed = "https://site.example/"
+    cfg = _cfg(0, 0)
+    routes = {seed: _page_links()}
+    events: list = []
+    admitted: list = []
+
+    real_temp = core.tempfile.TemporaryDirectory
+
+    def spy_temp(*args, **kwargs):
+        events.append("TemporaryDirectory")
+        return real_temp(*args, **kwargs)
+
+    real_admit = W.verify_disk_admission
+
+    def spy_admit(opt, out, temp_root=None):
+        events.append("admission")
+        admitted.append((out, temp_root))
+        return real_admit(opt, out, temp_root)
+
+    with patch.object(core.tempfile, "TemporaryDirectory", spy_temp), \
+            patch.object(W, "verify_disk_admission", spy_admit):
+        rc, out, text = _run(tmp, cfg, routes, argv=("--verify",))
+    assert rc == 0, text
+    assert events[0] == "admission", f"допуск не раньше temp: {events}"
+    assert "TemporaryDirectory" in events, events
+    # Цель допуска — исходный `--out`, а не каталог копии; temp назван заранее.
+    assert os.path.normcase(os.path.abspath(admitted[0][0])) == \
+        os.path.normcase(os.path.abspath(out)), admitted
+    assert admitted[0][1] is not None and os.path.isdir(admitted[0][1]), admitted
+
+
+@test
+def test_web_verify_refuses_before_any_temp_directory(tmp: Path):
+    """Отказ допуска `--verify`: temp не создаётся, сеть и комплект не тронуты."""
+    import importlib
+
+    W = _w()
+    core = importlib.import_module("sources_core")
+    seed = "https://site.example/"
+    cfg = _cfg(0, 0)
+    routes = {seed: _page_links()}
+    temp_calls: list = []
+    asked: list = []
+
+    real_temp = core.tempfile.TemporaryDirectory
+
+    def spy_temp(*args, **kwargs):
+        temp_calls.append(args)
+        return real_temp(*args, **kwargs)
+
+    with patch.object(core.tempfile, "TemporaryDirectory", spy_temp), \
+            patch.object(W, "verify_disk_admission", lambda opt, out, temp_root=None:
+                         ("disk-low: свободно 1 Б, требуется не меньше 2 Б (запас 2 Б)", [])):
+        rc, out, text = _run(tmp, cfg, _RecordingRoutes(routes, asked), argv=("--verify",))
+    assert rc == 2 and "disk-low" in text, text
+    assert not temp_calls, f"temp создан до отказа допуска: {temp_calls}"
+    assert not asked, f"отказ допуска тронул сеть: {asked}"
+    assert not list(out.rglob("*")), "отказ допуска что-то записал в цель"
 
 
 @test
