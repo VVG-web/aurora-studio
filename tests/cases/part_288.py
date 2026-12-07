@@ -607,7 +607,8 @@ def test_web_disk_git_project_uses_private_staging_without_git(tmp):
     def observe(replace, src, dst):
         if Path(src).name == "complete.md":
             src = Path(src)
-            assert stage in src.parents
+            assert os.path.normcase(str(stage)) in {
+                os.path.normcase(str(parent)) for parent in src.parents}, (stage, src)
             if os.name != "nt":
                 assert src.parent.stat().st_mode & 0o777 == 0o700
                 assert src.stat().st_mode & 0o777 == 0o600
