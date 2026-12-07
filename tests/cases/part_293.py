@@ -282,9 +282,9 @@ def test_limit_admits_mixed_levels_win_in_a_real_run(tmp: Path):
     через `web_export.main()` с подменённым транспортом: уровни берутся из
     конфига (`run: max_pages` и `max_pages` у страницы), допуск применяется
     там же, где в прогоне, и в журнале остаётся ровно одна причина Stop.
-    Граница «предел N против N+1 опубликованных страниц» здесь намеренно не
-    закрепляется: она ждёт решения владельца. Закрепляется другое — победил
-    именно меньший уровень, а не больший и не нулевой.
+    Граница «предел N против N+1 опубликованных страниц» здесь не закрепляется:
+    её закрепляют две проверки ниже, после решения владельца `1A`. Здесь
+    проверяется другое — победил именно меньший уровень, а не больший и не нулевой.
     """
     from cases import part_288 as P
 
@@ -320,3 +320,63 @@ def test_limit_admits_mixed_levels_win_in_a_real_run(tmp: Path):
             # оба предела положительны: больший не имел права победить
             assert pages < max(positives) + 1, (
                 f"run={run_pages} src={src_pages}: победил больший предел {max(positives)}, страниц {pages}")
+
+@test
+def test_web_run_pages_limit_publishes_limit_plus_one_pages(tmp: Path):
+    """AC-6, решение владельца `1A`: предел `max_pages: N` публикует `N+1` страниц.
+
+    Допуск страницы применяется после публикации (`web_export.py:4115`), поэтому
+    настройка означает «`N` страниц сверх первой, опубликованной по разрешению
+    предыдущей». Это опубликованное поведение 0019, и владелец выбрал его сохранить:
+    перенос допуска до публикации изменил бы и строку журнала `complete · причина`,
+    которую читают `sync_audit` и владелец. Проверка закрепляет границу числом, чтобы
+    она не «исправилась» молча: порядок допуска в движке не меняется.
+    """
+    from cases import part_288 as P
+
+    origin = "https://site.example/"
+    hrefs = [f"/p{i}.html" for i in range(8)]
+    routes = {origin: P._page_links(*hrefs)}
+    for h in hrefs:
+        routes[origin + h.lstrip("/")] = P._page_links()
+
+    for limit in (1, 2, 3, 5):
+        cfg = ("web:\n  schema: 2\n" + f"  max_pages: {limit}\n"
+               + "  pages:\n    - url: https://site.example/\n      trusted: true\n"
+               + "      depth: 1\n      width: 6\n")
+        rc, out, text = P._run(tmp / f"pages-{limit}", cfg, routes)
+        assert rc == 0, f"limit={limit}: rc={rc}\n{text}"
+        pages = len([p for p in out.rglob("index.md") if "_files" not in p.parts])
+        assert pages == limit + 1, f"limit={limit}: страниц {pages}, ждали {limit + 1}"
+        report = (out / "update_log.md").read_text(encoding="utf-8")
+        assert re.findall(r"\*\*Stop:\*\* (\S+)", report) == ["run-pages"], \
+            f"limit={limit}: журнал без единой причины run-pages"
+
+
+@test
+def test_web_run_assets_limit_publishes_exactly_limit_assets(tmp: Path):
+    """AC-6, решение владельца `1A`: обратная сторона границы — предел `N` вложений даёт ровно `N`.
+
+    `budget.asset()` вызывается до скачивания (`web_export.py:4251`), то есть потолок
+    вложений применяется до новой работы, как требует RFC §6. Асимметрия «страницы
+    `N+1`, вложения `N`» — следствие выбранного порядка допуска, и она закрепляется
+    обеими цифрами: иначе вторая «исправилась» бы без решения владельца.
+    """
+    from cases import part_288 as P
+
+    origin = "https://site.example/"
+    hrefs = [f"/a{i}.jpg" for i in range(8)]
+    routes = {origin: P._page_links(*hrefs)}
+    for h in hrefs:
+        routes[origin + h.lstrip("/")] = b"\x89PNG fake bytes"
+
+    for limit in (1, 2, 3):
+        cfg = P._cfg(0, 0, extra=f"  max_assets: {limit}\n")
+        rc, out, text = P._run(tmp / f"assets-{limit}", cfg, routes)
+        assert rc == 0, f"limit={limit}: rc={rc}\n{text}"
+        saved = [p.name for p in out.rglob("*")
+                 if p.is_file() and "_files" in p.parts and p.name != "manifest.json"]
+        assert len(saved) == limit, f"limit={limit}: вложения {saved}, ждали {limit}"
+        report = (out / "update_log.md").read_text(encoding="utf-8")
+        assert re.findall(r"\*\*Stop:\*\* (\S+)", report) == ["source-assets"], \
+            f"limit={limit}: журнал без единой причины source-assets"
