@@ -16,7 +16,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -48,17 +50,13 @@ def _pb():
 
 
 # --------------------------------------------------------------- DOM: виртуальный список
-@test
-def test_the_web_list_draws_a_window_not_ten_thousand_rows(tmp: Path):
-    """10 000 строк в данных — окно в DOM: строк на экран не больше WEB_WINDOW, список хранит их все."""
-    panel = PANEL.read_text(encoding="utf-8")
-    node = shutil.which("node")
-    assert node, "нет node — DOM окна панели проверить нечем"
-    assert "const WEB_WINDOW = 40;" in panel, "окно web-списка задано одной константой"
-    assert "A.web_pages.forEach((w, i) => webBox.append(webRow" not in panel, \
-        "рисовать все строки сразу нельзя: 10 000 строк — это 10 000 строк DOM (AC-1 RFC 0020)"
-    ru = json.loads((KIT / "cockpit/i18n/ru.json").read_text(encoding="utf-8"))
-    code = r"""
+def _node_harness() -> str:
+    """Каркас node-подзапуска: псевдо-DOM, `el`, `t`, каталог строк и помощники обхода.
+
+    Один каркас на все проверки web-формы: окно, поиск и решение о снимке собираются
+    поверх него, а не переписываются в каждой проверке заново.
+    """
+    return r"""
 class FakeNode {
   constructor(tag){ this.tag = tag; this.attrs = {}; this.kids = []; this.className = ""; this.nodeType = 1; this._text = ""; }
   setAttribute(k, v){ this.attrs[k] = String(v); if (k === "class") this.className = String(v); }
@@ -82,8 +80,15 @@ function watch(node){ return node; }
 
 const walk = function*(n){ yield n; for (const k of n.kids || []) if (k && k.tag) yield* walk(k); };
 const rowsOf = box => [...walk(box)].filter(n => n.className === "webpage").length;
+const urlsOf = box => [...walk(box)]
+  .filter(n => n.attrs && n.attrs["data-field"] === "web-url").map(n => n.attrs.value);
 const click = node => {
   const h = node._handlers && node._handlers.click;
+  if (h) h({target: node});
+};
+const type = (node, value) => {
+  node.value = value;
+  const h = node._handlers && node._handlers.input;
   if (h) h({target: node});
 };
 
@@ -97,7 +102,59 @@ const webCmd = null;
 const supportsProxy = true;
 const setDirty = () => {};
 @DRAWWEB@
+@EXTRA@
+@BODY@
+"""
 
+
+def _web_script(panel: str, body: str, extra: str = "") -> str:
+    """Собрать node-скрипт: каркас + участок `drawWeb` из панели + тело проверки.
+
+    `drawWeb` и обработчики поиска/перехода берутся из самой панели, поэтому проверка
+    идёт по настоящему коду формы, а не по её пересказу.
+    """
+    ru = json.loads((KIT / "cockpit/i18n/ru.json").read_text(encoding="utf-8"))
+    a = panel.index("const webRowsBox = ")
+    b = panel.index("  webJump.addEventListener(\"change\"", a)
+    # До обработчика перехода по номеру: хвост `};` определения drawWeb включается,
+    # а первый `drawWeb();` после определения — уже вызов, его в участок не берём.
+    draw_web = panel[a:b].rstrip()
+    assert draw_web.endswith("};"), draw_web[-40:]
+    # Обработчики перехода и поиска лежат после определения drawWeb: без них проверка
+    # видела бы окно без строки поиска. Якорь — вызов отдельной строкой: `drawWeb();`
+    # встречается и внутри обработчиков, и с бо́льшим отступом.
+    c = panel.index("\n  drawWeb();\n", b)
+    handlers = panel[b:c].rstrip()
+    code = _node_harness().replace("@DRAWWEB@", draw_web + "\n" + handlers)
+    return (code.replace("@BODY@", body)
+            .replace("@EXTRA@", extra)
+            .replace("@EL@", _cut(panel, "const el = (tag, attrs={}, ...kids)=>{", "\n};\n"))
+            .replace("@T@", _cut(panel, "function t(key, vars){", "\n}\n"))
+            .replace("@WEB@", _cut(panel, "const WEB_PAGE_KEYS = ",
+                                   "/* ======================= /web-настройки ======================= */"))
+            .replace("@CAT@", json.dumps(ru, ensure_ascii=False)))
+
+
+def _node_json(node: str, tmp: Path, name: str, script: str) -> dict:
+    """Запустить node-скрипт и разобрать последнюю строку stdout как JSON."""
+    src = tmp / name
+    src.write_text(script, encoding="utf-8")
+    cp = subprocess.run([node, str(src)], capture_output=True, text=True, encoding="utf-8",
+                        errors="replace", timeout=120)
+    assert cp.returncode == 0 and cp.stdout.strip(), (cp.stderr or cp.stdout)[:2000]
+    return json.loads(cp.stdout.strip().splitlines()[-1])
+
+
+@test
+def test_the_web_list_draws_a_window_not_ten_thousand_rows(tmp: Path):
+    """10 000 строк в данных — окно в DOM: строк на экран не больше WEB_WINDOW, список хранит их все."""
+    panel = PANEL.read_text(encoding="utf-8")
+    node = shutil.which("node")
+    assert node, "нет node — DOM окна панели проверить нечем"
+    assert "const WEB_WINDOW = 40;" in panel, "окно web-списка задано одной константой"
+    assert "A.web_pages.forEach((w, i) => webBox.append(webRow" not in panel, \
+        "рисовать все строки сразу нельзя: 10 000 строк — это 10 000 строк DOM (AC-1 RFC 0020)"
+    body = r"""
 // 10 000 строк данных — окно, а не весь список
 for (let i = 0; i < 10000; i++)
   A.web_pages.push({url: "https://a.test/s" + String(i).padStart(4, "0"), trusted: false,
@@ -108,15 +165,13 @@ const firstDraw = {rows: rowsOf(webBox), dom: [...walk(webBox)].length};
 // листать вперёд: DOM по-прежнему окно, данные — все
 webFrom = 9960;
 drawWeb();
-const lastDraw = {rows: rowsOf(webBox),
-  first: [...walk(webBox)].find(n => n.attrs && n.attrs["data-field"] === "web-url").attrs.value};
+const lastDraw = {rows: rowsOf(webBox), first: urlsOf(webBox)[0]};
 
 // удалить строку из середины окна: ✕ убирает именно её, окно остаётся окном
 webFrom = 20;
 drawWeb();
 const drops = [...walk(webBox)].filter(n => n._handlers && n._handlers.click && n.attrs.title);
-const dropBtn = drops[5];
-click(dropBtn);
+click(drops[5]);
 const afterDrop = {n: A.web_pages.length, gone: !A.web_pages.some(w => w.url === "https://a.test/s0025"),
                    kept: A.web_pages.some(w => w.url === "https://a.test/s0024")};
 
@@ -129,25 +184,7 @@ console.log(JSON.stringify({firstDraw, lastDraw, afterDrop, counter,
   window: WEB_WINDOW, pages: A.web_pages.length,
   firstUrl: A.web_pages[0].url}));
 """
-    # Участок drawWeb берём из самой панели: от константы окна до первого `drawWeb();`.
-    a = panel.index("const webRowsBox = ")
-    b = panel.index("  webJump.addEventListener(\"change\"", a)
-    # До обработчика перехода по номеру: хвост `};` определения drawWeb включается,
-    # а первый `drawWeb();` после определения — уже вызов, его в участок не берём.
-    draw_web = panel[a:b].rstrip()
-    assert draw_web.endswith("};"), draw_web[-40:]
-    script = (code.replace("@EL@", _cut(panel, "const el = (tag, attrs={}, ...kids)=>{", "\n};\n"))
-              .replace("@T@", _cut(panel, "function t(key, vars){", "\n}\n"))
-              .replace("@WEB@", _cut(panel, "const WEB_PAGE_KEYS = ",
-                                     "/* ======================= /web-настройки ======================= */"))
-              .replace("@CAT@", json.dumps(ru, ensure_ascii=False))
-              .replace("@DRAWWEB@", draw_web))
-    src = tmp / "web-window.js"
-    src.write_text(script, encoding="utf-8")
-    cp = subprocess.run([node, str(src)], capture_output=True, text=True, encoding="utf-8",
-                        errors="replace", timeout=120)
-    assert cp.returncode == 0 and cp.stdout.strip(), (cp.stderr or cp.stdout)[:2000]
-    out = json.loads(cp.stdout.strip().splitlines()[-1])
+    out = _node_json(node, tmp, "web-window.js", _web_script(panel, body))
     # AC-1: ≤100 строк в DOM на 10 000 страниц
     assert out["window"] == 40 and out["pages"] == 9999, out
     assert out["firstDraw"]["rows"] <= 100 and out["firstDraw"]["rows"] == 40, out["firstDraw"]
@@ -156,6 +193,184 @@ console.log(JSON.stringify({firstDraw, lastDraw, afterDrop, counter,
     assert out["afterDrop"]["n"] == 9999, out["afterDrop"]
     assert out["afterDrop"]["gone"] and out["afterDrop"]["kept"], out["afterDrop"]
     assert "9999" in out["counter"], out["counter"]
+
+
+@test
+def test_the_web_search_filters_all_rows_not_the_window(tmp: Path):
+    """Поиск идёт по всем 10 000 строк, а окно рисуется по найденному (AC-1, B05).
+
+    Проверка настоящая: вводит текст в поле поиска формы и смотрит, какие адреса
+    оказались в DOM. Листать по 40 строк — не поиск: без фильтра адрес из конца
+    списка в окне не появляется никогда.
+    """
+    panel = PANEL.read_text(encoding="utf-8")
+    node = shutil.which("node")
+    assert node, "нет node — поиск web-формы проверить нечем"
+    body = r"""
+for (let i = 0; i < 10000; i++)
+  A.web_pages.push({url: "https://a.test/s" + String(i).padStart(5, "0"), trusted: false,
+                    depth: "2", width: "3", domain: "registrable", feed: false});
+// одна строка на другом домене — её ищем
+A.web_pages[7777].url = "https://rare-host.example/deep-page";
+drawWeb();
+const before = {rows: rowsOf(webBox), urls: urlsOf(webBox)};
+
+// ищем адрес, которого в текущем окне нет: фильтр обязан довести до него
+type(webSearch, "rare-host");
+const found = {rows: rowsOf(webBox), urls: urlsOf(webBox), counter: webCountBox.textContent};
+
+// окно по-прежнему окно: найденное не превращается в 10 000 узлов DOM
+type(webSearch, "s0");
+const wide = {rows: rowsOf(webBox), counter: webCountBox.textContent};
+
+// ничего не найдено: пустой результат назван, а не молчание про «находок нет»
+type(webSearch, "нет-такого-адреса");
+const none = {rows: rowsOf(webBox), urls: urlsOf(webBox), counter: webCountBox.textContent};
+
+// очистить — окно вернулось к полному списку
+type(webSearch, "");
+const cleared = {rows: rowsOf(webBox), first: urlsOf(webBox)[0], counter: webCountBox.textContent};
+
+// удалить строку из найденного: ✕ убирает именно её из ДАННЫХ, а не из окна
+type(webSearch, "rare-host");
+const drops = [...walk(webBox)].filter(n => n._handlers && n._handlers.click && n.attrs.title);
+click(drops[0]);
+const afterDrop = {n: A.web_pages.length,
+                   gone: !A.web_pages.some(w => w.url === "https://rare-host.example/deep-page")};
+
+console.log(JSON.stringify({before, found, wide, none, cleared, afterDrop}));
+"""
+    out = _node_json(node, tmp, "web-search.js", _web_script(panel, body))
+    assert out["before"]["rows"] == 40 and len(out["before"]["urls"]) == 40, out["before"]
+    assert "rare-host" not in " ".join(out["before"]["urls"]), out["before"]
+    # нашлась ровно одна строка — и она в DOM
+    assert out["found"]["urls"] == ["https://rare-host.example/deep-page"], out["found"]
+    assert out["found"]["rows"] == 1, out["found"]
+    assert "1" in out["found"]["counter"] and "10000" in out["found"]["counter"], out["found"]
+    # широкий запрос: окно остаётся окном, счётчик называет найденное из общего числа
+    assert out["wide"]["rows"] == 40, out["wide"]
+    assert "9999" in out["wide"]["counter"], out["wide"]
+    # пустой результат назван пустым
+    assert out["none"]["rows"] == 0 and out["none"]["urls"] == [], out["none"]
+    assert "0" in out["none"]["counter"], out["none"]
+    # очистка возвращает полный список
+    assert out["cleared"]["rows"] == 40 and out["cleared"]["first"] == "https://a.test/s00000", out["cleared"]
+    # удаление из найденного правит данные
+    assert out["afterDrop"]["n"] == 9999 and out["afterDrop"]["gone"], out["afterDrop"]
+
+
+@test
+def test_the_window_redraw_does_not_recompute_the_slug_plan(tmp: Path):
+    """Листок окна не пересчитывает план slug'ов по всем 10 000 строк (AC-1, B05).
+
+    Коллизии считаются по всем адресам, но пересинхронно на каждую отрисовку окна
+    это ~60 мс на кадр при 10 000 строк: счётчик вызовов `webSlugPlan` показывает,
+    что план считается один раз и только правка строк обязана его сбросить.
+    """
+    panel = PANEL.read_text(encoding="utf-8")
+    node = shutil.which("node")
+    assert node, "нет node — пересчёт плана проверить нечем"
+    body = r"""
+let planCalls = 0;
+const realPlan = webSlugPlan;
+webSlugPlan = pages => { planCalls++; return realPlan(pages); };
+for (let i = 0; i < 10000; i++)
+  A.web_pages.push({url: "https://a.test/s" + String(i).padStart(5, "0"), trusted: false,
+                    depth: "2", width: "3", domain: "registrable", feed: false});
+drawWeb();
+const afterFirst = planCalls;
+for (const at of [40, 80, 4000, 9960, 0]) { webFrom = at; drawWeb(); }
+const afterScroll = planCalls;
+
+// правка строки обязана сбросить план: коллизия появляется вместе с новым адресом
+const drops = [...walk(webBox)].filter(n => n._handlers && n._handlers.click && n.attrs.title);
+click(drops[0]);
+const afterDrop = planCalls;
+drawWeb();
+const afterRedraw = planCalls;
+
+console.log(JSON.stringify({afterFirst, afterScroll, afterDrop, afterRedraw}));
+"""
+    out = _node_json(node, tmp, "web-plan.js", _web_script(panel, body))
+    assert out["afterFirst"] == 1, out
+    # пять перерисовок окна — ни одного нового пересчёта
+    assert out["afterScroll"] == 1, out
+    # удаление строки план сбрасывает, и следующая отрисовка считает его заново
+    assert out["afterDrop"] == 2 and out["afterRedraw"] == 2, out
+
+
+@test
+def test_paths_answer_applies_only_to_its_own_snapshot(tmp: Path):
+    """AC-1 «Актуальность» поведением: ответ о путях применяется своему проекту и снимку.
+
+    Проверка вызывает `pathsAnswerOk` из панели на настоящих ответах и состояниях
+    кадра, а не ищет `PROJECT_GEN` рядом с `await`: строку можно поставить и соврать.
+    Отказ обязан следовать из несовпадения проекта, поколения, номера ответа или
+    хеша конфига; ответ без снимка отвергается (fail-closed).
+    """
+    panel = PANEL.read_text(encoding="utf-8")
+    node = shutil.which("node")
+    assert node, "нет node — решение о снимке проверить нечем"
+    body = r"""
+const ok = {findings: [], snapshot: {project: "/p/A", config_sha256: "a".repeat(64)}};
+const frame = {gen: 7, cur: 7, asked: "/p/A", project: {path: "/p/A"}, seq: 3, mine: 3,
+               snap: {project: "/p/A", config_sha256: "a".repeat(64)}, connected: true};
+const cases = {
+  own: pathsAnswerOk(ok, frame),
+  late_generation: pathsAnswerOk(ok, {...frame, cur: 8}),
+  other_project: pathsAnswerOk(ok, {...frame, project: {path: "/p/B"}}),
+  no_project: pathsAnswerOk(ok, {...frame, project: null}),
+  newer_save_answer: pathsAnswerOk(ok, {...frame, seq: 4}),
+  detached_box: pathsAnswerOk(ok, {...frame, connected: false}),
+  other_config: pathsAnswerOk(ok, {...frame, snap: {project: "/p/A", config_sha256: "b".repeat(64)}}),
+  answer_without_snapshot: pathsAnswerOk({findings: []}, frame),
+  frame_without_snapshot: pathsAnswerOk(ok, {...frame, snap: null}),
+  not_an_answer: pathsAnswerOk(null, frame),
+  findings_not_array: pathsAnswerOk({findings: {}}, frame),
+};
+console.log(JSON.stringify(cases));
+"""
+    extra = _cut(panel, "function pathsAnswerOk(d, ctx){", "\n}")
+    out = _node_json(node, tmp, "paths-answer.js", _web_script(panel, body, extra=extra))
+    assert out["own"] is True, out
+    for name, value in out.items():
+        if name != "own":
+            assert value is False, f"{name} обязан отказать: {out}"
+
+
+@test
+def test_paths_answers_carry_the_snapshot_they_measured(tmp: Path):
+    """Сервер называет снимок: `/api/paths`, `/api/config` и ответ записи — один и тот же проект и конфиг.
+
+    Иначе панель не чем отличить ответ A от ответа B и не чем проверить, что обход
+    считался по тем байтам конфига, из которых собрана форма (B05).
+    """
+    restore = set_home(tmp / "home")
+    try:
+        ck = _ck()
+        root = make_project(tmp)
+        snap = ck.path_findings(str(root))["snapshot"]
+        assert snap["project"] == os.path.abspath(str(root)), snap
+        assert len(snap["config_sha256"]) == 64, snap
+
+        # Хеш — именно байты конфига, а не его пересказ после красной ленты.
+        raw = (root / "aurora.config.yaml").read_bytes()
+        assert snap["config_sha256"] == hashlib.sha256(raw).hexdigest(), snap
+
+        # Правка конфига меняет снимок: прежний ответ к новой редакции не относится.
+        (root / "aurora.config.yaml").write_bytes(raw + "\n# правка\n".encode("utf-8"))
+        later = ck.path_findings(str(root))["snapshot"]
+        assert later["config_sha256"] != snap["config_sha256"], "снимок не следит за конфигом"
+
+        # Нечитаемый конфиг: пустой хеш, а не выдуманный — совпасть он ни с чем не может.
+        os.chmod(root / "aurora.config.yaml", 0)
+        try:
+            broken = ck.path_findings(str(root))["snapshot"]
+        finally:
+            os.chmod(root / "aurora.config.yaml", 0o644)
+        assert broken["config_sha256"] == "", broken
+    finally:
+        restore()
 
 
 # --------------------------------------------------------------- HTTP: один POST и MAX_BODY
