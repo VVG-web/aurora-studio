@@ -203,7 +203,7 @@ def test_web_disk_existing_stage_must_prove_privacy(tmp):
     state = tmp / "p/.aurora"
     stage = state / "state/web-stage"
     if os.name == "nt":
-        bad_privacy = patch.object(W, "_windows_stage_sddl", return_value=f"O:{sid}D:P{ace}(A;;FA;;;WD)")
+        bad_privacy = patch.object(W, "_private_windows_sddl", return_value=False)
     else:
         stage.chmod(0o755)
         bad_privacy = contextlib.nullcontext()
@@ -471,7 +471,7 @@ def test_web_disk_publication_order(tmp):
         target = Path(dst)
         if folder in target.parents:
             assert reserved == {"index.md", "manifest.json"}
-            installed.append(next((ln for ln in Path(src).read_text().splitlines()
+            installed.append(next((ln for ln in Path(src).read_text(encoding="utf-8").splitlines()
                                    if ln.startswith("status: ")), "index.md")
                              if target.name == "index.md" else target.suffix)
         return replace(src, dst)
@@ -512,13 +512,13 @@ def _disk_fault(tmp, fault, *, after_replace, final=False):
     assert not list(out.rglob("*.part")) and not list(out.glob(".web-stage-*"))
     cursor = tmp / "p" / ".aurora/state/web_cursor.json"
     if isinstance(fault, KeyboardInterrupt):
-        assert json.loads(cursor.read_text()) == {"next_seed": 0, "interrupted": True}
+        assert json.loads(cursor.read_text(encoding="utf-8")) == {"next_seed": 0, "interrupted": True}
     retry_rc, _, retry_text = _run(tmp, cfg, routes)
     assert retry_rc == 0, retry_text
     if isinstance(fault, KeyboardInterrupt):
         assert "повтор незавершённого прогона" in retry_text
-        assert "interrupted" not in json.loads(cursor.read_text())
-    assets = json.loads((folder / "_files/manifest.json").read_text())["assets"]
+        assert "interrupted" not in json.loads(cursor.read_text(encoding="utf-8"))
+    assets = json.loads((folder / "_files/manifest.json").read_text(encoding="utf-8"))["assets"]
     assert {row["url"] for row in assets.values()} == {seed + name for name in names}
     for name, row in assets.items():
         data = (folder / "_files" / name).read_bytes()
@@ -654,7 +654,7 @@ def test_web_disk_shared_manifest_does_not_own_local_foreign(tmp):
     assert rc == 0, text
     folder = out / "site.example"
     full = folder / "_files/manifest.json"
-    name, = json.loads(full.read_text())["assets"]
+    name, = json.loads(full.read_text(encoding="utf-8"))["assets"]
     foreign = full.parent / name
     assert not foreign.exists()
     foreign.write_bytes(b"local FOREIGN")
@@ -707,7 +707,7 @@ def _disk_shared_fault(tmp, fault, *, target):
     name, = (out / "_files").glob("*.jpg")
     assert name.read_bytes() == b"shared"
     for index in _indexes(out):
-        row = json.loads((index.parent / "_files/manifest.json").read_text())["assets"][name.name]
+        row = json.loads((index.parent / "_files/manifest.json").read_text(encoding="utf-8"))["assets"][name.name]
         assert row["stored"] == "shared" and row["sha256"] == W._sha256_bytes(b"shared")
     assert not list(out.rglob("*.part"))
     return rc, text
@@ -919,7 +919,7 @@ def test_web_disk_shared_prepares_only_one_page_under_limit(tmp):
     assert len(commits) == 5 and max(commits) <= 1024**2, commits
     assert len(list(out.rglob("*.jpg"))) == 1
     for index in _indexes(out):
-        entries = json.loads((index.parent / "_files/manifest.json").read_text())["assets"]
+        entries = json.loads((index.parent / "_files/manifest.json").read_text(encoding="utf-8"))["assets"]
         assert len(entries) == 1 and next(iter(entries.values()))["stored"] == "shared"
     assert not list(stage.iterdir()) and not list(out.rglob("*.part"))
 
@@ -938,7 +938,7 @@ def test_web_disk_asset_404_keeps_previous_publication(tmp):
     assert not list(stage.glob("*")) and not list(out.rglob("*.part"))
     routes[seed + "second.jpg"] = b"second"
     rc, _, text = _run(tmp, cfg, routes)
-    assert rc == 0 and len(json.loads((folder / "_files/manifest.json").read_text())["assets"]) == 3, text
+    assert rc == 0 and len(json.loads((folder / "_files/manifest.json").read_text(encoding="utf-8"))["assets"]) == 3, text
 
 
 @test
@@ -1380,7 +1380,7 @@ def test_web_fuses_request_stop_during_second_attachment_preserves_bundle(tmp):
     assert observed == [seed + assets[0]] and _bundle(folder) == before, observed
     assert not list(out.rglob("*.part"))
     rc, _, text = _run(tmp, cfg, routes)
-    assert rc == 0 and len(json.loads((folder / "_files/manifest.json").read_text())["assets"]) == 3, text
+    assert rc == 0 and len(json.loads((folder / "_files/manifest.json").read_text(encoding="utf-8"))["assets"]) == 3, text
 
 
 @test
@@ -1637,7 +1637,7 @@ def test_web_query_secret_never_reaches_the_mirror(tmp: Path):
         assert secret not in blob, f"{name}: секрет в теле зеркала или отчёте"
     page = (out / "site.example" / "index.md").read_text(encoding="utf-8")
     assert "?" not in page.split("---")[2], page
-    man = json.loads((out / "site.example" / "_files" / "manifest.json").read_text())
+    man = json.loads((out / "site.example" / "_files" / "manifest.json").read_text(encoding="utf-8"))
     assert man["assets"], man
     for name, entry in man["assets"].items():
         assert "?" not in entry["url"], (name, entry)
@@ -1724,7 +1724,7 @@ def test_web_tree_layout(tmp: Path):
     assert rc == 0, text
     pages = _indexes(out)
     assert len(pages) == 2, text
-    man = json.loads((out / "_files" / "manifest.json").read_text())
+    man = json.loads((out / "_files" / "manifest.json").read_text(encoding="utf-8"))
     assert man["shared"] is True and any(v.get("stored") == "shared"
                                          for v in man["assets"].values()), man
     root_page = (out / "site.example" / "index.md").read_text(encoding="utf-8")
@@ -2371,7 +2371,7 @@ def test_web_disk_posix_accepts_case_alias_but_not_a_different_directory(tmp):
         content = f'Тело страницы, версия номер {i}'
         rc, _, text = _run(tmp, cfg, {seed: _page_links(text=content)},
                            argv=('--apply', '--out', str(spelling)))
-        assert rc == 0 and content in _indexes(out)[0].read_text(), text
+        assert rc == 0 and content in _indexes(out)[0].read_text(encoding="utf-8"), text
     assert W._posix_case_alias(str(alias), str(out))
     before, moved = _bundle(out), out.with_name('moved')
     with _in_project(tmp / 'p'):
@@ -2585,7 +2585,7 @@ def test_web_foreign_posix_prune_never_overwrites_during_restore(tmp):
                  'size': info.st_size, 'sha256': W.hashlib.sha256(b'foreign').hexdigest(),
                  'origin': _prune_origin(path),
                  'stat': [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]}
-        assert json.loads(receipt.read_text()) == proof
+        assert json.loads(receipt.read_text(encoding="utf-8")) == proof
         assert stat.S_IMODE(receipt.stat().st_mode) == 0o600
         assert stat.S_IMODE(receipt.parent.stat().st_mode) == 0o700
         origin = isolated[0].parent / W._PRUNE_ORIGIN
@@ -2626,7 +2626,7 @@ def test_web_foreign_posix_prune_never_overwrites_during_restore(tmp):
                 assert isolated[0].read_bytes() == b'foreign'
         assert runs == [False, False] and not attempts, (runs, attempts)
         assert not path.exists() and occupant.read_bytes() == b'new occupant'
-        assert json.loads(receipt.read_text()) == proof
+        assert json.loads(receipt.read_text(encoding="utf-8")) == proof
         assert backup.read_bytes() == classified
 
 
@@ -2823,7 +2823,7 @@ def test_web_foreign_posix_prune_migrates_verified_legacy_receipt(tmp):
         assert not private.exists() and list(local.parent.iterdir()) == [local]
         assert local.read_bytes() == b'FOREIGN with an R11 receipt' and local.stat().st_ino == proof['inode']
         receipt, = (tmp / 'p/.aurora/state/web-preserved').glob('*.json')
-        assert json.loads(receipt.read_text()) == dict(proof, path=str(local), stat=W._PublicationArea._prune_stat_stamp(local.stat()))
+        assert json.loads(receipt.read_text(encoding="utf-8")) == dict(proof, path=str(local), stat=W._PublicationArea._prune_stat_stamp(local.stat()))
 
 
 @test
@@ -2859,7 +2859,7 @@ def test_web_disk_posix_prune_sigint_after_migrating_confirmed_quarantine(tmp):
         rc, _, text = apply()
         assert rc == 0 and str(local) in text and not path.exists(), text
         current, = receipts.glob('*.json')
-        assert json.loads(current.read_text()) == dict(proof, path=str(local), stat=W._PublicationArea._prune_stat_stamp(local.stat()))
+        assert json.loads(current.read_text(encoding="utf-8")) == dict(proof, path=str(local), stat=W._PublicationArea._prune_stat_stamp(local.stat()))
 
 
 @test
@@ -3182,7 +3182,7 @@ def test_web_symlink_posix_prune_rechecks_confirmed_origin_after_sigint(tmp):
             with patch.object(W._PublicationArea, '_write_prune_receipt', interrupt):
                 rc, _, text = apply()
             receipt, = (case / 'p/.aurora/state/web-preserved').glob('*.json')
-            assert rc == 130 and json.loads(receipt.read_text())['origin'] == _prune_origin(path), text
+            assert rc == 130 and json.loads(receipt.read_text(encoding="utf-8"))['origin'] == _prune_origin(path), text
             target = root if changed == 'mirror' else path.parent
             parked = case / 'parked'
             target.rename(parked)
@@ -3763,9 +3763,9 @@ def test_web_fuses_deadline_assets_stage_only_received_bytes_and_retry(tmp):
     assert discarded == [] and retries == [[], [], []], (discarded, retries)
     assert not list(tmp.rglob("asset-0")) and not list(tmp.rglob("*.part"))
     index, = _indexes(tmp / "Sources/Web")
-    assert "status: complete" in index.read_text()
+    assert "status: complete" in index.read_text(encoding="utf-8")
     assets = index.parent / "_files"
-    manifest = json.loads((assets / "manifest.json").read_text())["assets"]
+    manifest = json.loads((assets / "manifest.json").read_text(encoding="utf-8"))["assets"]
     assert len(manifest) == 4
     for name, entry in manifest.items():
         expected = payloads[links.index(entry["url"].removeprefix(origin))]
@@ -3827,11 +3827,11 @@ def test_web_fuses_deadline_rejected_mime_does_not_open_asset_stage(tmp):
             assert opens == ["asset-0"], opens
             assert runs[-1].budget.bytes == len(body) + len(good) + len(page(wrong))
             index, = _indexes(out)
-            assert "status: complete" in index.read_text()
+            assert "status: complete" in index.read_text(encoding="utf-8")
             files = index.parent / "_files"
             asset, = files.glob("*.jpg")
             assert asset.read_bytes() == good
-            assert f"- вложение пропущено: <{origin}{wrong}>" in (out / "update_log.md").read_text()
+            assert f"- вложение пропущено: <{origin}{wrong}>" in (out / "update_log.md").read_text(encoding="utf-8")
         before = _bundle(index.parent)
         mode = "allowed"
         requests.clear()
@@ -3937,7 +3937,7 @@ def test_web_fuses_deadline_batches_chunked_attachment_and_rolls_back_flush(tmp)
                     rc, len(writes), len(asset_charges), text)
                 index, = _indexes(tmp / "Sources/Web")
                 before = _bundle(index.parent)
-                manifest = json.loads((index.parent / "_files/manifest.json").read_text())["assets"]
+                manifest = json.loads((index.parent / "_files/manifest.json").read_text(encoding="utf-8"))["assets"]
                 name, = manifest
                 sha = hashlib.sha256(b"x" * size).hexdigest()
                 assert hashlib.sha256(before[Path("_files") / name]).hexdigest() == manifest[name]["sha256"] == sha
@@ -4258,9 +4258,9 @@ def test_web_fuses_deadline_redirected_asset_distinguishes_robots_denial_from_fa
             assert target_requests == ["/robots.txt", *expected_tail]
             assert not (project / W.LOCK_FILE).exists() and not list(out.rglob("*.part"))
             if case == "deny":
-                assert rc == 0 and candidate_label in (folder / "index.md").read_text(), stdout
-                assert not json.loads((folder / "_files/manifest.json").read_text())["assets"]
-                report = (out / "update_log.md").read_text()
+                assert rc == 0 and candidate_label in (folder / "index.md").read_text(encoding="utf-8"), stdout
+                assert not json.loads((folder / "_files/manifest.json").read_text(encoding="utf-8"))["assets"]
+                report = (out / "update_log.md").read_text(encoding="utf-8")
                 assert "вложение пропущено" in report and origin + "/new.jpg" in report, report
                 assert "private-query" not in report and "redirect-secret" not in report
             else:
@@ -4268,8 +4268,8 @@ def test_web_fuses_deadline_redirected_asset_distinguishes_robots_denial_from_fa
                 assert ("robots-unavailable" if case == "unavailable" else "404") in stdout
                 mode = "allow"
                 rc, stdout = _deadline_main(project, origin, "--apply", "--force", config=config)
-                assert rc == 0 and candidate_label in (folder / "index.md").read_text(), stdout
-                current = json.loads((folder / "_files/manifest.json").read_text())["assets"]
+                assert rc == 0 and candidate_label in (folder / "index.md").read_text(encoding="utf-8"), stdout
+                current = json.loads((folder / "_files/manifest.json").read_text(encoding="utf-8"))["assets"]
                 name, = current
                 assert (folder / "_files" / name).read_bytes() == b"candidate-asset"
 
@@ -4333,7 +4333,7 @@ def test_web_fuses_deadline_many_policy_skips_publish_journal_with_bounded_memor
         requests.clear()
         rc, _ = _deadline_main(tmp, origin, "--apply", "--force", config=settings)
         assert rc == 0 and requests == ["/robots.txt", "/seed"] and max(peaks) < 2**20, peaks
-        after = report.read_text()
+        after = report.read_text(encoding="utf-8")
         assert set(line for line in after.splitlines() if line.startswith("- вложение пропущено:")) == {
             line.replace("/denied/", "/denied/new/", 1) for line in expected}
         assert after.count("- вложение пропущено:") == count and "private=fixture" not in after
@@ -4449,7 +4449,7 @@ def test_web_fuses_deadline_crawl_delay_has_stable_status_without_publishing(tmp
                     source_requests.append("/new.jpg")
                 assert requests == source_requests, (case, room, requests)
                 if allowed:
-                    assert rc == 0 and any("Новый комплект после паузы" in p.read_text() for p in _indexes(out)), stdout
+                    assert rc == 0 and any("Новый комплект после паузы" in p.read_text(encoding="utf-8") for p in _indexes(out)), stdout
                 else:
                     assert "robots-crawl-delay" in stdout and "robots-unavailable" not in stdout, (case, room, stdout)
                     assert _bundle(previous) == before and len(_indexes(out)) == 1
@@ -4766,7 +4766,7 @@ def test_web_fuses_deadline_rechecks_after_real_trace_emit(tmp):
                                              meta=meta, context=op)
                 assert observed == [status] and requests == [cutoff_path] and budget.requests == 1
                 assert budget.bytes == (len(old) if status == 200 else 0)
-                log = (run_dir / "timing.jsonl").read_text()
+                log = (run_dir / "timing.jsonl").read_text(encoding="utf-8")
                 denied = [e for e in map(json.loads, log.splitlines()) if e["name"] == "http.get.acceptance"]
                 assert "query-secret" not in log and "old-etag" not in log
                 if advance < op.deadline:
@@ -4800,7 +4800,7 @@ def test_web_fuses_deadline_rechecks_after_real_trace_emit(tmp):
             assert decode.call_count == int(status_code == 200 and point < 60.0), (trace_name, status_code, point)
             assert rc == 0 and observed == [status_code], (trace_name, status_code, point, stdout)
             assert requests == ["/robots.txt", "/seed"] and headers == ["old-etag"]
-            trace_text = (project / "timing.jsonl").read_text()
+            trace_text = (project / "timing.jsonl").read_text(encoding="utf-8")
             assert "candidate-secret" not in trace_text
             events = list(map(json.loads, trace_text.splitlines()))
             attempts = [e for e in events if e["name"] == "http.get"]
@@ -5012,7 +5012,7 @@ def test_web_migrate_moves_plain_flat_page(tmp: Path):
     assert rc == 0, text
     assert (out / "old/index.md").is_file() and not (out / "old.md").exists(), text
     assert (out / "old/_files/doc.pdf").read_bytes() == b"%PDF-1.4 plain", text
-    man = json.loads((out / "old/_files/manifest.json").read_text())
+    man = json.loads((out / "old/_files/manifest.json").read_text(encoding="utf-8"))
     assert list(man["assets"]) == ["doc.pdf"], man
 
 
@@ -6080,7 +6080,7 @@ def test_web_asset_types_and_media(tmp: Path):
                    "https://site.example/font.woff": b"woff"})
     rc, out, text = _run(tmp, _cfg(0, 0), routes, log=log, types=_ASSET_TYPES)
     assert rc == 0, text
-    man = json.loads((out / "site.example" / "_files" / "manifest.json").read_text())
+    man = json.loads((out / "site.example" / "_files" / "manifest.json").read_text(encoding="utf-8"))
     urls = {ent["url"] for ent in man["assets"].values()}
     for i, ext in enumerate(allowed):
         assert f"https://site.example/doc{i}{ext}" in urls, \
@@ -6120,7 +6120,7 @@ def test_web_source_srcset_is_an_attachment(tmp: Path):
               "https://site.example/clip2.webm": b"webm2"}
     rc, out, text = _run(tmp, _cfg(0, 0), routes, log=log, types=_ASSET_TYPES)
     assert rc == 0, text
-    man = json.loads((out / "site.example" / "_files" / "manifest.json").read_text())
+    man = json.loads((out / "site.example" / "_files" / "manifest.json").read_text(encoding="utf-8"))
     urls = {ent["url"] for ent in man["assets"].values()}
     for want in ("/pic.webp", "/pic2.webp", "/fallback.png", "/clip.webm", "/clip2.webm"):
         assert f"https://site.example{want}" in urls, f"{want} не стало вложением: {sorted(urls)}"
@@ -6172,7 +6172,7 @@ def test_web_idempotent_tree(tmp: Path):
     assert len(pages) == 2, text
     ids = {p.parent.name: _head(p)["id"] for p in pages}
     assert all(len(v) == 64 for v in ids.values()), ids
-    man = json.loads((out / "site.example" / "_files" / "manifest.json").read_text())
+    man = json.loads((out / "site.example" / "_files" / "manifest.json").read_text(encoding="utf-8"))
     asset_bytes = {p.name: p.read_bytes() for p in (out / "site.example" / "_files").iterdir()}
     mtimes = {p: p.stat().st_mtime_ns for p in pages}
 
@@ -6261,7 +6261,7 @@ def test_web_cycles_and_fuse(tmp: Path):
     # вторую страницу; после завершённого цикла курсор обнуляется, `Next` уходит.
     cursor_file = case / "p" / ".aurora" / "state" / "web_cursor.json"
     assert cursor_file.is_file(), "курсор не сохранён после Stop"
-    assert json.loads(cursor_file.read_text())["next_seed"] >= 1, cursor_file.read_text()
+    assert json.loads(cursor_file.read_text(encoding="utf-8"))["next_seed"] >= 1, cursor_file.read_text(encoding="utf-8")
     rc, out, text = _run(case, two, routes)
     assert rc in (0, 1), text
     names = {p.parent.name for p in _indexes(out)}
@@ -6271,7 +6271,7 @@ def test_web_cycles_and_fuse(tmp: Path):
     assert rc == 0 and "цикл seed завершён" in text, text
     assert "**Next:**" not in (out / "update_log.md").read_text(encoding="utf-8"), \
         "Next остался после завершённого цикла"
-    assert json.loads(cursor_file.read_text())["next_seed"] == 0, cursor_file.read_text()
+    assert json.loads(cursor_file.read_text(encoding="utf-8"))["next_seed"] == 0, cursor_file.read_text(encoding="utf-8")
     # `--prune` после завершённого цикла не отказывает: цикл seed пройден, поэтому
     # снятые ссылки считаются снятыми (само удаление проверено в `test_web_idempotent_tree`).
     rc, _o, text = _run(case, _cfg(0, 0), routes, argv=("--apply", "--prune"))
@@ -6315,7 +6315,7 @@ def test_web_fuses(tmp: Path):
                          types={".pdf": "application/pdf"})
     assert "Stop: source-assets" in text and text.count("Stop:") == 1, text
     page = _indexes(out)[0]
-    assert "status: complete" in page.read_text(encoding="utf-8"), page.read_text()
+    assert "status: complete" in page.read_text(encoding="utf-8"), page.read_text(encoding="utf-8")
     saved = json.loads((page.parent / "_files" / "manifest.json").read_text(encoding="utf-8"))["assets"]
     assert len(saved) == 1, saved
 
@@ -6461,7 +6461,7 @@ def test_web_migrate_flat_layout(tmp: Path):
     head = _head(out / "old/index.md")
     assert head["id"].startswith("legacy:") and head["id_scheme"] == "legacy", head
     assert head["status"] == "complete" and head["content_sha256"] != "pending", head
-    man = json.loads((out / "old/_files/manifest.json").read_text())
+    man = json.loads((out / "old/_files/manifest.json").read_text(encoding="utf-8"))
     assert list(man["assets"]) == ["doc.pdf"], man
     assert man["assets"]["doc.pdf"]["stored"] == "copy", man
     assert not (out / "update_log.md").exists()
