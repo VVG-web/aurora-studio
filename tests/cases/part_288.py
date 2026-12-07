@@ -2044,8 +2044,8 @@ def test_web_disk_windows_apply_uses_relative_winapi_and_preserves_previous_on_f
                 # DELETE на текущем каталоге Windows даёт sharing violation;
                 # на остальных каталогах прежний доступ сохранён.
                 if event[2] & dll.f.DELETE:
-                    assert (os.path.normcase(os.path.abspath(event[1]))
-                            != os.path.normcase(os.getcwd()))
+                    assert (os.path.normcase(os.path.realpath(event[1]))
+                            != os.path.normcase(os.path.realpath(os.getcwd())))
                 assert event[3:] == (0x02200000, 3)
             elif op == 'rename':
                 assert event[4] == 3 and dll.calls[i - 1] == ('identity', event[2])
