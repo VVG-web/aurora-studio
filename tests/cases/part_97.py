@@ -204,8 +204,13 @@ def test_web_setup_keeps_a_seed_only_in_the_cache_and_answers_redacted(tmp: Path
         assert re.fullmatch(r"[0-9a-f]{64}", qhash or ""), qhash
 
         key_path = root / ".aurora/state/web_query.key"
-        assert key_path.stat().st_size == 32 and (key_path.stat().st_mode & 0o777) == 0o600
-        assert (key_path.parent.stat().st_mode & 0o777) == 0o700
+        assert key_path.stat().st_size == 32
+        if os.name == "nt":
+            assert AS._win_restrict(key_path), "ключ доступен не только владельцу"
+            assert AS._win_restrict(key_path.parent, directory=True), "каталог ключа открыт"
+        else:
+            assert (key_path.stat().st_mode & 0o777) == 0o600
+            assert (key_path.parent.stat().st_mode & 0o777) == 0o700
         cache = json.loads((root / ".aurora/cache/web_seeds.json").read_text(encoding="utf-8"))
         # Синк читает файл плоским словарём (`web_export.py`), обёртку не понимает.
         assert cache[AS.web_seed_key(redacted, qhash)] == seed, cache

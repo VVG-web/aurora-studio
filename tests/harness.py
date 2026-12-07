@@ -19,6 +19,15 @@ import time
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[1]
+# macOS отдаёт TMPDIR через `/var` → `/private/var`. Публикация зеркала отвергает
+# symlink-предка, и весь web-набор падал в CI на системном псевдониме, а не на
+# проверяемом поведении. Тесты работают на физическом корне; TMPDIR наследуют и
+# дочерние процессы.
+if sys.platform == "darwin":
+    _TEMP_ROOT = os.path.realpath(tempfile.gettempdir())
+    if _TEMP_ROOT != tempfile.gettempdir():
+        tempfile.tempdir = _TEMP_ROOT
+        os.environ["TMPDIR"] = _TEMP_ROOT
 # Кухня разработки — `Development/` кита, вне git. Проверки, которым она нужна, на чистой
 # копии кита (в том числе в проверке GitHub) сверяют только то, что едет в git.
 KITCHEN = KIT / "Development" / "QA"
@@ -512,20 +521,32 @@ def select_tests(only: str = "", smoke: bool = False, no_invariants: bool = Fals
 
 def _select(only: str, smoke: bool, no_invariants: bool):
     chosen = []
+    part_hits, exact_hits, extra_inv = [], [], []
+    needle = only.lower()
     for name, fn in REGISTRY:
         is_inv = name in INVARIANTS
         if smoke:
             if is_inv:
                 chosen.append((name, fn, True))
         elif only:
-            if only.lower() in name.lower() or fn.__module__ == f"cases.{only}":
-                chosen.append((name, fn, is_inv))
+            # Селектор принимает и отображаемое имя («web depth zero one n»), и имя
+            # функции (`test_web_depth_zero_one_n`): команды приёмки RFC записаны именем
+            # теста, и раньше возвращали «Ни одна проверка не подошла» (QA-08).
+            if needle in (name.lower(), fn.__name__.lower()):
+                # Точное имя важнее подстроки: `--only test_web_fuses` — это одна
+                # проверка AC-9, а не все `test_web_fuses_deadline_*` подряд.
+                exact_hits.append((name, fn, is_inv))
+            elif (needle in name.lower() or needle in fn.__name__.lower()
+                    or fn.__module__ == f"cases.{only}"):
+                part_hits.append((name, fn, is_inv))
             elif is_inv and not no_invariants:
-                chosen.append((name, fn, True))
+                extra_inv.append((name, fn, True))
         else:
             if no_invariants and is_inv:
                 continue
             chosen.append((name, fn, is_inv))
+    if only:
+        chosen = (exact_hits or part_hits) + extra_inv
     return chosen
 
 

@@ -43,13 +43,14 @@ import sys
 from datetime import date, datetime
 
 import sources_registry as R
-from aurora_common import (KB_ROOT, TRUSTED, card_sources, file_head, file_head_text, frontmatter,
-                           git_guard, head_dupes, head_odd, head_pairs, head_text, real_inside,
-                           split_frontmatter, walk_md, with_fields)
+from aurora_common import (KB_ROOT, TRUSTED, card_sources, file_head, frontmatter, git_guard,
+                           head_dupes, head_odd, head_pairs, real_inside, split_frontmatter,
+                           walk_md, with_fields)
 from card_types import run_script, try_write_card
 from sources_core import (ASSET_DIR_RE, SERVICE_RE, cited_by_cards,  # noqa: E402
                           is_promoted_document, nfc)
 
+from aurora_common import file_head_text, head_text
 from aurora_common import (WEB_RECOVERY_REQUIRED, file_hash, project_web_recovery, utc_today,
                            web_page_blocked, web_recovery_path)  # noqa: E402
 TODAY = date.fromisoformat(utc_today())   # дата в UTC, как у всех записей
@@ -172,7 +173,7 @@ def audit_wiki(src: dict, stale_days: int, out: list, stats: dict) -> int:
         out.append(f"- зеркала {src['id']} нет ({root}/) — пропущено\n")
         return 0
     rows, truncated, state_date, bad = parse_wiki_state(root, state_name)
-    files = disk_files(root)
+    files = {rel: full for rel, full in disk_files(root).items() if not os.path.islink(full)}
     out.append(f"## {src['id']} ({root})\n")
     if not rows and not truncated:
         if not files:
@@ -421,7 +422,11 @@ def audit_board(src: dict, stale_days: int, out: list, stats: dict) -> int:
         out.append(f"- зеркала {src['id']} нет ({root}/) — пропущено\n")
         return 0
     rows, latest = parse_board_state(root, state_name)
-    files = disk_files(root)
+    # Ссылки за пределы зеркала не читаем и в инвентаре не показываем: тот же пропуск, что
+    # у `audit_wiki` (SEC-05/QA-06, AC-18). Здесь, а не в `disk_files`: обход и подсчёт
+    # файлов остаются полными, а чтение (`is_promoted_document`, `superseded_documents`)
+    # не доходит до цели ссылки.
+    files = {rel: full for rel, full in disk_files(root).items() if not os.path.islink(full)}
     # Вложения страниц и поднятые из них расшифровки документов — содержимое зеркала, но не
     # выгруженные страницы: строки в состоянии у них нет и быть не должно. Папка вложений у
     # веб-модуля — `_files/`, а `ASSET_DIR_RE` знает только `X_assets/` из Confluence; по
@@ -489,6 +494,7 @@ def audit_board(src: dict, stale_days: int, out: list, stats: dict) -> int:
 SITE_PAGE = "index.md"
 SITE_FILES = "_files"
 SITE_MANIFEST = "manifest.json"
+SITE_HEAD_BYTES = 4096          # шапка страницы сайта читается тем же окном, что и план
 
 
 def _site_text(root: str, rel: str) -> str:
@@ -502,8 +508,6 @@ def _site_text(root: str, rel: str) -> str:
     if not full or os.path.islink(full):
         return ""
     return head_text(full, tail=600)
-
-
 def _site_head_codes(head: str, state: str) -> list:
     """Коды подозрительной шапки по уже прочитанному тексту (AC-3: без второго разбора).
 
@@ -513,12 +517,15 @@ def _site_head_codes(head: str, state: str) -> list:
     if state == "open" and not any(k in MIRROR_FIELDS for k, _v in head_pairs(head)):
         return []
     return ([state] if state in ("open", "split", "quote") else []) + head_odd(head)
-
-
 def _head_says_incomplete(head: str) -> bool:
     """`status: incomplete` в уже прочитанной шапке: страница не завершена, шапка не приговор."""
     return any(k == "status" and v.strip().strip('"').strip("'").lower() == "incomplete"
                for k, v in head_pairs(head))
+
+
+def _site_fields(root: str, rel: str) -> dict:
+    text = _site_text(root, rel)
+    return frontmatter(text) if text.startswith("---") else {}
 
 
 def parse_site_state(root: str, state_name: str):

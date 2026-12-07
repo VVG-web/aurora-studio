@@ -42,7 +42,7 @@ from aurora_common import (HEAD_BLOCK_TAIL, KB_ROOT, aliases as card_aliases, ca
                            quote_safe, split_frontmatter, split_tail, translit_names, walk_md,
                            is_closed_card, is_meeting, is_record_mirror, meeting_turns, title_from_stem, with_meeting_mark)
 from aurora_common import (WEB_RECOVERY_REQUIRED, frontmatter as _head_fields, project_web_recovery,
-                           real_inside, web_page_blocked)  # noqa: E402
+                           web_page_blocked)  # noqa: E402
 
 MANIFEST = os.path.join(KB_ROOT, "meta", "manifest.json")
 from aurora_common import TODAY, file_hash, replace_file  # noqa: E402 — дата в UTC, одна на движок
@@ -105,19 +105,25 @@ SKIP = ("sync_state.md", "update_log.md", "manifest.json", "_index.md", "index.m
 WEB_HEAD_BYTES = 4096       # шапка страницы сайта читается только этим окном (RFC §3.10)
 
 
+
+# Сколько знаков шапки смотрит `is_template`: раньше читался весь файл, хотя вердикт
+# берётся по началу. Окно вынесено в константу, чтобы чтение и проверка не разъезжались.
+TEMPLATE_HEAD_CHARS = 600
+
 def is_source_file(path: str) -> bool:
     """Файл — источник знания для плана: правило вместо общего `SKIP`.
 
     `index.md` в `Sources/Web/**` — страница сайта, её шапка `source_kind: web`; читаются
     только первые 4 КБ, `status: incomplete` пропускается. `index.md` Confluence и прочих
     зеркал остаётся служебным: знание там — в файлах рядом, а не в индексе. Ссылка наружу
-    не читается, ссылка внутри проекта — источник (AC-18).
+    не читается вовсе (SEC-05/QA-06, AC-18): читатель плана не должен выдавать источник
+    или доверие файлу, который лежит вне зеркала.
     """
     name = os.path.basename(path)
     if not name.endswith(".md") or name.startswith("~"):
         return False
-    if os.path.islink(path) and not real_inside(".", os.path.relpath(path, os.path.abspath(os.getcwd()))):
-        return False                # ссылка наружу — не источник; ссылка внутри читается (AC-18)
+    if link_escapes(path):
+        return False                # ссылка наружу или на секрет — не источник (AC-18)
     if name != "index.md":
         return name not in SKIP
     rel = path.replace("\\", "/")
@@ -494,11 +500,6 @@ def human_twin(path: str, machine: "bool | None" = None) -> str:
             continue
         return other.replace("\\", "/")
     return ""
-
-
-# Сколько знаков шапки смотрит `is_template`: раньше читался весь файл, хотя вердикт
-# берётся по началу. Окно вынесено в константу, чтобы чтение и проверка не разъезжались.
-TEMPLATE_HEAD_CHARS = 600
 
 
 def is_template(path: str, text: str = "") -> bool:
