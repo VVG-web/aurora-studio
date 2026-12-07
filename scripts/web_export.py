@@ -1808,8 +1808,9 @@ class _PublicationArea:
                 pass
 
     def _win_private(self, handle, path):
-        if not _private_windows_sddl(self.win.private_sddl(handle), _windows_user_sid()):
-            raise _UnsafePublicationPath(f"каталог staging не приватный: {path}")
+        actual = self.win.private_sddl(handle)
+        if not _private_windows_sddl(actual, _windows_user_sid()):
+            raise _UnsafePublicationPath(f"каталог staging не приватный: {path} ({actual})")
 
     def _posix_verify(self, path, fd):
         try:
