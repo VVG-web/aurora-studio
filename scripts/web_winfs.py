@@ -340,7 +340,7 @@ class WinFS:
         data = self._name_info(parent, name, 3)  # REPLACE_IF_EXISTS | POSIX_SEMANTICS
         try:
             self._ok('FileRenameInfoEx', self._set(handle, FILE_RENAME_INFO_EX, data, len(data)))
-        except WinFSError as exc:
+        except WinFSError:
             if self._last_error() != 87:  # ERROR_INVALID_PARAMETER
                 raise
             # Не все тома/сборки принимают POSIX-флаг вместе с RootDirectory.
