@@ -17,6 +17,14 @@
 Сырые замеры пишутся в приватный scratch вне checkout и зеркала. Наружу выходит только
 обезличенная сводка: `gate_artifact_safe` отбрасывает абсолютные пути, хосты, адреса с
 query и любые значения вне фиксированного списка полей.
+
+Сводка fail-closed (B06): `complete` и `rc` выводятся из фактических замеров, а не
+выставляются безусловно. Пустой список замеров, отсутствующий или неполный профиль,
+неизмеренный wall или пик RSS, неотвергнутый контроль переполнения, отсутствующий
+контрольный хеш, неизвестная версия кандидата и незакрытые обязательные этапы
+(`sync`, `audit`, `paths`) дают `complete=false` и `rc=2`. Этапы вне этого стенда
+допускаются только заверением `--attest` с совпадающим SHA кандидата и положительными
+фактическими замерами: молча считать PASS без них нельзя.
 """
 from __future__ import annotations
 
@@ -50,6 +58,16 @@ BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 # Верхняя оценка из RFC для сравнения с фактом без подгонки: 1000×125 + 99000×194 +
 # 488895 + 131072.
 G20_UPPER_ESTIMATE = 19_950_967
+
+# Контроли допуска отчёта: положительная геометрия и заведомое переполнение (§5).
+G20_CONTROLS = (
+    {"name": "g20_clean", "query": "", "status": "new", "trusted": False},
+    {"name": "g20_overflow", "query": "0123456789abcdef", "status": "kept", "trusted": True},
+)
+
+# Этапы, которые этот стенд не исполняет, но без которых сводка не полна (AC-3):
+# полный синк, аудит и обход путей. Каждый закрывается отдельным заверением с фактом.
+EXTERNAL_STAGES = ("sync", "audit", "paths")
 
 # Страница до 4 КиБ полезного тела, вложение около 1 КиБ (§6).
 PAGE_BODY_BYTES = 4 * 1024
@@ -223,13 +241,9 @@ def oracle_g20() -> dict:
         sys.path.insert(0, str(SCRIPTS))
     import web_export as W
 
-    controls = (
-        {"name": "g20_clean", "query": "", "status": "new", "trusted": False},
-        {"name": "g20_overflow", "query": "0123456789abcdef", "status": "kept", "trusted": True},
-    )
     return {"oracle": "g20", "rows_max": W.REPORT_ROWS_MAX, "bytes_max": W.REPORT_BYTES_MAX,
             "upper_estimate_bytes": G20_UPPER_ESTIMATE,
-            "cases": [_g20_case(W, control, compact) for control in controls
+            "cases": [_g20_case(W, control, compact) for control in G20_CONTROLS
                       for compact in (False, True)]}
 
 
@@ -251,7 +265,8 @@ SAFE_FIELDS = {"oracle", "profile", "name", "control", "format", "wall_s", "rss_
                "rows_generated", "rows_admitted", "form_continuation_bytes", "form_next_bytes", "fits",
                "reason", "assets", "control_sha256", "files_on_disk", "cases",
                "volume_free_before_bytes", "volume_free_after_bytes", "host_class",
-               "platform", "python", "candidate_sha", "rc", "complete", "gate_wall_s"}
+               "platform", "python", "candidate_sha", "rc", "complete", "gate_wall_s",
+               "stages", "defects", "attested"}
 
 # Учебные метки реального пути, хоста и query: сводка с ними не считается безопасной.
 UNSAFE_PATTERNS = (
@@ -259,7 +274,55 @@ UNSAFE_PATTERNS = (
     re.compile(r"\bhttps?://(?!(?:a\.test)\b)[a-z0-9.-]+", re.I),
     re.compile(r"[?&]\w+="),
     re.compile(r"\bseed\b|\.env\.aurora|\.aurora/(?:cache|state)", re.I),
+    # Запрещённые RFC метки: `models`/`current`, имена раннеров и локальные версии
+    # окружения не проходят даже в обезличенном виде — ни в одном поле.
+    re.compile(r"\bmodels\b|\bcurrent\b|\brunner\b|\bnode\b|\.venv|python3?\.\d", re.I),
 )
+
+
+# Схема значений: скан ключей и regex по путям не равны проверке значений (B06).
+# Поля с фиксированным словарём значений и поля с форматом. Значение вне схемы —
+# сводка недопустима: синтетическая метка, имя раннера или «версия» вроде
+# `models/current` не должны проходить как обезличенные.
+ENUM_FIELDS = {
+    "oracle": {"g20", "fixture", "summary"},
+    "control": {control["name"] for control in G20_CONTROLS},
+    "format": {"compact", "plain"},
+    "profile": set(PROFILES),
+    "platform": {"Linux", "Darwin", "Windows"},
+    "host_class": {"local"},
+}
+SHA_FIELDS = {"candidate_sha": 40, "control_sha256": 64}
+
+
+def _schema_ok(node) -> bool:
+    """Схема значений: перечислимые поля из фиксированного словаря, хеши — hex нужной длины."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in ENUM_FIELDS and not isinstance(value, (dict, list)):
+                if value not in ENUM_FIELDS[key]:
+                    return False
+            if key in SHA_FIELDS:
+                if not re.fullmatch(f"[0-9a-f]{{{SHA_FIELDS[key]}}}", str(value or "")):
+                    return False
+            if key == "python" and not re.fullmatch(r"\d+\.\d+\.\d+(?:[ab]\d+)?", str(value or "")):
+                # Только версия интерпретатора: имя раннера или путь к локальному venv
+                # — не обезличенная версия, а метка рабочего окружения.
+                return False
+            if key in NUMERIC_FIELDS and not isinstance(value, (int, float, dict, list)):
+                return False
+            if not _schema_ok(value):
+                return False
+    elif isinstance(node, list):
+        return all(_schema_ok(item) for item in node)
+    return True
+
+
+# Поля замера обязаны быть числами: строковая метка вместо замера — не результат.
+NUMERIC_FIELDS = {"wall_s", "rss_peak_bytes", "rows", "bytes", "rows_max", "bytes_max",
+                  "upper_estimate_bytes", "rows_generated", "rows_admitted",
+                  "form_continuation_bytes", "form_next_bytes", "assets", "files_on_disk",
+                  "volume_free_before_bytes", "volume_free_after_bytes", "gate_wall_s"}
 
 
 def gate_artifact_safe(summary: dict, allowed=None) -> tuple:
@@ -267,6 +330,11 @@ def gate_artifact_safe(summary: dict, allowed=None) -> tuple:
 
     Проверяются и ключи, и сериализованное представление: учебная метка реального пути
     или хоста не должна пройти через вложенное значение или экранирование.
+
+    Отдельно проверяется схема значений: перечислимые поля берутся из фиксированного
+    словаря, хеши — только нужной длины, поля замера — только числа. Без этого
+    синтетическое значение, имя раннера или строковая метка версии проходили как
+    обезличенные, и `gate_artifact_safe` не был допуском по значениям.
 
     `allowed` — набор полей другого гейта того же семейства (например, замера плана):
     правила приватности общие, а список разрешённых полей у каждого стенда свой.
@@ -282,6 +350,8 @@ def gate_artifact_safe(summary: dict, allowed=None) -> tuple:
 
     if not keys_ok(summary):
         return False, "поле вне разрешённого списка"
+    if allowed is SAFE_FIELDS and not _schema_ok(summary):
+        return False, "значение вне схемы полей"
     text = json.dumps(summary, ensure_ascii=False)
     for pattern in UNSAFE_PATTERNS:
         if pattern.search(text):
@@ -289,39 +359,230 @@ def gate_artifact_safe(summary: dict, allowed=None) -> tuple:
     return True, ""
 
 
+_CANDIDATE_SHA: list = []
+
+
 def candidate_sha() -> str:
-    """SHA кандидата из git; вне git — пустая строка, а не выдуманное значение."""
+    """SHA кандидата из git; вне git — пустая строка, а не выдуманное значение.
+
+    Значение кэшируется: оно сверяется с каждым заверением, а вызов `git` внутри
+    проверки сводки не должен повторяться и не должен зависеть от того, что рабочий
+    каталог сменился в середине прогона.
+    """
+    if not _CANDIDATE_SHA:
+        try:
+            import subprocess
+            sha = subprocess.run(["git", "-C", str(KIT), "rev-parse", "HEAD"],
+                                 capture_output=True, text=True, timeout=20).stdout.strip()
+        except Exception:
+            sha = ""
+        _CANDIDATE_SHA.append(sha.lower())
+    return _CANDIDATE_SHA[0]
+
+
+def _self_attestation() -> dict:
+    """Заверения внешних этапов для самопроверки: тот же SHA и положительные замеры.
+
+    Нужны, чтобы `self_test` проверял положительный путь полноты, а не только отказ.
+    """
+    closed = {"rc": 0, "candidate_sha": candidate_sha(), "wall_s": 1.0, "rss_peak_bytes": 1024}
+    return {stage: dict(closed) for stage in EXTERNAL_STAGES}
+
+
+def summary_defects(results: list, *, stages: dict | None = None) -> list:
+    """Причины, по которым сводка не полна. Пусто — только при закрытых этапах и факте замеров.
+
+    Признаки независимы друг от друга и не выводятся из `rc`: пустой список замеров,
+    отсутствующий или неполный профиль, неизмеренный wall или пик RSS, неотвергнутый
+    контроль переполнения, отсутствующий контрольный хеш, неизвестный SHA кандидата и
+    незакрытые этапы `sync`, `audit`, `paths` дают отказ. Названия причин — из
+    фиксированного списка, поэтому список причин сам проходит проверку значений.
+    """
+    defects: list = []
+    stages = stages or {}
+    by_oracle: dict = {}
+    for result in results if isinstance(results, list) else []:
+        if not isinstance(result, dict) or result.get("oracle") not in {"g20", "fixture"}:
+            defects.append("stage-missing")
+            continue
+        by_oracle.setdefault(result["oracle"], result)
+    if not results:
+        defects.append("stage-missing")
+
+    if "g20" in by_oracle:
+        defects.extend(_g20_defects(by_oracle["g20"]))
+    else:
+        defects.append("stage-missing")
+
+    if "fixture" in by_oracle:
+        defects.extend(_fixture_defects(by_oracle["fixture"]))
+    else:
+        defects.append("stage-missing")
+
+    for stage in EXTERNAL_STAGES:
+        if not stage_closed(stages.get(stage)):
+            defects.append(f"stage-{stage}-missing")
+    return sorted(set(defects))
+
+
+def _nonneg_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _nonneg_number(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value >= 0 and value == value)
+
+
+def _measured(value) -> bool:
+    """Замер обязан быть положительным: ноль — отсутствие метрики, а не результат."""
+    return _nonneg_number(value) and value > 0
+
+
+def _g20_defects(oracle: dict) -> list:
+    """Допуск G-20: положительная компактная форма прошла, контроль переполнения отвергнут."""
+    defects: list = []
+    cases = oracle.get("cases")
+    if not isinstance(cases, list) or len(cases) != len(G20_CONTROLS) * 2:
+        return ["g20-incomplete"]
+    rows_max, bytes_max = oracle.get("rows_max"), oracle.get("bytes_max")
+    if not _measured(rows_max) or not _measured(bytes_max):
+        defects.append("g20-incomplete")
+    for case in cases:
+        if not _measured(case.get("wall_s")) or not _measured(case.get("rss_peak_bytes")):
+            defects.append("g20-unmeasured")
+        positive = case.get("control") == "g20_clean" and case.get("format") == "compact"
+        if positive:
+            if not case.get("fits"):
+                defects.append("g20-positive-refused")
+            if case.get("rows_admitted") != case.get("rows_generated"):
+                defects.append("g20-rows-short")
+            forms = (case.get("form_continuation_bytes"), case.get("form_next_bytes"))
+            if not all(_measured(value) for value in forms):
+                defects.append("g20-unmeasured")
+            elif max(forms) > bytes_max or max(forms) > G20_UPPER_ESTIMATE:
+                defects.append("g20-over-budget")
+        elif case.get("control") == "g20_overflow" and case.get("fits"):
+            # Контроль переполнения обязан отвергаться: иначе порог не проверялся.
+            defects.append("g20-overflow-accepted")
+    return defects
+
+
+def _fixture_defects(oracle: dict) -> list:
+    """Генерация профиля: полнота чисел, контрольный хеш, фактическое занятие тома."""
+    defects: list = []
+    profile = oracle.get("profile")
+    if profile not in PROFILES:
+        return ["fixture-incomplete"]
+    pages, assets_per_page = PROFILES[profile]
+    if oracle.get("rows") != pages or oracle.get("assets") != pages * assets_per_page:
+        defects.append("fixture-incomplete")
+    if oracle.get("files_on_disk") != pages * (1 + assets_per_page):
+        defects.append("fixture-files-short")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(oracle.get("control_sha256") or "")):
+        defects.append("fixture-unhashed")
+    if not _measured(oracle.get("wall_s")) or not _measured(oracle.get("rss_peak_bytes")):
+        defects.append("fixture-unmeasured")
+    free_before = oracle.get("volume_free_before_bytes")
+    free_after = oracle.get("volume_free_after_bytes")
+    if not _measured(free_before) or not _nonneg_int(free_after):
+        # Занятие тома обязано быть измерено до и после: без обоих снимков пик не подтверждён.
+        # Равенство снимков допустимо: ФС может отложить выделение блоков или dedup-нуть
+        # нули, поэтому отрицательная дельта — признак неполноты, а не нулевая.
+        defects.append("fixture-volume-unmeasured")
+    elif free_after > free_before:
+        # Генерация не может освободить место: снимки перепутаны или том менялся.
+        defects.append("fixture-volume-inconsistent")
+    return defects
+
+
+def stage_closed(attestation) -> bool:
+    """Закрыт ли этап вне этого стенда: только заверением с тем же SHA и положительными числами."""
+    if not isinstance(attestation, dict) or attestation.get("rc") != 0:
+        return False
+    if attestation.get("candidate_sha") != candidate_sha():
+        return False
+    return all(_measured(attestation.get(field)) for field in ("wall_s", "rss_peak_bytes"))
+
+
+def load_attestations(path: str) -> dict:
+    """Читает заверения внешних этапов из приватного файла; повреждённый файл — пустой словарь."""
+    if not path:
+        return {}
     try:
-        import subprocess
-        return subprocess.run(["git", "-C", str(KIT), "rev-parse", "HEAD"],
-                              capture_output=True, text=True, timeout=20).stdout.strip()
-    except Exception:
-        return ""
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    stages = data.get("stages") if isinstance(data, dict) else None
+    return stages if isinstance(stages, dict) else {}
 
 
-def build_summary(results: list) -> dict:
-    return {"oracle": "summary", "platform": platform.system(),
-            "python": platform.python_version(), "host_class": "local",
-            "candidate_sha": candidate_sha(), "cases": results, "rc": 0, "complete": True}
+def build_summary(results: list, *, stages: dict | None = None, gate_wall_s: float = 0.0) -> dict:
+    """Сводка fail-closed: `complete` и `rc` выводятся из фактов, а не выставляются всегда.
+
+    Отдельно проверяется допустимость самой сводки: если она не проходит `gate_artifact_safe`,
+    `complete` тоже ложь — приватность и полнота не могут независиметь друг от друга.
+    """
+    summary = {"oracle": "summary", "platform": platform.system(),
+               "python": platform.python_version(), "host_class": "local",
+               "candidate_sha": candidate_sha(), "cases": results,
+               "gate_wall_s": gate_wall_s,
+               "stages": [stage for stage in EXTERNAL_STAGES
+                          if stage_closed((stages or {}).get(stage))],
+               "attested": bool(stages)}
+    defects = summary_defects(results, stages=stages)
+    if not _measured(gate_wall_s):
+        defects = sorted(set(defects) | {"gate-unmeasured"})
+    if not summary["candidate_sha"]:
+        defects = sorted(set(defects) | {"candidate-unknown"})
+    safe, _reason = gate_artifact_safe(summary)
+    if not safe:
+        defects = sorted(set(defects) | {"summary-unsafe"})
+    summary["defects"] = defects
+    summary["complete"] = not defects
+    summary["rc"] = 0 if not defects else 2
+    return summary
 
 
 def self_test() -> int:
-    """Отрицательный контроль приватности: сводка с учебной меткой не обязана проходить.
+    """Отрицательные контроли приватности и полноты: гейт не обязан проходить на пустом.
 
     Без этого `gate_artifact_safe` был бы проверен только одним положительным случаем,
-    а именно он решает, что можно вынести наружу.
+    а именно он решает, что можно вынести наружу. Отдельно проверяется, что пустая или
+    синтетическая сводка не даёт `complete=True` и `rc=0`.
     """
-    clean = build_summary([oracle_fixture("1k", Path(tempfile.mkdtemp(prefix="aurora-perf-")))])
-    ok, reason = gate_artifact_safe(clean)
-    assert ok, f"своя сводка не прошла проверку: {reason}"
     planted = ({"oracle": "g20", "reason": "/Users/example/project/update_log.md"},
                {"oracle": "g20", "reason": "https://real-host.example/x"},
                {"oracle": "g20", "reason": "?token=secret"},
-               {"oracle": "g20", "raw_stdout": "что-то не из списка полей"})
+               {"oracle": "g20", "raw_stdout": "что-то не из списка полей"},
+               {"oracle": "g20", "reason": "models/current"},
+               {"oracle": "g20", "name": "models/current"},
+               {"oracle": "g20", "python": "runner-1.2.3"},
+               {"oracle": "g20", "candidate_sha": "not-a-sha"})
     for bad in planted:
         refused, why = gate_artifact_safe(bad)
         assert not refused, f"пропущено небезопасное значение: {bad} ({why})"
-    print(f"web_100k: self-test ok, {len(planted)} небезопасные сводки отклонены")
+
+    # Полнота: пустой и синтетический набор замеров не даёт PASS.
+    empty = build_summary([])
+    assert not empty["complete"] and empty["rc"] == 2, empty
+    synthetic = build_summary([{"oracle": "g20", "cases": []}])
+    assert not synthetic["complete"] and synthetic["rc"] == 2, synthetic
+    partial = build_summary([oracle_fixture("1k", Path(tempfile.mkdtemp(prefix="aurora-perf-")))],
+                            stages=_self_attestation(), gate_wall_s=1.0)
+    ok, reason = gate_artifact_safe(partial)
+    assert ok, f"своя сводка не прошла проверку: {reason}"
+    assert not partial["complete"] and "stage-missing" in partial["defects"], partial
+
+    # Положительный путь полноты: оба оракула, закрытые этапы, измеренный wall гейта.
+    full = build_summary([oracle_g20(),
+                          oracle_fixture("1k", Path(tempfile.mkdtemp(prefix="aurora-perf-")))],
+                         stages=_self_attestation(), gate_wall_s=1.0)
+    ok, reason = gate_artifact_safe(full)
+    assert ok, f"полная сводка не прошла проверку: {reason}"
+    assert full["complete"] and full["rc"] == 0, full["defects"]
+    print(f"web_100k: self-test ok, {len(planted)} небезопасных сводок отклонено, "
+          f"пустая, синтетическая и неполная сводки не полны, полная сводка полна")
     return 0
 
 
@@ -332,6 +593,8 @@ def main(argv=None) -> int:
     parser.add_argument("--scratch", default="", help="приватный каталог вне checkout")
     parser.add_argument("--self-test", action="store_true",
                         help="проверить gate_artifact_safe на положительной и отрицательной сводке")
+    parser.add_argument("--attest", default="",
+                        help="приватный файл заверений этапов sync/audit/paths с фактическими замерами")
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -346,8 +609,8 @@ def main(argv=None) -> int:
             results.append(oracle_g20())
         if args.oracle in ("fixture", "all"):
             results.append(oracle_fixture(args.profile, scratch))
-    summary = build_summary(results)
-    summary["gate_wall_s"] = gate.wall
+    summary = build_summary(results, stages=load_attestations(args.attest),
+                            gate_wall_s=gate.wall)
 
     raw = scratch / "measurements.json"
     raw.write_text(json.dumps({"gate": summary, "scratch": str(scratch)},
@@ -357,8 +620,12 @@ def main(argv=None) -> int:
     if not safe:
         print(f"web_100k: сводка не проходит gate_artifact_safe: {reason}", file=sys.stderr)
         return 2
-    print(f"web_100k: gate_artifact_safe ok; сырые замеры: {raw.name} в приватном scratch")
-    return 0
+    if not summary["complete"]:
+        print(f"web_100k: сводка не полна: {', '.join(summary['defects'])}", file=sys.stderr)
+        return summary["rc"]
+    print(f"web_100k: gate_artifact_safe ok, сводка полна; сырые замеры: {raw.name} "
+          f"в приватном scratch")
+    return summary["rc"]
 
 
 if __name__ == "__main__":
