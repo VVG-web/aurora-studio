@@ -2034,7 +2034,11 @@ def test_web_disk_windows_apply_uses_relative_winapi_and_preserves_previous_on_f
         for i, event in enumerate(dll.calls):
             op = event[0]
             if op == 'directory':
-                assert event[2] & dll.f.DELETE and event[3:] == (0x02200000, 3)
+                # DELETE на самом каталоге не нужен для правки его детей и на
+                # текущем каталоге Windows даёт sharing violation.
+                assert not event[2] & dll.f.DELETE
+                assert event[2] & (dll.f.DIRECTORY_LIST | dll.f.TRAVERSE)
+                assert event[3:] == (0x02200000, 3)
             elif op == 'rename':
                 assert event[4] == 3 and dll.calls[i - 1] == ('identity', event[2])
                 assert ('identity', event[2]) in dll.calls[i + 1:i + 5]
