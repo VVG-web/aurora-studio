@@ -5825,34 +5825,39 @@ def _asset_identity(stage, rel, sha, hashes, *, staged=False, verified_ctime=Non
         if not stat.S_ISREG(before.st_mode) or not before.st_ino:
             return None
         win = stage.area.win
-        # На Windows `st_ctime_ns` у разных имён одного inode может различаться:
-        # неизменность файла там подтверждает `fd_change_time`, а не ctime пути.
-        path_key = (*_file_identity(before), None if win else before.st_ctime_ns)
-        key = path_key[:-1]
+        # На Windows ctime/change time меняется при создании каждой hardlink, хотя
+        # содержимое остаётся тем же. Кэш хэша поэтому опирается на inode+size+mtime,
+        # а change time хранится отдельно для проверки перед удалением.
+        key = _file_identity(before)
+        path_key = key if win else (*key, before.st_ctime_ns)
         with stage.area.read(path, binary=True) as stream:
             fd = stream.fileno()
             if win:
                 if not win.fd_matches(fd, key[:2]):
                     return None
+                if _file_identity(os.fstat(fd)) != key:
+                    return None
                 change = win.fd_change_time(fd)
+                hash_key = key
             else:
                 opened = os.fstat(fd)
                 if (*_file_identity(opened), opened.st_ctime_ns) != path_key:
                     return None
                 change = opened.st_ctime_ns
-            hash_key = (*key, change)
+                hash_key = (*key, change)
             digest = hashes.get(hash_key)
             if digest is None:
                 digest = _hash_open_asset(stream)
             if win:
-                if win.fd_change_time(fd) != change:
+                if _file_identity(os.fstat(fd)) != key:
                     return None
             else:
                 after = os.fstat(fd)
                 if (*_file_identity(after), after.st_ctime_ns) != path_key:
                     return None
         current = _physical_lstat(stage.area.check(path))
-        if path_key == (*_file_identity(current), None if win else current.st_ctime_ns):
+        if (key == _file_identity(current) if win
+                else path_key == (*_file_identity(current), current.st_ctime_ns)):
             hashes[hash_key] = digest
             if digest == sha:
                 if verified_ctime is not None:
