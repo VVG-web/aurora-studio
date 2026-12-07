@@ -1594,6 +1594,7 @@ class ReportBudget:
         self.skip_bytes = 0       # блоки пропущенных вложений
         self._skip_reserve = 0    # резерв байтов пропущенных вложений незакрытых единиц
         self._head_reserve = 0    # резерв строк вне таблицы, растущий с единицами работы
+        self._reserves: dict = {}   # ключ резерва -> байты строки до резерва (None = строки не было)
         self.problem = ""
         self.exact = 0            # точные байты худшей формы после финальной сверки
 
@@ -1615,14 +1616,19 @@ class ReportBudget:
     def unrepresentable(self, cells) -> bool:
         """Строка непредставима, если ячейка разрушает таблицу: `|` или перевод строки.
 
-        Только компактный режим (RFC 0020 §4.2): в нём нет отбивки, поэтому ведущий или
-        замыкающий пробел ячейки был бы потерян при разборе. Обычный режим остаётся как есть.
+        Только компактный режим (RFC 0020 §4.2, ADR-073 п. 3): в нём нет отбивки,
+        поэтому ведущий или замыкающий пробел ячейки был бы потерян при разборе.
+        Обычный режим остаётся как есть — RFC прямо запрещает переписывать его
+        поведение, а отказ в обычном режиме был бы новым ограничением сверх
+        утверждённого контракта.
         """
+        if not self.compact:
+            return False
         for cell in cells:
             text = str(cell)
             if any(ch in text for ch in ("|", "\n", "\r")):
                 return True
-            if self.compact and text != text.strip():
+            if text != text.strip():
                 return True
         return False
 
@@ -1650,7 +1656,13 @@ class ReportBudget:
         if self.unrepresentable(cells):
             self.problem = self.problem or "report-row-unrepresentable"
         else:
-            self._set_row(self.row_key(rec), self.row_bytes(cells))
+            key = self.row_key(rec)
+            self._set_row(key, self.row_bytes(cells))
+            # Та же страница, что резервировалась, теперь принята: фактические байты
+            # точнее верхней границы, и `release` обязан вернуть именно их, а не
+            # значение до резерва (иначе принятая строка пропала бы из журнала).
+            if key in self._reserves:
+                self._reserves[key] = self.rows[key]
         return self.check()
 
     def reserve(self, *, url, rel_max=None, status_max=None, depth="", parent=""):
@@ -1663,21 +1675,53 @@ class ReportBudget:
         Рядом резервируются байты вне таблицы, которые единица может добавить: блок
         пропущенных вложений и строку `Stop` с причиной. Возвращает причину перерасхода
         или пустую строку.
+
+        `url` — адрес единицы работы целиком, а не обезличенный: резерв заводится по
+        идентичности строки журнала (`page_id`), поэтому `add` той же страницы заменяет
+        зарезервированную дельту, а не добавляет сверх неё вторую строку. При редиректе
+        итоговый id отличается от запрошенного, и резерв остаётся отдельной строкой —
+        это консервативное завышение, которое снимает `release`, а не недооценка.
         """
         rel_max = REPORT_LOCAL_MAX if rel_max is None else rel_max
         status_max = REPORT_STATUS_MAX if status_max is None else status_max
-        cells = ["9" * 64, str(url), "9" * 16, "yes", str(depth), parent or "-",
-                 "x" * rel_max, "x" * status_max]
+        cells = ["9" * 64, redact_url(url) or str(url), "9" * 16, "yes", str(depth),
+                 parent or "-", "x" * rel_max, "x" * status_max]
         if self.unrepresentable(cells):
             self.problem = self.problem or "report-row-unrepresentable"
             return self.problem
-        self._set_row(f"reserve:{url}", self.row_bytes(cells))
+        key = self.reserve_key(url)
+        if key not in self._reserves:
+            # Запоминается то, что было до резерва (для новой страницы — `None`),
+            # чтобы `release` вернул ровно это, а не ноль и не чужую строку.
+            self._reserves[key] = self.rows.get(key)
+        self._set_row(key, self.row_bytes(cells))
         self._skip_reserve += REPORT_SKIP_MAX
         self._head_reserve += REPORT_HEAD_MAX
         return self.check()
 
+    @staticmethod
+    def reserve_key(url) -> str:
+        """Ключ резерва: идентичность строки журнала для этого адреса.
+
+        `row_key` принятой строки — её `id`, а `id` страницы считается из полного
+        нормализованного адреса тем же `page_id`. Совпадение ключей и означает, что
+        резерв — дельта существующего ID, а не соседняя строка.
+        """
+        return page_id(url)
+
     def release(self, url):
-        self._drop_row(f"reserve:{url}")
+        """Закрыть резерв единицы: вернуть строке прежнее состояние.
+
+        Если страница уже принята (`add` обновил сохранённое значение), возвращаются её
+        фактические байты, а не значение до резерва. Если строки не было — она снимается.
+        """
+        key = self.reserve_key(url)
+        if key in self._reserves:
+            previous = self._reserves.pop(key)
+            if previous is None:
+                self._drop_row(key)
+            else:
+                self._set_row(key, previous)
         self._skip_reserve = max(0, self._skip_reserve - REPORT_SKIP_MAX)
         self._head_reserve = max(0, self._head_reserve - REPORT_HEAD_MAX)
 
@@ -1686,9 +1730,17 @@ class ReportBudget:
         self.skip_bytes += int(member)
 
     def clear_reserves(self):
-        """Снять незакрытые резервы: фактические значения уже посчитаны построчно."""
-        for key in [k for k in self.rows if k.startswith("reserve:")]:
-            self._drop_row(key)
+        """Снять незакрытые резервы: фактические значения уже посчитаны построчно.
+
+        Каждая незакрытая единица возвращается к своему прежнему состоянию: новая
+        строка снимается, замещённая — восстанавливается в принятых байтах.
+        """
+        for key, previous in list(self._reserves.items()):
+            if previous is None:
+                self._drop_row(key)
+            else:
+                self._set_row(key, previous)
+        self._reserves.clear()
         self._skip_reserve = self._head_reserve = 0
 
     def load_previous(self):
@@ -4084,8 +4136,9 @@ class TreeRun:
                 self.budget.time_check()
                 # Резерв единицы работы (RFC 0020 §4.2): верхняя граница строк и байтов всех
                 # обязательных исходов страницы — до сети, до стадии и до записи журнала.
-                red = redact_url(url)
-                if self.report is not None and self.report.reserve(url=red):
+                # Ключ резерва — идентичность строки журнала, поэтому резерву передаётся
+                # адрес целиком, а не обезличенный: `page_id` считается от полного URL.
+                if self.report is not None and self.report.reserve(url=url):
                     # Первая причина сохраняется: `report-budget` только как первая.
                     self.stop = self.stop or self.report.problem or "report-budget"
                     break
@@ -4093,7 +4146,7 @@ class TreeRun:
                     rec = self._page(url, depth, parent_id, entry, by_id)
                 finally:
                     if self.report is not None:
-                        self.report.release(red)
+                        self.report.release(url)
                         # `break` из `finally` проглотил бы идущее исключение: только признак,
                         # а цикл прервётся на его условии `if self.stop`.
                         if self.report.problem or self.report.check():
