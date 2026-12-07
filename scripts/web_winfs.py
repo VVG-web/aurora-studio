@@ -338,7 +338,15 @@ class WinFS:
 
     def rename(self, handle, parent, name):
         data = self._name_info(parent, name, 3)  # REPLACE_IF_EXISTS | POSIX_SEMANTICS
-        self._ok('FileRenameInfoEx', self._set(handle, FILE_RENAME_INFO_EX, data, len(data)))
+        try:
+            self._ok('FileRenameInfoEx', self._set(handle, FILE_RENAME_INFO_EX, data, len(data)))
+        except WinFSError as exc:
+            if self._last_error() != 87:  # ERROR_INVALID_PARAMETER
+                raise
+            # Не все тома/сборки принимают POSIX-флаг вместе с RootDirectory.
+            # Без него замена атомарна, пока цель не открыта кем-то ещё.
+            data = self._name_info(parent, name, 1)  # REPLACE_IF_EXISTS
+            self._ok('FileRenameInfoEx', self._set(handle, FILE_RENAME_INFO_EX, data, len(data)))
 
     def link(self, handle, parent, name):
         data = self._name_info(parent, name, 0)
