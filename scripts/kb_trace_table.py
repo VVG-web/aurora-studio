@@ -215,6 +215,10 @@ def collect(root: str = ".") -> tuple:
             full_p = real_inside(root, os.path.relpath(os.path.abspath(p), os.path.abspath(root)))
             if not full_p:
                 continue                             # ссылка наружу — не читаем (AC-18)
+            if os.path.islink(full_p):
+                continue                             # ссылка внутри зеркала читается по цели, но
+                                                     # трассировка не должна открывать её как файл
+                                                     # (SEC-05/QA-06): файл-ссылка — не артефакт
             # Служебный файл зеркала — не артефакт и не задача. Состояние синка перечисляет
             # все страницы и через имена связывало каждую с каждой.
             if SERVICE_RE.search(os.path.basename(p)):

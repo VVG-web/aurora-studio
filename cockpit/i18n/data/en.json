@@ -890,7 +890,6 @@
     "план переноса старого плоского зеркала; с --apply — перенос": "plan the move from the old flat mirror; with --apply, perform it",
     "откат переноса по карте (--migrate-layout --rollback)": "roll back the move using the map (--migrate-layout --rollback)",
     "read-only: показать дерево страниц, вложений и сирот": "read-only: show the tree of pages, attachments and orphans",
-    "компактная отбивка разделителей в строках данных отчёта (только обычный Apply; RFC 0020 §4.2)": "compact delimiter spacing in the report data rows (plain Apply only; RFC 0020 §4.2)",
     "JQL (по умолчанию default_jql из aurora.config.yaml)": "JQL (default is default_jql from aurora.config.yaml)",
     "куда писать (по умолчанию Sources/JIRA)": "where to write (default Sources/JIRA)",
     "ограничить число задач": "limit the number of issues",
@@ -1305,7 +1304,8 @@
     "--status/--verify: машинный вывод": "--status/--verify: machine-readable output",
     "ship:export: собрать docx из замороженного снимка": "ship:export: build the docx from a frozen snapshot",
     "показать стадию, публикацию, версии и проблемы": "show the stage, publication, versions and problems",
-    "привязать старые снимки Deliverables/released к артефактам": "link old Deliverables/released snapshots to artifacts"
+    "привязать старые снимки Deliverables/released к артефактам": "link old Deliverables/released snapshots to artifacts",
+    "компактная отбивка разделителей в строках данных отчёта (только обычный Apply; RFC 0020 §4.2)": "compact delimiter spacing in the report data rows (plain Apply only; RFC 0020 §4.2)"
   },
   "flag_args": {
     "КОД НАЗВАНИЕ": "CODE TITLE",

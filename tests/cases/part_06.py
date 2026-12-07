@@ -1905,6 +1905,17 @@ def test_push_guard_checks_names_messages_binaries_and_never_opens_silently(tmp:
     (root / "cockpit/vendor/README.md").write_text("для ТайныйПроект\n", encoding="utf-8")
     leaks("вендор-документ", "документ под vendor ушёл из проверки целиком")
 
+    # 7b. Публичный PSL — чужой справочник брендовых TLD: совпадение с названием проекта
+    # не считается утечкой, но тот же текст вне PSL ловится.
+    (root / "scripts/data").mkdir(parents=True)
+    (root / "scripts/data/public_suffix_list.dat").write_text("// ТайныйПроект : чужой бренд\n",
+                                                               encoding="utf-8")
+    head = commit("публичный список")
+    assert scan(prev, head).returncode == 0, "публичный PSL ошибочно считается утечкой"
+    prev = head
+    (root / "notes.md").write_text("для ТайныйПроект\n", encoding="utf-8")
+    leaks("вне PSL", "исключение PSL закрыло проверку соседнего файла")
+
     # 8. Диапазон прочитать не удалось: отказ, а не разрешение.
     clean_root = tmp / "clean"
     clean_root.mkdir()

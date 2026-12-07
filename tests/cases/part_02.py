@@ -1985,7 +1985,7 @@ def test_retrieval_is_watched_not_guessed(tmp: Path):
 
     # прогон одной проверки: без него правка одной вещи стоит полного прогона
     runner = (KIT / "tests/harness.py").read_text(encoding="utf-8")
-    assert "--only" in runner and "only.lower() in name.lower()" in runner, \
+    assert "--only" in runner and "fn.__name__.lower()" in runner, \
         "нельзя прогнать одну проверку"
 
 

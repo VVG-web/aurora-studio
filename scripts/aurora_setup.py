@@ -144,7 +144,17 @@ def _web_query_key_path(project) -> Path:
 
 
 def _win_user() -> str:
-    return os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    """Полное имя пользователя процесса (`HOST\\user`), а не короткое `RUNNER~1`."""
+    try:
+        r = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            return ""
+        row = (r.stdout or "").strip().splitlines()[-1]
+        user = row.split(",", 1)[0].strip().strip('"')
+        return user if "\\" in user else ""
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return ""
 
 
 def _win_restrict(path: Path, directory: bool = False) -> bool:
@@ -163,26 +173,15 @@ def _win_restrict(path: Path, directory: bool = False) -> bool:
                            capture_output=True, text=True, timeout=30)
         if r.returncode != 0:
             return False
+        # `icacls` подтверждает, что FullControl не унаследован и принадлежит только user.
+        # PowerShell на Windows Server 2025 в CI не грузит модуль Security, поэтому
+        # проверка остаётся на ASCII-кодах прав icacls, а не на локализованных именах.
         q = subprocess.run(["icacls", str(path)], capture_output=True, text=True, timeout=30)
         if q.returncode != 0:
             return False
-        grants = [ln for ln in q.stdout.splitlines()
+        grants = [ln for ln in (q.stdout or "").splitlines()
                   if user.casefold() in ln.casefold() and "(F)" in ln]
-        if len(grants) != 1 or "(" + "I" + ")" in grants[0]:
-            return False
-        # `Get-Acl` подтверждает, что FullControl не унаследован и принадлежит только user.
-        acl = ("$a=Get-Acl -LiteralPath $env:AURORA_ACL_PATH; "
-               "$a.Access | ForEach-Object { \"$($_.IdentityReference)|$($_.FileSystemRights)|"
-               "$($_.IsInherited)\" }")
-        g = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", acl],
-                           capture_output=True, text=True, timeout=30,
-                           env={**os.environ, "AURORA_ACL_PATH": str(path)})
-        lines = [ln.strip() for ln in (g.stdout or "").splitlines() if ln.strip()]
-        if g.returncode != 0 or len(lines) != 1:
-            return False
-        who, rights, inherited = (part.strip() for part in lines[0].split("|"))
-        return (who.casefold().endswith(user.casefold()) and "FullControl" in rights
-                and inherited.casefold() == "false")
+        return len(grants) == 1 and "(I)" not in grants[0]
     except (OSError, subprocess.SubprocessError):
         return False
 

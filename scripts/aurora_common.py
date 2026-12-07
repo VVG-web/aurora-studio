@@ -1558,13 +1558,6 @@ def head_odd(head: str) -> list:
     if foreign or (any(k == "trusted" for k, _v in pairs) and head_trust(head) is None):
         out.append("trusted")
     return out
-
-
-# Строка `ключ: значение` сразу за закрывающей чертой шапки: честный писатель после неё ставит
-# пустую строку. Так выглядит шапка, оборванная подложной чертой внутри заголовка.
-HEAD_SPLIT_RE = re.compile(r"\n---[^\n]*\n[ \t]*[\w_]+[ \t]*:")
-
-
 def file_head_text(text: str) -> tuple:
     """(шапка | None, состояние) по уже прочитанному тексту файла зеркала.
 
@@ -1582,6 +1575,11 @@ def file_head_text(text: str) -> tuple:
     if head_broken(head):
         return head, "quote"
     return head, "ok"
+
+
+# Строка `ключ: значение` сразу за закрывающей чертой шапки: честный писатель после неё ставит
+# пустую строку. Так выглядит шапка, оборванная подложной чертой внутри заголовка.
+HEAD_SPLIT_RE = re.compile(r"\n---[^\n]*\n[ \t]*[\w_]+[ \t]*:")
 
 
 def file_head(path: str) -> tuple:
@@ -1963,6 +1961,31 @@ def canon_domain(host: str) -> str:
     return ".".join(labels)
 
 
+@functools.lru_cache(maxsize=100000)
+def _canon_cached(host: str) -> str:
+    """`canon_domain` под LRU (PERF-001): NFC/lower/IDNA по меткам на каждый вызов
+    обхода стоили дороже самого PSL. Уже канонический хост (ascii, нижний регистр,
+    без скобок IPv6 и хвостовой точки) проходит без NFC и без IDNA: IDNA нужен
+    только не-ascii меткам.
+
+    Быстрый путь проверяет метки (PERF-N2): пустая метка и метка длиннее 63
+    раньше проходили как есть, и `registrable_domain("a..example.com")` давал
+    `example.com` — шире, чем граница `canon_domain`, который на таком имени
+    отказывает. Сомнительное имя уходит в `canon_domain`, и его отказ сохраняется.
+    """
+    h = str(host or "")
+    if (h and h == h.strip() and h == h.lower() and h.isascii()
+            and not h.startswith("[") and not h.endswith("]") and not h.endswith(".")
+            and all(_CANON_LABEL.fullmatch(label) for label in h.split("."))):
+        return h
+    return canon_domain(h)
+
+
+# Метка хоста после канонизации: непустая, <=63, ASCII LDH. Всё остальное — в
+# `canon_domain`, чтобы решение об отказе принимал один код.
+_CANON_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+
+
 def psl_rules() -> tuple:
     """(точные, подстановочные, исключения) из PSL. Один раз на процесс.
 
@@ -2020,16 +2043,23 @@ def _is_ip_literal(h: str) -> bool:
 
 
 @functools.lru_cache(maxsize=100000)
-def _public_suffix(h: str) -> str:
+def _psl_lookup(h: str) -> tuple:
+    """(публичный суффикс, знает ли PSL этот хост).
+
+    Запасной «последний ярлык» нужен, чтобы `registrable_domain` не падал на неизвестном
+    имени, но он НЕ означает, что граница найдена: хостов, которых PSL не знает
+    (`foo.intranet.corp`, опечатка, новый TLD), последний ярлык расширяет границу до
+    чужого соседнего хоста. Поэтому разбор возвращает и признак совпадения с правилом.
+    """
     if not h or _is_ip_literal(h):
-        return h
+        return h, False
     exact, wild, exc = psl_rules()
     labels = h.split(".")
     # Исключение сильнее подстановки: его публичный суффикс — правило без левой метки.
     for i in range(len(labels)):
         suffix = ".".join(labels[i:])
         if suffix in exc:
-            return ".".join(labels[i + 1:]) or suffix
+            return (".".join(labels[i + 1:]) or suffix), True
     best = ""
     for i in range(len(labels)):
         suffix = ".".join(labels[i:])
@@ -2043,7 +2073,11 @@ def _public_suffix(h: str) -> str:
             if len(suffix) > len(best):
                 best = suffix
             break
-    return best or labels[-1]
+    return (best or labels[-1]), bool(best)
+
+
+def _public_suffix(h: str) -> str:
+    return _psl_lookup(h)[0]
 
 
 def public_suffix(host: str) -> str:
@@ -2055,9 +2089,26 @@ def public_suffix(host: str) -> str:
     return _public_suffix(h)
 
 
+def psl_matches(host: str) -> bool:
+    """Знает ли PSL этот хост: есть ли правило, по которому найдена граница.
+
+    Ложь означает «границу считать нельзя»: IP, односоставный хост, `localhost`,
+    неизвестный TLD или внутренний домен, а также случай, когда список не прочитан.
+    ADR-071 §3 требует в таких случаях точный хост и предупреждение.
+    """
+    try:
+        h = canon_domain(host)
+    except ValueError:
+        return False
+    return bool(h) and _psl_lookup(h)[1]
+
+
 @functools.lru_cache(maxsize=100000)
 def _registrable(h: str) -> str:
-    ps = _public_suffix(h)
+    ps, known = _psl_lookup(h)
+    if not known:
+        # Граница не найдена: eTLD+1 выдумывать нельзя, оставляем точный хост.
+        return h
     if not ps or h == ps or not h.endswith("." + ps):
         return h
     head = h[: -(len(ps) + 1)]
@@ -2072,7 +2123,7 @@ def registrable_domain(host: str) -> str:
     (вызывающий добавляет предупреждение).
     """
     try:
-        h = canon_domain(host)
+        h = _canon_cached(host)
     except ValueError:
         return ""
     return _registrable(h) if h else ""

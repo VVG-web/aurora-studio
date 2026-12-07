@@ -6,6 +6,7 @@ import errno
 import os
 import struct
 import sys
+import time
 from contextlib import contextmanager
 from functools import lru_cache
 
@@ -14,6 +15,7 @@ from functools import lru_cache
 U32, I32, HANDLE = C.c_uint32, C.c_int32, C.c_void_p
 DELETE, READ_CONTROL, SYNCHRONIZE = 0x10000, 0x20000, 0x100000
 READ_ATTRIBUTES, DIRECTORY_LIST, TRAVERSE = 0x80, 1, 0x20
+FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD = 0x2, 0x4, 0x40
 FILE_GENERIC_READ, FILE_GENERIC_WRITE = 0x120089, 0x120116
 SHARE_READ_WRITE, SHARE_ALL = 3, 7
 FILE_OPEN, FILE_CREATE = 1, 2
@@ -58,6 +60,7 @@ def _bind(dll, name, result, *args):
 
 
 def local_volume(path):
+    path = os.fspath(path)
     root, fs = C.create_unicode_buffer(32768), C.create_unicode_buffer(32)
     k = C.windll.kernel32
     if (not k.GetVolumePathNameW(C.c_wchar_p(path), root, len(root))
@@ -174,14 +177,34 @@ class WinFS:
 
     @contextmanager
     def directory(self, path, *, mutate=False, private=False):
-        access = READ_ATTRIBUTES | SYNCHRONIZE | (DELETE | TRAVERSE if mutate else 0)
+        # Правка записи в каталоге (создать/переименовать/удалить ребёнка) не требует
+        # DELETE на самом каталоге. DELETE на текущем каталоге Windows отвергает
+        # sharing violation: его handle держит процесс и не отдаёт удаление.
+        access = READ_ATTRIBUTES | SYNCHRONIZE | DIRECTORY_LIST | TRAVERSE
+        if mutate:
+            access |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD
+            # Для остальных каталогов сохраняем прежний доступ: он нужен
+            # некоторым проверкам прав и не конфликтует с handle текущего каталога.
+            if (os.path.normcase(os.path.realpath(path))
+                    != os.path.normcase(os.path.realpath(os.getcwd()))):
+                access |= DELETE
         if private:
             access |= READ_CONTROL
         # Absolute names are used only to obtain a handle, never to mutate.
         if os.name == 'nt' and not path.startswith('\\\\'):
             path = '\\\\?\\' + path
-        handle = self._open_dir(path, access, SHARE_READ_WRITE, None, 3,
-                                BACKUP_SEMANTICS | OPEN_REPARSE_POINT, None)
+        handle = None
+        for attempt in range(4):
+            handle = self._open_dir(path, access, SHARE_READ_WRITE, None, 3,
+                                    BACKUP_SEMANTICS | OPEN_REPARSE_POINT, None)
+            if handle not in (None, HANDLE(-1).value):
+                break
+            code = self._last_error()
+            if code != 32 or attempt == 3:  # ERROR_SHARING_VIOLATION
+                raise self._error(f'CreateFileW {path}', code or 0)
+            # Windows Defender/Indexer открывают свежий каталог на мгновение;
+            # повторяем только конфликт совместного доступа, не отказ прав.
+            time.sleep(0.05 * (2 ** attempt))
         self._ok('CreateFileW', handle not in (None, HANDLE(-1).value))
         with self.owned(handle):
             self._assert_kind(handle, directory=True)
@@ -320,8 +343,13 @@ class WinFS:
         return data
 
     def rename(self, handle, parent, name):
+        # SetFileInformationByHandle(FileRenameInfoEx) с RootDirectory на Windows
+        # Server 2025 отвергает относительное имя (ERROR_INVALID_PARAMETER), хотя
+        # тот же буфер через NtSetInformationFile работает. Держим относительный
+        # handle-relative rename, а не подменяем его полным путём.
         data = self._name_info(parent, name, 3)  # REPLACE_IF_EXISTS | POSIX_SEMANTICS
-        self._ok('FileRenameInfoEx', self._set(handle, FILE_RENAME_INFO_EX, data, len(data)))
+        ios = _IOStatus()
+        self._status('FileRenameInfoEx', self._nt_set(handle, C.byref(ios), data, len(data), 65))
 
     def link(self, handle, parent, name):
         data = self._name_info(parent, name, 0)
