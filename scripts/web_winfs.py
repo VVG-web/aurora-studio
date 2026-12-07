@@ -175,7 +175,10 @@ class WinFS:
 
     @contextmanager
     def directory(self, path, *, mutate=False, private=False):
-        access = READ_ATTRIBUTES | SYNCHRONIZE | (DELETE | TRAVERSE if mutate else 0)
+        # Правка записи в каталоге (создать/переименовать/удалить ребёнка) не требует
+        # DELETE на самом каталоге. DELETE на текущем каталоге Windows отвергает
+        # sharing violation: его handle держит процесс и не отдаёт удаление.
+        access = READ_ATTRIBUTES | SYNCHRONIZE | DIRECTORY_LIST | TRAVERSE
         if private:
             access |= READ_CONTROL
         # Absolute names are used only to obtain a handle, never to mutate.
