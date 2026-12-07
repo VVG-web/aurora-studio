@@ -4827,6 +4827,10 @@ def test_web_fuses_deadline_retry_backoff_sigint_is_prompt_and_releases_writer(t
     from threading import Event, Thread
     from time import monotonic
 
+    if os.name == "nt":
+        # `os.kill(SIGINT)` на Windows завершает процесс, а `raise_signal` не будит
+        # `time.sleep`; консольный CTRL+C проверяется отдельным процессом, не здесь.
+        raise SkipTest("Windows SIGINT не прерывает time.sleep в этом процессе")
     W = _w()
     normal = False
     def route(handler):
