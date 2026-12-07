@@ -6307,6 +6307,7 @@ def _plain_inside(out: str, rel: str) -> str:
     старая страница или вложение-симлинк читаются по ссылке наружу, а содержимое затем
     попадает в git. Здесь путь обязан совпасть с собой после `realpath` и быть regular.
     """
+    out = _canonical_publication_root(out)
     full = real_inside(out, rel)
     literal = os.path.abspath(os.path.join(out, rel))
     if not full or os.path.normcase(full) != os.path.normcase(literal):
