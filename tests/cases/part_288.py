@@ -10,10 +10,12 @@ import contextlib
 import errno
 from email.message import Message
 import functools
+import hashlib
 import importlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -1553,6 +1555,35 @@ def test_web_domain_boundary(tmp: Path):
     assert policy("a.github.io", 443) and not policy("b.github.io", 443)
     same = W._domain_policy("https://site.example/", "same_origin")
     assert same("site.example", 443) and not same("other.example", 443)
+
+
+@test
+def test_web_psl_snapshot_matches_declared_hash(tmp: Path):
+    """AC-3: снимок PSL на диске совпадает с заявленным контрольным хэшем.
+
+    `PSL_SHA256` в `aurora_common.py` был объявлен, но не проверялся никем, и
+    расхождение данных с заявленным снимком проходило незамеченным: комментарий
+    над записью `spot` был испорчен, при этом сами суффиксы читались верно и
+    проверки выше не падали. Хэш — единственный способ заметить порчу именно
+    данных, а не только разбор.
+    """
+    AC = importlib.import_module("aurora_common")
+    raw = Path(AC.PSL_FILE).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == AC.PSL_SHA256, (
+        "снимок public_suffix_list.dat не соответствует PSL_SHA256")
+    head = raw.decode("utf-8").splitlines()
+    version = [line for line in head if line.startswith("// VERSION:")]
+    assert version and version[0].split(": ", 1)[1] == AC.PSL_VERSION, version
+    # Комментарий `// <имя> :` обязан называть тот же суффикс, что и запись ниже:
+    # порча имени в комментарии не меняет разбор, но делает снимок нечитаемым.
+    for i, line in enumerate(head):
+        name = re.fullmatch(r"// ([a-z0-9*-]+) : .*", line)
+        if not name or i + 1 >= len(head):
+            continue
+        url = re.fullmatch(r"// https://www\.iana\.org/domains/root/db/([a-z0-9-]+)\.html",
+                           head[i + 1])
+        if url:
+            assert url.group(1) == name.group(1), (i + 1, line, head[i + 1])
 
 
 @test
