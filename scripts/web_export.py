@@ -2803,7 +2803,7 @@ class _PageStage:
         try:
             self.area.link(src, target)
         except OSError as exc:
-            if _disk_full(exc) or self.area.win or os.path.lexists(target):
+            if _disk_full(exc) or os.path.lexists(target):
                 raise
             for scope in missing:
                 self.added[scope] -= size  # Не появилось ни одного нового имени inode.
@@ -5825,7 +5825,9 @@ def _asset_identity(stage, rel, sha, hashes, *, staged=False, verified_ctime=Non
         if not stat.S_ISREG(before.st_mode) or not before.st_ino:
             return None
         win = stage.area.win
-        path_key = (*_file_identity(before), before.st_ctime_ns)
+        # На Windows `st_ctime_ns` у разных имён одного inode может различаться:
+        # неизменность файла там подтверждает `fd_change_time`, а не ctime пути.
+        path_key = (*_file_identity(before), None if win else before.st_ctime_ns)
         key = path_key[:-1]
         with stage.area.read(path, binary=True) as stream:
             fd = stream.fileno()
@@ -5850,7 +5852,7 @@ def _asset_identity(stage, rel, sha, hashes, *, staged=False, verified_ctime=Non
                 if (*_file_identity(after), after.st_ctime_ns) != path_key:
                     return None
         current = _physical_lstat(stage.area.check(path))
-        if path_key == (*_file_identity(current), current.st_ctime_ns):
+        if path_key == (*_file_identity(current), None if win else current.st_ctime_ns):
             hashes[hash_key] = digest
             if digest == sha:
                 if verified_ctime is not None:
