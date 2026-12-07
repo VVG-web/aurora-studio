@@ -5081,6 +5081,23 @@ def config_values(text: str) -> dict:
     return out
 
 
+def path_snapshot(project: str) -> dict:
+    """Идентичность снимка, к которому относятся находки: сам проект и байты его конфига.
+
+    Панель применяет находки только своему снимку: ответ обхода обязан называть, к какому
+    проекту и к какому содержимому конфига он считался. Иначе отложенный ответ A
+    дорисовывается в форму B или в уже перечитанный конфиг (RFC 0020 AC-1 «Актуальность»,
+    ревью 0cf002fe B05). Пустой хеш — конфиг не открылся: совпадения с настоящим снимком
+    не даёт и находки по нему не применяются.
+    """
+    try:
+        with open(os.path.join(project, "aurora.config.yaml"), "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        digest = ""
+    return {"project": os.path.abspath(project), "config_sha256": digest}
+
+
 def path_findings(project: str) -> dict:
     """Строки конфига, которым на какой-то системе не хватит места под путь, — для формы «Настройки проекта».
 
@@ -5089,10 +5106,18 @@ def path_findings(project: str) -> dict:
     `interactive_paths_complete` остаётся ложным: «находок нет» по непройденной проверке
     не говорится (RFC 0020 §4.1 «Актуальность»)."""
     try:
-        return PB.assess(project).api()
+        snap = path_snapshot(project)
+        out = PB.assess(project).api()
+        if path_snapshot(project) != snap:
+            # Конфиг правили во время обхода: находки относятся к прежним байтам,
+            # и полным обходом текущего конфига их назвать нельзя.
+            out["partial"] = True
+            out["interactive_paths_complete"] = False
+        out["snapshot"] = snap
+        return out
     except Exception:  # noqa: BLE001 — справка не имеет права ронять запись настроек
         return {"findings": [], "lines": 0, "models": {}, "resources": 0, "files": 0, "partial": False,
-                "failed": True, "interactive_paths_complete": False}
+                "failed": True, "interactive_paths_complete": False, "snapshot": path_snapshot(project)}
 
 
 def attachment_answers_error(answers: dict, cfg_text: str) -> str:
@@ -9526,7 +9551,8 @@ class Handler(BaseHTTPRequestHandler):
             # Полный seed с query живёт только в `.aurora/cache/web_seeds.json`;
             # странице, ответам и логам достаётся `scheme://host/path`.
             self.send_json({"text": AS.redact_config_text(cfg_text), "path": "aurora.config.yaml",
-                            "values": config_values(cfg_text)})
+                            "values": config_values(cfg_text),
+                            "snapshot": path_snapshot(project)})
         elif u.path == "/api/paths":
             project = q.get("project", [""])[0]
             if not self._known(project):

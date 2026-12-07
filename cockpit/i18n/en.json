@@ -1816,5 +1816,8 @@
   "proj.web_prev": "← previous",
   "proj.web_next": "next →",
   "proj.web_jump": "go to row",
-  "proj.web_shown": "Showing {shown} of {n} rows. The rest are saved even when not shown: the list keeps them all, the screen shows a window."
+  "proj.web_shown": "Showing {shown} of {n} rows. The rest are saved even when not shown: the list keeps them all, the screen shows a window.",
+  "proj.web_search_ph": "search all rows: URL, domain, hash",
+  "proj.web_found": "Found {found} of {n}: showing {shown}. Hidden rows are saved too.",
+  "proj.web_none_found": "None of the {n} rows match: search covers every row, not only the visible ones."
 }

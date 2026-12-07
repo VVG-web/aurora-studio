@@ -7907,6 +7907,23 @@ function pathsSet(d){
   PATHS.complete = !!(d && d.interactive_paths_complete);
   PATHS.models = (d && d.models) || {};
 }
+/* Решение «применять ли этот ответ о путях к этой форме» — отдельной функцией: проверка
+   прогоняет её на настоящих ответах и состояниях кадра, а не ищет строки в исходнике
+   (RFC 0020 AC-1 «Актуальность», ревью 0cf002fe B05).
+
+   ctx: {gen — поколение кадра, cur — теперешнее поколение, asked — проект кадра,
+         project — выбранный сейчас, seq — номер последнего ответа записи, mine — номер
+         этого ответа, snap — снимок кадра, connected — жив ли блок находок}.
+   Отказ — любое несовпадение: поздний ответ, чужой проект, более свежий ответ записи,
+   другой снимок конфига, отсоединённый блок. Ответ без снимка отвергается как чужой:
+   неподтверждённая идентичность не даёт права рисовать (fail-closed). */
+function pathsAnswerOk(d, ctx){
+  return !!(d && Array.isArray(d.findings) && ctx.connected && ctx.gen === ctx.cur
+            && ctx.project && ctx.project.path === ctx.asked && ctx.mine === ctx.seq
+            && d.snapshot && ctx.snap
+            && d.snapshot.project === ctx.snap.project
+            && d.snapshot.config_sha256 === ctx.snap.config_sha256);
+}
 function pathWhere(f){            // «atlassian → confluence → sync_roots → строка 2»
   return (f.where || []).map(p => typeof p === "number" ? t("pathlen.row", {n: p + 1}) : String(p)).join(" → ");
 }
@@ -8532,6 +8549,10 @@ async function renderProject(){
   const formBox = sgroup(box, "project:form", t("proj.title", {project: S.project.name}));
   const cfgRaw = await api("/api/config?project=" + encodeURIComponent(asked));
   if (gen !== PROJECT_GEN) return;   // пока шёл запрос, выбрали другой проект или перерисовали: форма A не рисуется
+  // Снимок этого кадра: физический проект и байты конфига, из которого форма собрана.
+  // Находки путей применяются только своему снимку — по строке проекта и по хешу конфига
+  // из ответа, а не по локальному номеру запроса (RFC 0020 AC-1, ревью 0cf002fe B05).
+  let snap = cfgRaw.snapshot || null;
   // Скаляры конфига приходят с сервера уже разобранными движком: своей копии правила
   // у панели нет — иначе формы записи YAML («JQL с датой в кавычках») читались бы в
   // форме и в синках по-разному.
@@ -8658,38 +8679,67 @@ async function renderProject(){
   const webCountBox = el("div", {class: "muted", style: "font-size:12px;margin-top:6px"});
   const webJump = el("input", {class: "btn", type: "number", min: "1", step: "1",
     style: "width:110px;font-weight:400;margin-left:8px"});
+  // Поиск по всей форме, а не по окну: строка ищется по всем 100 000 записей, а окно
+  // рисуется уже по найденному. Иначе найти адрес среди десятков тысяч невозможно —
+  // листать по 40 строк это не поиск (AC-1 RFC 0020).
+  const webSearch = el("input", {class: "btn", type: "search", style: "width:240px;font-weight:400",
+    placeholder: t("proj.web_search_ph"), "aria-label": t("proj.web_search_ph")});
+  let webFilter = "";
   // Виртуальный список: 10 000 строк в DOM — это десятки тысяч узлов на каждый кадр, и панель
   // перестаёт отвечать (AC-1 RFC 0020: ≤100 строк в DOM, ≤500 мс до интерактивности). В окне
   // держим не больше WEB_WINDOW строк; данные — в A.web_pages, окно — только вид. Скроллят
   // окно, а не страница: высота фиксирована, окно рисуется за один проход.
   const WEB_WINDOW = 40;
   let webFrom = 0;
+  // План slug'ов считается по всем строкам: коллизия видна только когда знаешь все
+  // адреса. Пересчитывать его на каждую отрисовку окна — ~60 мс на кадр при 10 000
+  // строк, а окно листают часто. План — производное от данных: держим его и
+  // сбрасываем только когда строки правда изменились.
+  let webPlan = null;
+  const webPlanOf = () => webPlan || (webPlan = webSlugPlan(A.web_pages));
+  // Что видно в строке поиска: адрес, полный адрес, slug и опции — всё, чем строку
+  // описывают в самой форме. Поиск по одному url нашёл бы меньше, чем человек видит.
+  const webRowText = w => [w.url, w.full, webSlug(w.url || w.full || ""), w.domain,
+                            w.feed ? "feed" : "", w.trusted ? "trusted" : "",
+                            w.seed_query_sha256, w.query_sha256]
+    .map(v => String(v ?? "").toLowerCase()).join(" ");
+  // Вид = список данных, отфильтрованный поиском; элементы хранят НАСТОЯЩИЙ индекс
+  // строки в A.web_pages, чтобы ✕, коллизии и номер окна не съехали относительно данных.
+  const webView = () => {
+    const q = webFilter.trim().toLowerCase();
+    const all = A.web_pages.map((row, i) => ({row, i}));
+    return q ? all.filter(v => webRowText(v.row).includes(q)) : all;
+  };
   const webWindow = () => {
-    const n = A.web_pages.length;
+    const view = webView();
+    const n = view.length;
     webFrom = Math.max(0, Math.min(webFrom, Math.max(0, n - WEB_WINDOW)));
-    return {from: webFrom, to: Math.min(n, webFrom + WEB_WINDOW), n};
+    return {from: webFrom, to: Math.min(n, webFrom + WEB_WINDOW), n, view};
   };
   const drawWeb = () => {
     webBox.innerHTML = "";
     webNotes.length = 0;
-    const {from, to, n} = webWindow();
+    const {from, to, n, view} = webWindow();
     webRowsBox.innerHTML = "";
-    const plan = webSlugPlan(A.web_pages);
-    for (let i = from; i < to; i++){
-      // Данные живут в A.web_pages, окно — только вид: при удалении строки номер окна
-      // сдвигаем, а номер в списке берём по объекту, чтобы ✕ не удалил чужую строку.
-      const row = A.web_pages[i];
+    const plan = webPlanOf();
+    for (let pos = from; pos < to; pos++){
+      // Данные живут в A.web_pages, окно — только вид: номер строки в списке берём
+      // из вида, а не из позиции окна, чтобы ✕ и слайды не съехали относительно данных.
+      const {row, i} = view[pos];
       webRowsBox.append(webRow(row, i, {
-        changed: () => { webEdited = true; setDirty("form", t("dirty.form"), true); },
+        changed: () => { webEdited = true; webPlan = null; setDirty("form", t("dirty.form"), true); },
         drop: () => { const at = Math.max(0, A.web_pages.indexOf(row));
-                      webEdited = true; A.web_pages.splice(at, 1);
+                      webEdited = true; A.web_pages.splice(at, 1); webPlan = null;
                       webFrom = Math.min(webFrom, at); drawWeb();
                       setDirty("form", t("dirty.form"), true); },
         collision: plan[i] ? plan[i].collision : false,
         notes: webNotes,
       }));
     }
-    webCountBox.textContent = n > WEB_WINDOW ? t("proj.web_shown", {shown: to - from, n}) : "";
+    webCountBox.textContent = webFilter.trim()
+      ? (n ? t("proj.web_found", {found: n, n: A.web_pages.length, shown: to - from})
+           : t("proj.web_none_found", {n: A.web_pages.length}))
+      : (n > WEB_WINDOW ? t("proj.web_shown", {shown: to - from, n}) : "");
     if (n > WEB_WINDOW)
       webBox.append(el("div", {class: "row", style: "margin-top:6px;align-items:center"},
         el("button", {class: "btn sm", disabled: from <= 0 ? "" : null,
@@ -8700,6 +8750,7 @@ async function renderProject(){
           t("proj.web_next")),
         el("span", {class: "muted", style: "font-size:12px;margin-left:10px"}, t("proj.web_jump")),
         webJump));
+    webBox.append(el("div", {class: "row", style: "align-items:center;margin-top:4px"}, webSearch));
     webBox.append(el("div", {style: "max-height:560px;overflow-y:auto;margin-top:4px"}, webRowsBox),
                   webCountBox);
     if (A.web_pages.length || !webCfg.legacy)
@@ -8709,15 +8760,21 @@ async function renderProject(){
         unsupported: !!webCmd && !supportsProxy,
       }));
     webBox.append(el("button",{class:"btn sm",style:"margin-top:4px",
-      onclick:()=>{webEdited = true; A.web_pages.push(webNewPage()); webFrom = A.web_pages.length;
+      onclick:()=>{webEdited = true; A.web_pages.push(webNewPage()); webPlan = null;
+                   webFrom = A.web_pages.length;
                    drawWeb(); setDirty("form", t("dirty.form"), true);}},
       t("proj.add_web")));
   };
   webJump.addEventListener("change", () => {
-    const n = A.web_pages.length;
+    const n = webView().length;
     const want = webInt(webJump.value, 1);
     if (!Number.isInteger(want) || want < 1 || want > n){ webJump.value = webFrom + 1; return; }
     webFrom = Math.min(n - 1, want - 1);
+    drawWeb();
+  });
+  webSearch.addEventListener("input", () => {
+    webFilter = webSearch.value;
+    webFrom = 0;                       // окно всегда с начала найденного
     drawWeb();
   });
   drawWeb();
@@ -8726,15 +8783,22 @@ async function renderProject(){
   const pathBox = el("div", {});
   const drawPaths = () => { rootNotes.forEach(n => n.fill()); webNotes.forEach(n => n.fill()); pathBoxFill(pathBox); };
   let pathSeq = 0;              // номер запроса: ответ записи свежее запроса, ушедшего раньше него
+  // Ответ обязан назвать тот же физический проект, что и кадр. Строка проекта из
+  // ответа, а не локальная: симлинк или перезапись пути между запросами делает
+  // совпадение по имени ложным (RFC 0020 AC-1, ревью 0cf002fe B05).
+  const snapProject = d => !!(d && d.snapshot && snap && d.snapshot.project === snap.project);
   const showPaths = d => {
     if (gen !== PROJECT_GEN) return;      // ответ записи пришёл после смены проекта: находки прежнего проекта не показываем
+    if (!snapProject(d)) return;          // ответ чужого проекта: находки в эту форму не применяются
+    snap = d.snapshot;                    // запись поменяла конфиг: снимок кадра теперь новый
     pathSeq++; pathsSet(d); drawPaths();
   };
   const mine = ++pathSeq;
   api("/api/paths?project=" + encodeURIComponent(asked), {quiet:true}).then(d => {
-    // ответ позднее ухода со страницы, смены проекта или более свежего ответа записи не рисуется
-    if (d && Array.isArray(d.findings) && pathBox.isConnected && gen === PROJECT_GEN
-        && S.project && S.project.path === asked && mine === pathSeq) {
+    // Ответ рисуется только своему кадру и своему снимку: уход со страницы, смена
+    // проекта, более свежий ответ записи или другая редакция конфига — отказ.
+    if (pathsAnswerOk(d, {gen, cur: PROJECT_GEN, asked, project: S.project, seq: pathSeq,
+                          mine, snap, connected: pathBox.isConnected})) {
       pathsSet(d); drawPaths();
     }
   }).catch(() => {});
