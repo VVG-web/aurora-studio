@@ -198,3 +198,30 @@ def test_web_disk_verify_admission_bounds_both_copies(tmp: Path):
     # Копия без доказуемой границы (run-квота диска снята) — допуска нет.
     refused, _ = W.verify_disk_admission({"run": {"max_disk_mb": 0}}, tmp)
     assert "disk-space-unverified" in refused, refused
+
+
+@test
+def test_web_test_parts_all_registered(_t):
+    """Каждый `tests/cases/part_NN.py` стоит в списке `run_tests.py` (RFC 0020, слияние).
+
+    Реестр импорта в `run_tests.py` — одна длинная строка, а проверки на то, что каждый
+    файл каталога в нём назван, нигде не было. Слияние ветки, где каждая сторона добавила
+    свой `part_NN`, молча теряет проверки той стороны, чей список оказался «основой»:
+    файл лежит на месте, не импортируется и не краснеет. Проверка сравнивает файлы на
+    диске со списком и падает на любом расхождении в обе стороны.
+    """
+    import re
+
+    root = Path(__file__).resolve().parents[2]
+    runner = root / "tests" / "run_tests.py"
+    listed = []
+    for line in runner.read_text(encoding="utf-8").splitlines():
+        if line.startswith("for _part in ["):
+            listed = re.findall(r"'(part_\w+)'", line)
+    assert listed, "список импорта проверок не найден в run_tests.py"
+    on_disk = sorted(p.stem for p in (root / "tests" / "cases").glob("part_*.py"))
+    assert len(listed) == len(set(listed)), f"дубли в списке: {listed}"
+    missing = sorted(set(on_disk) - set(listed))
+    ghost = sorted(set(listed) - set(on_disk))
+    assert not missing, f"файлы есть, в списке их нет (проверки не выполняются): {missing}"
+    assert not ghost, f"в списке названо то, чего нет на диске: {ghost}"
