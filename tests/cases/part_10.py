@@ -936,6 +936,10 @@ def test_a_mirrored_page_is_not_rewritten_back_and_forth(tmp: Path):
                                               "PAUSE", "ALLOW_PRIVATE")}
     real_asset = W.TreeRun._asset
     W.config_text = lambda: f"web:\n  allow_private: [127.0.0.1]\n  pages:\n    - url: {url}\n      trusted: true\n"
+    # Приватный staging живёт в `.aurora/state` относительно проекта, а зеркало — в `tmp`.
+    # Без chdir на Windows они оказываются на разных томах (репозиторий D:, temp C:).
+    cwd = os.getcwd()
+    os.chdir(tmp)
     W._fetch_page = lambda u, token="", known=None, meta=None, **kw: ("<html></html>", "")
     W._get = lambda u, token="", timeout=0, headers=None, meta=None, **kw: (b"", "", "HTTP 404")
     W.to_markdown = lambda html, u: ("Документы", state["body"], [], [(asset, "Приказ")])
@@ -980,6 +984,7 @@ def test_a_mirrored_page_is_not_rewritten_back_and_forth(tmp: Path):
         assert "Новый текст." in pages[0].read_text(encoding="utf-8"), \
             "правка страницы потеряна из-за недоступных вложений"
     finally:
+        os.chdir(cwd)
         for k, v in saved_attrs.items():
             setattr(W, k, v)
         W.TreeRun._asset = real_asset
