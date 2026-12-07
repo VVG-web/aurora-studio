@@ -7132,6 +7132,26 @@ def _rollback_begin(out: str, r: dict, index=None) -> int:
 
 
 def _rss_kb() -> int:
+    if os.name == "nt":
+        import ctypes as C  # noqa: PLC0415
+
+        class Counters(C.Structure):
+            _fields_ = [("cb", C.c_uint32), ("faults", C.c_uint32),
+                        ("peak", C.c_size_t), ("current", C.c_size_t),
+                        ("peak_paged", C.c_size_t), ("paged", C.c_size_t),
+                        ("peak_nonpaged", C.c_size_t), ("nonpaged", C.c_size_t),
+                        ("pagefile", C.c_size_t), ("peak_pagefile", C.c_size_t)]
+
+        kernel, psapi = C.WinDLL("kernel32"), C.WinDLL("psapi")
+        kernel.GetCurrentProcess.restype = C.c_void_p
+        psapi.GetProcessMemoryInfo.argtypes = [C.c_void_p, C.POINTER(Counters), C.c_uint32]
+        psapi.GetProcessMemoryInfo.restype = C.c_int
+        counters = Counters()
+        counters.cb = C.sizeof(Counters)
+        if psapi.GetProcessMemoryInfo(kernel.GetCurrentProcess(), C.byref(counters),
+                                      C.sizeof(Counters)):
+            return int(counters.peak) // 1024
+        return 0
     # На Linux `ru_maxrss` наследуется от родителя через fork+exec: тестовый
     # раннер с полным suite держит сотни мегабайт, и дочерний `web_export.py`
     # показывал его пик вместо своего. `VmHWM` живёт в новом mm после exec и

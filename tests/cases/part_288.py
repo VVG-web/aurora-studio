@@ -1989,9 +1989,15 @@ class _WinDLL:
         return 1
 
     def _NtSetInformationFile(self, fd, _io, data, size, kind):
-        assert kind == 11
         parent, old, _ = self.handles[fd]
         flags, root, name = self._destination(data, size)
+        if kind == 65:
+            self.log('rename', fd, root, name, flags)
+            if self.fail == 'rename':
+                return -5
+            os.replace(old, name, src_dir_fd=parent, dst_dir_fd=root)
+            return 0
+        assert kind == 11
         self.log('hardlink', fd, root, name, flags)
         os.link(old, name, src_dir_fd=parent, dst_dir_fd=root, follow_symlinks=False)
         return 0

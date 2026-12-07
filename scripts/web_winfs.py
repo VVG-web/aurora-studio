@@ -337,16 +337,13 @@ class WinFS:
         return data
 
     def rename(self, handle, parent, name):
+        # SetFileInformationByHandle(FileRenameInfoEx) с RootDirectory на Windows
+        # Server 2025 отвергает относительное имя (ERROR_INVALID_PARAMETER), хотя
+        # тот же буфер через NtSetInformationFile работает. Держим относительный
+        # handle-relative rename, а не подменяем его полным путём.
         data = self._name_info(parent, name, 3)  # REPLACE_IF_EXISTS | POSIX_SEMANTICS
-        try:
-            self._ok('FileRenameInfoEx', self._set(handle, FILE_RENAME_INFO_EX, data, len(data)))
-        except WinFSError:
-            if self._last_error() != 87:  # ERROR_INVALID_PARAMETER
-                raise
-            # Не все тома/сборки принимают POSIX-флаг вместе с RootDirectory.
-            # Без него замена атомарна, пока цель не открыта кем-то ещё.
-            data = self._name_info(parent, name, 1)  # REPLACE_IF_EXISTS
-            self._ok('FileRenameInfoEx', self._set(handle, FILE_RENAME_INFO_EX, data, len(data)))
+        ios = _IOStatus()
+        self._status('FileRenameInfoEx', self._nt_set(handle, C.byref(ios), data, len(data), 65))
 
     def link(self, handle, parent, name):
         data = self._name_info(parent, name, 0)
