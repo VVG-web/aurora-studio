@@ -3499,22 +3499,45 @@ def _disk_page_body(text: str):
     return body.removesuffix("\n")
 
 
-def load_manifest(root: str, page_dir: str) -> dict:
+def _read_manifest(root: str, page_dir: str) -> tuple:
+    """Прочитать manifest страницы один раз: `(данные, причина_отказа)`.
+
+    Форма проверки одна на всех: `load_manifest` берёт данные, `manifest_error` —
+    причину. Различимые исходы: нет файла (не ошибка, пустой результат), не читается,
+    битый JSON, неподходящая форма.
+    """
     rel = f"{page_dir}/{ASSET_DIR}/manifest.json" if page_dir else f"{ASSET_DIR}/manifest.json"
+    empty = {"version": 2, "shared": False, "assets": {}}
     full = real_inside(root, rel)
     if not full or not os.path.isfile(full):
-        return {"version": 2, "shared": False, "assets": {}}
+        return empty, ""
     try:
         with open(full, encoding="utf-8") as f:
             data = json.load(f)
-        if (not isinstance(data, dict) or not isinstance(data.get("assets"), dict)
-                or any(not isinstance(entry, dict) for entry in data["assets"].values())):
-            return {"version": 2, "shared": False, "assets": {}}
-        data.setdefault("version", 2)
-        data.setdefault("shared", False)
-        return data
-    except (OSError, ValueError):
-        return {"version": 2, "shared": False, "assets": {}}
+    except OSError as exc:
+        return empty, f"{rel}: не читается ({exc.strerror or exc})"
+    except ValueError as exc:
+        return empty, f"{rel}: битый JSON ({exc})"
+    if (not isinstance(data, dict) or not isinstance(data.get("assets"), dict)
+            or any(not isinstance(entry, dict) for entry in data["assets"].values())):
+        return empty, f"{rel}: неподходящая форма (нет словаря assets)"
+    data.setdefault("version", 2)
+    data.setdefault("shared", False)
+    return data, ""
+
+
+def manifest_error(root: str, page_dir: str) -> str:
+    """Причина, по которой manifest страницы нельзя прочитать; пустая строка — читается.
+
+    `load_manifest` при любой неполадке возвращает тот же пустой результат, что у
+    страницы без вложений: для обхода это безопасно, но диагностика не имеет права
+    выдавать «пусто» там, где файл испорчен.
+    """
+    return _read_manifest(root, page_dir)[1]
+
+
+def load_manifest(root: str, page_dir: str) -> dict:
+    return _read_manifest(root, page_dir)[0]
 
 
 def save_manifest(root: str, page_dir: str, manifest: dict) -> bool:
@@ -8136,19 +8159,41 @@ def _rollback_layout(a) -> int:
 
 
 def diagnose_tree(a) -> int:
-    """Read-only дерево: страницы, вложения, сироты; без summary/limit."""
+    """Read-only дерево: страницы, вложения, сироты; без summary/limit.
+
+    Обход потоковый: запись страницы читается и печатается по одной, а не вся
+    деревом в словаре и `sorted(tree.items())` — на 100k страниц это держало
+    бы в памяти все записи разом. Для сверки сирот остаётся множество путей
+    (`known`), а не словарь записей: строка пути дешевле полной записи.
+
+    Испорченный manifest не сворачивается в «пусто»: он называется явно и
+    влияет на код возврата, иначе диагностика выглядит успешной там, где
+    данные зеркала повреждены.
+    """
     blocked = web_recovery_path(a.out)
     if blocked:
         print(f"web_export: {WEB_RECOVERY_REQUIRED}: {blocked}")
         return 2
     mirror = SiteMirror(a.out)
-    tree = mirror.load_tree()
     print(f"# Дерево {a.out}\n")
-    for pid, rec in sorted(tree.items(), key=lambda kv: kv[1].get("rel", "")):
-        print(f"{rec.get('rel')}  id={pid[:16]}…  status={rec.get('status')}  "
+    known: set = set()
+    damaged: list = []
+    for page_dir in mirror.page_dirs():
+        rec = mirror.page_record(page_dir)
+        if rec is None:
+            continue
+        rel = rec.get("rel", "")
+        known.add(rel)
+        pid = rec.get("id", "")
+        print(f"{rel}  id={pid[:16]}…  status={rec.get('status')}  "
               f"parent={rec.get('parent') or '-'}  trusted={rec.get('trusted')}")
         d = rec.get("dir", "")
         if rec.get("status") == "incomplete":
+            continue
+        why = manifest_error(a.out, d)
+        if why:
+            damaged.append(why)
+            print(f"   ⚠ manifest: {why}")
             continue
         man = load_manifest(a.out, d)
         for name, ent in sorted(man.get("assets", {}).items()):
@@ -8158,9 +8203,11 @@ def diagnose_tree(a) -> int:
             for f in sorted(os.listdir(files_dir)):
                 if f != "manifest.json" and f not in man.get("assets", {}):
                     print(f"   ⚠ неучтённый {ASSET_DIR}/{f}")
-    known = {r.get("rel", "") for r in tree.values()}
     for rel in mirror.extra_files(known):
         print(f"⚠ лишний: {rel}")
+    if damaged:
+        print(f"\nweb_export: повреждённых manifest'ов: {len(damaged)} — дерево показано не полностью")
+        return 2
     return 0
 
 def main() -> int:

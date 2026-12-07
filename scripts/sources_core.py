@@ -1041,45 +1041,59 @@ class SiteMirror(Mirror):
                 out.append("" if rel == "." else rel)
         return sorted(out)
 
-    def load_tree(self) -> dict:
-        """{id: запись страницы} из шапок `index.md`. Повреждённая шапка — запись без id.
+    def page_record(self, page_dir):
+        """Запись одной страницы из шапки `index.md`; `None`, если файл вне зеркала.
+
+        Одна запись, а не всё дерево: потоковому обходу (`diagnose_tree`) незачем
+        держать в памяти записи всех страниц сразу. `load_tree` собирает из них
+        словарь, поэтому форма записи здесь одна, а не две параллельных копии.
+        Повреждённая шапка — запись без id.
 
         Чужой файл вне зеркала и ссылку наружу не читаем: граница — `real_inside`.
         `status: incomplete` остаётся в дереве: журнал и merge её видят, база — нет
         (проверку статуса делают `build_plan`/`kb_trust`/`sync_audit`).
         """
         from aurora_common import file_head, head_scalar, head_trust, real_inside, web_page_blocked
+        full = real_inside(self.out, (page_dir + "/index.md") if page_dir else "index.md")
+        if not full:
+            return None
+        blocked = web_page_blocked(full)
+        head, state = (None, "blocked") if blocked else file_head(full)
+        if not blocked and web_page_blocked(full):
+            head, state, blocked = None, "blocked", True
+        head = head or ""
+        pid = head_scalar(head, "id") or ""
+        url = (head_scalar(head, "url") or "").split(" ")[0]
+        return {
+            "id": pid,
+            "rel": (page_dir + "/index.md") if page_dir else "index.md",
+            "dir": page_dir,
+            "url": url,
+            "query": (head_scalar(head, "query_sha256") or
+                      head_scalar(head, "requested_query_sha256") or
+                      head_scalar(head, "seed_query_sha256") or ""),
+            "trusted": not blocked and state == "ok" and head_trust(head) is True,
+            "depth": (head_scalar(head, "depth") or ""),
+            "parent": head_scalar(head, "parent_id") or "",
+            "status": ("incomplete" if blocked else head_scalar(head, "status"))
+            or ("complete" if state == "ok" else "incomplete"),
+            "title": head_scalar(head, "title") or "",
+            "seed": (head_scalar(head, "seed") or "").split(" ")[0],
+            "source_kind": head_scalar(head, "source_kind") or "",
+        }
+
+    def load_tree(self) -> dict:
+        """{id: запись страницы} из шапок `index.md`.
+
+        Собирается по одной записи на страницу (`page_record`). Вызывающему, кому
+        нужен обход без словаря всех страниц, дешевле идти по `page_dirs()`.
+        """
         tree = {}
-        for rel in self.page_dirs():
-            page_dir = rel
-            full = real_inside(self.out, (page_dir + "/index.md") if page_dir else "index.md")
-            if not full:
+        for page_dir in self.page_dirs():
+            rec = self.page_record(page_dir)
+            if rec is None:
                 continue
-            blocked = web_page_blocked(full)
-            head, state = (None, "blocked") if blocked else file_head(full)
-            if not blocked and web_page_blocked(full):
-                head, state, blocked = None, "blocked", True
-            head = head or ""
-            pid = head_scalar(head, "id") or ""
-            url = (head_scalar(head, "url") or "").split(" ")[0]
-            rec = {
-                "id": pid,
-                "rel": (page_dir + "/index.md") if page_dir else "index.md",
-                "dir": page_dir,
-                "url": url,
-                "query": (head_scalar(head, "query_sha256") or
-                          head_scalar(head, "requested_query_sha256") or
-                          head_scalar(head, "seed_query_sha256") or ""),
-                "trusted": not blocked and state == "ok" and head_trust(head) is True,
-                "depth": (head_scalar(head, "depth") or ""),
-                "parent": head_scalar(head, "parent_id") or "",
-                "status": ("incomplete" if blocked else head_scalar(head, "status"))
-                or ("complete" if state == "ok" else "incomplete"),
-                "title": head_scalar(head, "title") or "",
-                "seed": (head_scalar(head, "seed") or "").split(" ")[0],
-                "source_kind": head_scalar(head, "source_kind") or "",
-            }
-            tree[pid or f"path:{rec['rel']}"] = rec
+            tree[rec["id"] or f"path:{rec['rel']}"] = rec
         self._tree = tree
         return tree
 

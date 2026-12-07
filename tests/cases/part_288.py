@@ -7007,6 +7007,77 @@ def test_web_site_contracts(tmp: Path):
 
 
 @test
+def test_web_diagnose_tree_refuses_broken_manifest(tmp: Path):
+    """AC-5: битый manifest не сворачивается в «пусто», а обход не материализует дерево.
+
+    До правки `diagnose_tree` звал `load_manifest`, который при битом JSON возвращает
+    тот же пустой результат, что у страницы без вложений: диагностика печатала
+    «вложений нет» и выходила с RC0. Здесь тот же зонд обязан дать RC2 и назвать файл.
+    Второе требование — потоковость: обход обязан читать страницы по одной, иначе на
+    100k страниц он держит в памяти все записи разом.
+    """
+    W = _w()
+    out = tmp / "site"
+    out.mkdir(parents=True)
+
+    def page(rel: str, ident: str) -> None:
+        p = out / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"---\nid: {ident}\nsource_kind: web\nstatus: complete\n---\n\n# {ident}\n",
+                     encoding="utf-8")
+
+    page("good/index.md", "G1")
+    page("bad/index.md", "B1")
+    page("shape/index.md", "S1")
+    for folder in ("good", "bad", "shape"):
+        (out / folder / "_files").mkdir(parents=True, exist_ok=True)
+    (out / "good" / "_files" / "manifest.json").write_text(json.dumps(
+        {"version": 2, "shared": False,
+         "assets": {"ok.pdf": {"sha256": "0", "url": "https://site.example/ok.pdf",
+                               "stored": "copy"}}}), encoding="utf-8")
+    (out / "bad" / "_files" / "manifest.json").write_text("{broken", encoding="utf-8")
+    # Подходящая форма снаружи, но значения не словари: это тоже испорченный manifest.
+    (out / "shape" / "_files" / "manifest.json").write_text(
+        json.dumps({"version": 2, "assets": {"x": "не-словарь"}}), encoding="utf-8")
+
+    # Потоковость проверяется структурно, а не по RSS: если обход вернётся к
+    # `load_tree`, счётчик вырастет и тест упадёт до правки.
+    from sources_core import SiteMirror
+    materialized = []
+    real_load_tree = SiteMirror.load_tree
+
+    def spy_load_tree(self):
+        materialized.append(True)
+        return real_load_tree(self)
+
+    SiteMirror.load_tree = spy_load_tree
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    finally:
+        SiteMirror.load_tree = real_load_tree
+    text = buf.getvalue()
+
+    assert rc == 2, f"битый manifest скрыт, RC={rc}\n{text}"
+    assert "bad/_files/manifest.json" in text, f"битый manifest не назван:\n{text}"
+    assert "shape/_files/manifest.json" in text, f"manifest неподходящей формы не назван:\n{text}"
+    assert "повреждённых manifest'ов: 2" in text, text
+    assert "ok.pdf" in text, f"исправная страница не показана:\n{text}"
+    assert not materialized, "диагностика материализовала всё дерево через load_tree"
+
+    # Исправное зеркало остаётся RC0: отказ обязан быть именно на повреждении.
+    (out / "bad" / "_files" / "manifest.json").write_text(
+        json.dumps({"version": 2, "shared": False, "assets": {}}), encoding="utf-8")
+    (out / "shape" / "_files" / "manifest.json").write_text(
+        json.dumps({"version": 2, "assets": {}}), encoding="utf-8")
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        rc_ok = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    assert rc_ok == 0, f"исправное зеркало отвергнуто: RC={rc_ok}\n{buf2.getvalue()}"
+
+
+@test
 def test_web_trust_and_redaction(tmp: Path):
     """AC-14: доверие по конечному адресу, а секрет query не попадает ни в один выход.
 
