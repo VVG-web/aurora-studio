@@ -23,10 +23,11 @@ KIT = Path(__file__).resolve().parents[1]
 # symlink-предка, и весь web-набор падал в CI на системном псевдониме, а не на
 # проверяемом поведении. Тесты работают на физическом корне; TMPDIR наследуют и
 # дочерние процессы.
-_TEMP_ROOT = os.path.realpath(tempfile.gettempdir())
-if _TEMP_ROOT != tempfile.gettempdir():
-    tempfile.tempdir = _TEMP_ROOT
-    os.environ["TMPDIR"] = _TEMP_ROOT
+if sys.platform == "darwin":
+    _TEMP_ROOT = os.path.realpath(tempfile.gettempdir())
+    if _TEMP_ROOT != tempfile.gettempdir():
+        tempfile.tempdir = _TEMP_ROOT
+        os.environ["TMPDIR"] = _TEMP_ROOT
 # Кухня разработки — `Development/` кита, вне git. Проверки, которым она нужна, на чистой
 # копии кита (в том числе в проверке GitHub) сверяют только то, что едет в git.
 KITCHEN = KIT / "Development" / "QA"
