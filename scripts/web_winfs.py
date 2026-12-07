@@ -15,6 +15,7 @@ from functools import lru_cache
 U32, I32, HANDLE = C.c_uint32, C.c_int32, C.c_void_p
 DELETE, READ_CONTROL, SYNCHRONIZE = 0x10000, 0x20000, 0x100000
 READ_ATTRIBUTES, DIRECTORY_LIST, TRAVERSE = 0x80, 1, 0x20
+FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD = 0x2, 0x4, 0x40
 FILE_GENERIC_READ, FILE_GENERIC_WRITE = 0x120089, 0x120116
 SHARE_READ_WRITE, SHARE_ALL = 3, 7
 FILE_OPEN, FILE_CREATE = 1, 2
@@ -179,6 +180,8 @@ class WinFS:
         # DELETE на самом каталоге. DELETE на текущем каталоге Windows отвергает
         # sharing violation: его handle держит процесс и не отдаёт удаление.
         access = READ_ATTRIBUTES | SYNCHRONIZE | DIRECTORY_LIST | TRAVERSE
+        if mutate:
+            access |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD
         if private:
             access |= READ_CONTROL
         # Absolute names are used only to obtain a handle, never to mutate.
