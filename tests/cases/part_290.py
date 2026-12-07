@@ -222,19 +222,31 @@ def test_web_report_read_failed_refuses_before_network(tmp: Path):
 
 @test
 def test_web_report_row_unrepresentable_refuses_before_publication(tmp: Path):
-    """Буквальный U+007C в адресе сдвигает столбцы: `report-row-unrepresentable` / RC2.
+    """Компактный образ с буквальным U+007C непредставим: `report-row-unrepresentable` / RC2.
 
     Отказ берётся из резерва единицы работы: адрес известен до сети и до стадии, поэтому
     недопущенная страница не скачивается и не публикуется, а `%7C` остаётся представимым.
+
+    Граница режима задана RFC 0020 §4.2 и ADR-073 п. 3: непредставимой строка признаётся
+    для компактного режима, а «поведение обычного режима не переписывается». Отказ в
+    обычном Apply был бы новым ограничением сверх утверждённого контракта: зеркало с
+    таким адресом синхронизировалось и раньше. Поэтому обычный прогон обязан пройти.
     """
     cfg = _cfg(1, 2)
-    for argv in (("--apply",), ("--apply", "--compact-report")):
-        seen: list = []
-        routes = _AskedRoutes({SEED: _page_links("/a|b"), SEED + "a|b": _page_links()}, seen)
-        rc, out, text = _run(tmp / argv[-1], cfg, routes, argv=argv)
-        assert rc == 2 and "report-row-unrepresentable" in text, (argv, text)
-        assert SEED + "a|b" not in seen, f"недопущенная страница ушла в сеть: {seen}"
-        assert not (out / "update_log.md").exists(), "журнал записан вопреки отказу"
+    seen: list = []
+    routes = _AskedRoutes({SEED: _page_links("/a|b"), SEED + "a|b": _page_links()}, seen)
+    rc, out, text = _run(tmp / "compact", cfg, routes, argv=("--apply", "--compact-report"))
+    assert rc == 2 and "report-row-unrepresentable" in text, text
+    assert SEED + "a|b" not in seen, f"недопущенная страница ушла в сеть: {seen}"
+    assert not (out / "update_log.md").exists(), "журнал записан вопреки отказу"
+
+    # Обычный режим: то же зеркало выгружается, отдельного отказа нет (RFC §4.2).
+    seen_plain: list = []
+    plain = _AskedRoutes({SEED: _page_links("/a|b"), SEED + "a|b": _page_links()}, seen_plain)
+    rc, out, text = _run(tmp / "plain", cfg, plain, argv=("--apply",))
+    assert rc == 0, text
+    assert "report-row-unrepresentable" not in text, text
+    assert len(_data_rows(_journal(out))) == 2, _journal(out)
 
     # Контроль представимости: `%7C` в URL сохраняет прежнее значение.
     rc, out, text = _run(tmp / "pct", cfg, {SEED: _page_links("/a%7Cb"),
@@ -268,6 +280,48 @@ def test_web_report_budget_stops_run_and_forbids_prune(tmp: Path):
     assert "report-too-large" not in text, text
     assert "цикл seed завершён" not in text, text
     assert (out / "update_log.md").is_file(), "остановка не отказ: журнал обязан остаться"
+
+
+@test
+def test_web_report_reserve_is_delta_of_existing_row(tmp: Path):
+    """Резерв уже принятой страницы — дельта её ID, а не соседняя строка.
+
+    Повтор допускаемого G-20 резервировал адрес, чья строка уже в допуске. Резерв
+    был заведён по собственному ключу `reserve:<URL>`, не совпадающему с идентичностью
+    принятой строки, поэтому строка не замещалась, а добавлялась: 100 001 строка при
+    полном принятом исходнике и `report-too-large` до первой страницы. Проверка требует,
+    чтобы повторный резерв не увеличивал число строк, а `release` не снимал принятую.
+    """
+    W = _w()
+    mirror = W.SiteMirror(str(tmp / "нет"))
+    url = "https://site.example/p000"
+    rec = {"id": W.page_id(url), "url": url, "query": "-", "trusted": False,
+           "depth": 1, "parent": "-", "rel": "p000/index.md", "status": "new"}
+    budget = W.ReportBudget(mirror)
+
+    # Ключ резерва обязан совпадать с идентичностью строки: иначе дельти не выходит.
+    assert budget.reserve_key(url) == budget.row_key(rec), \
+        "резерв заведён не по идентичности строки журнала"
+
+    assert budget.add(rec) == "", budget.report()
+    rows_after_add = len(budget.rows)
+    assert budget.reserve(url=url) == "", budget.report()
+    assert len(budget.rows) == rows_after_add, \
+        f"резерв добавил строку сверх принятой: {len(budget.rows)} против {rows_after_add}"
+
+    # Принятая строка не должна исчезнуть при закрытии резерва: она вошла в журнал.
+    budget.release(url)
+    assert len(budget.rows) == rows_after_add, \
+        "release снял принятую строку журнала"
+    assert budget.row_key(rec) in budget.rows, "принятая строка потеряна"
+
+    # Незакрытый резерв (страница не дошла до `add`) снимается и `release`, и `clear`.
+    other = "https://site.example/p001"
+    assert budget.reserve(url=other) == ""
+    assert len(budget.rows) == rows_after_add + 1
+    budget.clear_reserves()
+    assert len(budget.rows) == rows_after_add, "clear_reserves не снял незакрытый резерв"
+    assert budget.row_key(rec) in budget.rows
 
 
 @test
