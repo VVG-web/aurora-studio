@@ -12,6 +12,7 @@ AC-3/AC-5): единственный вход полного прохода — 
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import importlib
 import json
 import os
@@ -60,6 +61,19 @@ def _count_web(root: Path) -> int:
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         n += len([f for f in filenames if not f.startswith(".")])
     return n
+
+
+def _tree_state(root: Path) -> dict:
+    """Снимок всего дерева: тип, размер и mtime каждой записи. Любая запись его меняет."""
+    state = {}
+    for p in sorted(root.rglob("*")):
+        st = p.lstat()
+        state[str(p.relative_to(root))] = ("d" if p.is_dir() else "f", st.st_size, st.st_mtime_ns)
+    return state
+
+
+def _digest(state: dict) -> str:
+    return hashlib.sha256(repr(sorted(state.items())).encode("utf-8")).hexdigest()[:16]
 
 
 def _cli(root: Path, *args, panel: bool = False) -> subprocess.CompletedProcess:
@@ -112,6 +126,87 @@ def test_full_site_lifts_the_interactive_ceilings_only_for_the_web_tree(tmp: Pat
 
 
 @test
+def test_full_site_keeps_the_common_ceiling_for_everything_outside_the_web_tree(tmp: Path):
+    """Срок обхода снят только у web-дерева: вне него потолок остался и назван, а не промолчан."""
+    pb = _pb()
+    root = _web_project(tmp, pages=6, extra_files=2)
+    kb = root / "AuroraKnowledgeDB"
+    for i in range(6):
+        (kb / f"note-{i}.md").write_text("x", encoding="utf-8")
+    web_files = _count_web(root)
+    kb_files = sum(1 for p in kb.rglob("*") if p.is_file())
+    assert web_files > 0 and kb_files > 0, "фикстура обязана дать web и не-web папки"
+
+    saved = pb.SCAN_SECONDS
+    pb.SCAN_SECONDS = 0.0      # срок истёк до первого файла: за пределами web не проверено ничего
+    try:
+        limited = pb.assess(str(root), current="macos")
+        assert limited.partial and limited.files == 0 and not limited.full_site_admitted, limited
+
+        full = pb.assess(str(root), current="macos", full_site=True)
+        assert full.full_site_admitted, full
+        assert full.files == web_files, (full.files, web_files)   # web-дерево обойдено целиком
+        assert full.partial is True and full.walk_completed is False, full
+        assert full.incomplete and "knowledge_db" in " ".join(full.incomplete), full.incomplete
+        assert full.api()["full_site_complete"] is False
+        assert "Не обойдено" in pb.render(full), "неполнота названа в терминальном выводе"
+    finally:
+        pb.SCAN_SECONDS = saved
+
+
+@test
+def test_full_site_refuses_a_web_source_that_cannot_be_walked(tmp: Path):
+    """Источник web вне проекта, отсутствующий или не папка: отказ, а не `walk_completed` при нуле файлов."""
+    for i, bad in enumerate((".", "..", "Sources/Nowhere", "aurora.config.yaml", "../outside")):
+        case = tmp / f"bad{i}"
+        case.mkdir(parents=True)
+        root = _web_project(case)
+        cfg = root / "aurora.config.yaml"
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("path: Sources/Web",
+                                                               f"path: {bad}"), encoding="utf-8")
+        cp = _cli(root, "--full-site", "--json")
+        data = json.loads(cp.stdout)
+        assert data["full_site_admitted"] is True, (bad, data)
+        assert data["walk_completed"] is False, (bad, data)
+        assert data["partial"] is True, (bad, data)
+        assert data["incomplete"], (bad, data)
+        assert cp.returncode == 2, (bad, cp.stdout + cp.stderr)
+        assert "Не обойдено" in _cli(root, "--full-site").stdout, bad
+
+
+@test
+def test_full_site_refuses_a_config_without_a_web_tree(tmp: Path):
+    """Web-дерева в конфиге нет: подтверждать завершённость нечем — это отказ, а не успех."""
+    root = make_project(tmp)
+    cp = _cli(root, "--full-site", "--json")
+    data = json.loads(cp.stdout)
+    assert cp.returncode == 2, cp.stdout + cp.stderr
+    assert data["full_site_admitted"] is True and data["walk_completed"] is False, data
+    assert data["incomplete"] and data["partial"] is True, data
+
+
+@test
+def test_full_site_refuses_a_resource_that_raised(tmp: Path):
+    """Строка конфига дала ошибку: в полном проходе это незавершённый обход, а не «находок нет»."""
+    pb = _pb()
+    root = _web_project(tmp)
+    real = pb._check_folder
+
+    def boom(*a, **kw):
+        raise OSError("диск не читается")
+
+    pb._check_folder = boom
+    try:
+        rep = pb.assess(str(root), current="macos", full_site=True)
+        assert rep.full_site_admitted and not rep.walk_completed, rep
+        assert rep.partial and rep.incomplete, rep.incomplete
+        assert rep.api()["full_site_complete"] is False
+    finally:
+        pb._check_folder = real
+    assert pb.assess(str(root), current="macos", full_site=True).walk_completed, "шов восстановлен"
+
+
+@test
 def test_full_site_refuses_busy_and_recovery_instead_of_a_clean_result(tmp: Path):
     """Идущий прогон web-зеркала и незавершённая публикация: отказ, а не успешный полный обход."""
     root = _web_project(tmp)
@@ -127,6 +222,7 @@ def test_full_site_refuses_busy_and_recovery_instead_of_a_clean_result(tmp: Path
     assert data["full_site_admitted"] is True and data["walk_completed"] is False, data
     assert data["refused"].startswith("busy") and data["partial"] is True, data
     assert data["files"] == 0 and data["findings"] == [], "обход не выполнялся: ничего не проверено"
+    assert data["incomplete"], data
     assert "не выполнен" in _cli(root, "--full-site").stdout
     lock.unlink()
 
@@ -149,7 +245,7 @@ def test_full_site_refuses_an_unreadable_config_and_an_incomplete_walk(tmp: Path
         data = json.loads(cp.stdout)
         assert cp.returncode == 2, cp.stdout + cp.stderr
         assert data["unreadable"] is True and data["walk_completed"] is False, data
-        assert data["refused"] and data["findings"] == [], data
+        assert data["refused"] and data["findings"] == [] and data["incomplete"], data
     finally:
         cfg.chmod(0o644)
 
@@ -207,15 +303,60 @@ def test_the_docs_name_the_local_entry_and_its_refusals(_t):
 
 
 @test
-def test_full_site_stays_read_only_and_keeps_the_old_cli_and_json(tmp: Path):
-    """Полный проход ничего не пишет: состояние и блокировки не трогает, прежний вывод сохранён."""
+def test_full_site_stays_read_only(tmp: Path):
+    """Прямое доказательство для нового входа: `--full-site` не создаёт, не меняет и не удаляет ничего."""
+    root = _web_project(tmp, pages=3, extra_files=2)
+    (root / ".aurora" / "state").mkdir(parents=True, exist_ok=True)
+    lock = root / ".aurora" / "state" / "web-sync.lock"
+    lock.write_text("pid 4242\n", encoding="utf-8")
+    before = _tree_state(root)
+
+    refused = _cli(root, "--full-site", "--json")
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert _digest(_tree_state(root)) == _digest(before), "отказ изменил дерево или замок"
+    assert lock.read_text(encoding="utf-8") == "pid 4242\n", "чужая блокировка тронута"
+    lock.unlink()
+    before = _tree_state(root)
+
+    first = _cli(root, "--full-site", "--json")
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert json.loads(first.stdout)["walk_completed"] is True
+    after = _tree_state(root)
+    assert _digest(after) == _digest(before), "полный обход тронул дерево проекта"
+
+    second = _cli(root, "--full-site", "--json")
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert _digest(_tree_state(root)) == _digest(before), "второй запуск изменил дерево"
+    assert json.loads(second.stdout)["files"] == json.loads(first.stdout)["files"]
+
+
+@test
+def test_old_cli_and_json_contract_is_preserved_and_only_added_to(tmp: Path):
+    """Без флага вывод и код прежние; новые поля только добавлены, ни один старый ключ не убран."""
+    pb = _pb()
     root = _web_project(tmp)
-    before = {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
-    cp = _cli(root)
-    after = {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
-    assert before == after, "проверка только читает"
-    assert "Длинные пути: проверено строк конфига" in cp.stdout, cp.stdout
-    assert cp.returncode in (0, 1), cp.stdout + cp.stderr
+    plain = _cli(root)
+    assert plain.returncode in (0, 1), plain.stdout + plain.stderr
+    assert "Длинные пути: проверено строк конфига" in plain.stdout, plain.stdout
+
     data = json.loads(_cli(root, "--json").stdout)
-    for key in ("findings", "lines", "models", "resources", "files", "partial", "unreadable", "current"):
-        assert key in data, key
+    base_keys = {"findings", "lines", "models", "resources", "files", "partial", "unreadable", "current"}
+    assert base_keys <= set(data), sorted(base_keys - set(data))
+    # Аддитивность (RFC 0020 §4.1): набор до `--full-site` сохранён целиком, новые поля добавлены.
+    added = set(data) - base_keys
+    assert added == {"full_site_admitted", "walk_completed", "refused", "incomplete"}, sorted(added)
+    assert data["full_site_admitted"] is False and data["walk_completed"] is False
+    assert data["refused"] == "" and data["incomplete"] == [], "без флага новых признаков пусто"
+
+    full = json.loads(_cli(root, "--full-site", "--json").stdout)
+    assert set(data) <= set(full), sorted(set(data) - set(full))
+    assert full["resources"] == data["resources"] and full["files"] == data["files"]
+
+    # Состав знака находки — как до флага: ни убавить, ни прибавить.
+    one = pb.Finding("k", "л", "и", "Windows", "path", "fail", 1, 2)
+    assert set(one.as_dict()) == {"key", "line", "source", "system", "kind", "level", "length",
+                                  "limit", "count", "sample", "root", "root_len", "cfg_line",
+                                  "extra", "where", "system_id"}, sorted(one.as_dict())
+    assert set(one.api()) == set(one.as_dict()) - {"line", "source", "system_id"} | {"system"}, \
+        sorted(one.api())
+

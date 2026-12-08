@@ -619,6 +619,9 @@ class Report:
     full_site_admitted: bool = False
     walk_completed: bool = False
     refused: str = ""         # почему полный проход не выполнен (busy, recovery, ошибка): отказ, а не «находок нет»
+    # Что именно не было обойдено: путь вне проекта, `.`/`..`, отсутствующая папка, файл вместо
+    # папки, нечитаемая папка или строка, давшая ошибку. Пусто — обход подтверждён целиком.
+    incomplete: list = field(default_factory=list)
 
     def keys(self) -> list:
         """Строки конфига с находками — без повторов, в порядке находок."""
@@ -631,7 +634,7 @@ class Report:
                 "models": self.models, "resources": self.resources, "files": self.files,
                 "partial": self.partial, "unreadable": self.unreadable, "current": self.current,
                 "full_site_admitted": self.full_site_admitted, "walk_completed": self.walk_completed,
-                "refused": self.refused}
+                "refused": self.refused, "incomplete": list(self.incomplete)}
 
     def api(self) -> dict:
         """Ответ панели: те же находки без русских подписей.
@@ -734,6 +737,15 @@ def _check_folder(root: str, res: Res, models: dict, scans: dict, left: list, re
         report.files += scans[cache_key].total.files
         report.partial = report.partial or scans[cache_key].partial
     sc = scans.get(cache_key) if scannable else None
+    if full and not scannable:
+        # Полный проход обязан подтвердить обход КАЖДОГО web-ресурса (ADR-073 п. 12).
+        # Путь вне проверяемого проекта, `.` или `..` не обходятся: это не «находок нет»
+        # и не завершённый обход, а явно неполный результат.
+        report.incomplete.append(f"{res.line}: папка не обходится (путь вне проверяемого проекта)")
+        report.partial = True
+    elif full and not (sc and sc.exists):
+        report.incomplete.append(f"{res.line}: папка не найдена или это не папка")
+        report.partial = True
     if sc and sc.unreadable:
         report.partial = True       # папку не открыли (права): «всё помещается» по такой папке не говорится
         report.unreadable = True    # и предикат полноты (`interactive_paths_complete`) ложен
@@ -881,13 +893,14 @@ def assess(root: str, roots: dict | None = None, current: str | None = None,
         # Конфиг не открылся: обход не завершён, и «находок нет» по нему не говорится.
         return Report([], models, current=current, unreadable=True, full_site_admitted=full_site,
                       refused="конфиг проекта не открылся" if full_site else "",
-                      partial=full_site)
+                      partial=full_site,
+                      incomplete=["aurora.config.yaml: конфиг не открылся"] if full_site else [])
     if full_site:
         refused = full_site_refusal(root)
         if refused:
             # Допуск есть, успеха нет: обход не выполнялся, и «находок нет» по нему не говорится.
             return Report([], models, current=current, full_site_admitted=True,
-                          partial=True, refused=refused)
+                          partial=True, refused=refused, incomplete=[f"обход не выполнялся: {refused}"])
     res = resources(root, text, config_items(text))
     report = Report([], models, resources=len(res), current=current, full_site_admitted=full_site)
     left, scans = [SCAN_FILES_MAX], {}
@@ -896,20 +909,43 @@ def assess(root: str, roots: dict | None = None, current: str | None = None,
     # и без предела глубины. Счётчик и срок интерактивной проверки при этом общие на все прочие
     # папки — не заново на каждый корень (тот же пункт).
     left_full = [None]
+    web_rows = 0
     for r in res:
         try:
             if full_site and r.kind in WEB_KINDS:
+                web_rows += 1
                 report.findings += _check_folder(root, r, models, scans, left_full, report, None, full=True)
             else:
+                was_partial = report.partial
                 report.findings += _check_folder(root, r, models, scans, left, report, deadline)
-        except (ValueError, OSError):
-            continue                    # одна строка конфига с недопустимым путём не гасит проверку остальных
+                # Вне web-дерева интерактивный потолок остался (тот же пункт ADR-073): если он
+                # обрезал обход, это незавершённый полный проход и он назван по имени строки.
+                if full_site and not was_partial and report.partial:
+                    report.incomplete.append(f"{r.line}: вне web-дерева проверено частично "
+                                             "(общий потолок числа файлов или срок обхода)")
+        except (ValueError, OSError) as e:
+            # Одна строка конфига с недопустимым путём не гасит проверку остальных. Но в полном
+            # проходе непроверенная строка — незавершённый обход, а не «находок нет» (п. 12):
+            # молчаливый пропуск здесь и дал бы `walk_completed` при непроверенном конфиге.
+            if full_site:
+                report.incomplete.append(f"{r.line}: строка конфига не проверена ({type(e).__name__})")
+                report.partial = True
+            continue
+    if full_site and not web_rows:
+        # Web-дерева в конфиге нет: обходить нечего, и подтверждать завершённость нечем.
+        report.incomplete.append("web-дерево в конфиге не задано: полный обход нечего подтверждать")
+        report.partial = True
+    if full_site and report.partial and not report.incomplete:
+        # Инвариант: в полном проходе `partial` не бывает без названной причины.
+        report.incomplete.append("обход прерван по границе: какая строка — не определено")
     for f in report.findings:
         # корень чужой системы — допущение, и в сообщении это сказано; имя в знаках UTF-16 от корня не зависит
         f.extra["assumed"] = is_assumed(f, current)
     # Завершённость подтверждается только штатным обходом всего ожидаемого: без обрыва по
-    # границе, без нечитаемой папки и без отказа. Полнота не означает отсутствия находок.
-    report.walk_completed = bool(full_site) and not (report.partial or report.unreadable or report.refused)
+    # границе, без нечитаемой папки, без пропущенного или не обойдённого ресурса и без отказа.
+    # Полнота не означает отсутствия находок.
+    report.walk_completed = bool(full_site) and not (report.partial or report.unreadable
+                                                     or report.refused or report.incomplete)
     return report
 
 
@@ -993,6 +1029,9 @@ def render(report: Report) -> str:
         # Отказ — отдельный исход: ни «всё помещается», ни «находок нет» по невыполненному обходу.
         return ("Полный обход web-дерева не выполнен: " + report.refused +
                 ("" if report.full_site_admitted else " Допуск `full_site_admitted` ложен."))
+    tail = (" Не обойдено: " + "; ".join(report.incomplete[:3])
+            + (f"; ещё {len(report.incomplete) - 3}" if len(report.incomplete) > 3 else "")
+            if report.incomplete else "")
     lines = [f"Длинные пути: проверено строк конфига {report.resources}, файлов просмотрено {report.files}"
              + (" — проверено частично (потолок обхода)" if report.partial else "")]
     for system in SYSTEMS:
@@ -1002,13 +1041,13 @@ def render(report: Report) -> str:
         return "\n".join(lines + ["Конфига проекта нет (aurora.config.yaml): проверять нечего."])
     if not report.findings and report.partial:
         return "\n".join(lines + ["В просмотренной части всё помещается; проверено частично (потолок числа файлов, срок "
-                                  "обхода или закрытая папка) — остальное не проверено."])
+                                  "обхода или закрытая папка) — остальное не проверено." + tail])
     if not report.findings:
         return "\n".join(lines + ["Всё помещается: ни одна строка конфига не даст ошибки длины пути."])
     lines.append("")
     lines += [f"✗ {describe(f)}" for f in report.findings]
     lines.append("")
-    lines.append("Запуск возможен, но не всё будет загружено: " + hint(report).split(" — ", 1)[1] + ".")
+    lines.append("Запуск возможен, но не всё будет загружено: " + hint(report).split(" — ", 1)[1] + "." + tail)
     return "\n".join(lines)
 
 
