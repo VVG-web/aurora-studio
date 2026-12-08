@@ -1169,6 +1169,8 @@ class _UnknownResponse(Exception):
 
 
 _UNKNOWN_RESPONSE = "ошибка сетевого ответа: расход байтов неизвестен"
+# Ровно эта строка заменяет `**Next:**` в неподтверждённом образе (ADR-070 п. 11).
+_CONTINUATION_MARKER = "**Continuation:** не подтверждено этим отчётом"
 # The accepted QA-02 report form is enabled for this integration. Without it,
 # unknown response consumption must leave the previous report untouched.
 _NETWORK_CONTINUATION_REPORT = True
@@ -1797,6 +1799,9 @@ class ReportBudget:
         # нельзя: это попытка построить терабайтный текст, а не граница его длины.
         n = "9" * self.digits
         wide = "9" * (self.digits + 12)
+        # Строки `Next` здесь нет: этот образ устанавливается и до кэша, seeds и
+        # курсора (прерванный прогон), и до финального образа. `Next` обещал бы курсор,
+        # который ещё не подтверждён, — продолжение названо числом подтверждённого.
         return ["**Continuation:** не подтверждено этим отчётом",
                 f"**Requests:** {requests or n}",
                 f"**Confirmed bytes:** {confirmed or wide}",
@@ -4100,7 +4105,10 @@ class TreeRun:
             self.next_seed = ""
         self.stop = self.stop or self.asset_stop
         if self.stop:
-            print(f"\n⏹ Stop: {self.stop}" + (" · курсор сохранён" if self.next_seed else ""))
+            # ADR-070 п. 11: до подтверждения курсора не печатать «курсор сохранён». Здесь
+            # курсор ещё не записан: заявлять его сохранность на этом месте значит
+            # обещать позицию повтора, которой ещё нет.
+            print(f"\n⏹ Stop: {self.stop}")
         elif cycle:
             print("\n✅ цикл seed завершён")
         return 1 if self.failed else 0
@@ -6274,27 +6282,33 @@ def _skip_blocks(members):
     for member in members:
         with gzip.GzipFile(fileobj=io.BytesIO(member), mode="rb") as stream:
             yield from iter(lambda: stream.read(_CHUNK), b"")
-def _journal_parts(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False):
+def _journal_parts(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False,
+                   interim=False):
     extra = []
     if attachments:
         extra.append(f"**Attachments:** {attachments}")
     extra.append(f"**Stop:** {stop or '-'}")
     tail = []
     if continuation:
-        tail.extend(("**Continuation:** не подтверждено этим отчётом",
+        tail.extend((_CONTINUATION_MARKER,
                       f"**Requests:** {run.budget.requests}",
                       f"**Confirmed bytes:** {run.budget.bytes}",
                       f"**Robots bytes:** {run.budget.robots_bytes}",
                       f"**Network response:** {run.budget.response_error_status} · {_UNKNOWN_RESPONSE}"))
+    elif interim:
+        # Промежуточный образ ADR-070 п. 11: вместо `**Next:**` ровно метка
+        # неподтверждённого продолжения, без счётчиков сетевого исхода.
+        tail.append(_CONTINUATION_MARKER)
     elif next_seed:
         tail.append(f"**Next:** {next_seed}")
     head, table = mirror.state_parts()
     return head, extra, table, tail
 
 
-def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False):
+def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False,
+                   interim=False):
     head, extra, table, tail = _journal_parts(mirror, run, stop, next_seed, attachments,
-                                              continuation=continuation)
+                                              continuation=continuation, interim=interim)
     if run.report is not None:
         # Точная сверка обеих устанавливаемых форм до мутации (RFC 0020 §4.2): резерв
         # консервативен, поэтому финальная сверка обязана сравнить фактические байты
@@ -6330,7 +6344,8 @@ def _finish_unknown_response(run, rc):
                 print("web_export: прервано (SIGINT)")
             return 130
         except _ReportRefusal as exc:
-            # Допуск отчёта (RFC 0020 §4.2): прежний журнал остаётся, RC2.
+            # Допуск отчёта (RFC 0020 §4.2): замена ещё не выполнялась, прежний журнал
+            # и курсор действительно целы, RC2.
             print(f"web_export: {exc.reason}: прежний журнал и курсор сохранены")
             return 2
         except Stop:
@@ -6868,29 +6883,92 @@ def _run_impl(a) -> int:
         if PATH_LOST:
             print("\n" + loss_summary(PATH_LOST, "файлов зеркала"))
         if a.apply and not _VERIFY:
-            try:
-                _write_journal(mirror, run, run.stop,
-                               run.next_seed if not run.seed_cycle_complete else "", run.files_total)
-            except _DiskLimit as exc:
-                if not run.stop:
-                    run.stop = exc.reason
-                    print(f"\n⏹ Stop: {run.stop}")
-                print("web_export: прежний журнал сохранён: новая версия не помещается в бюджет")
-            except _ReportRefusal as exc:
-                # Отказ допуска до мутации: прежний образ, кэш и курсор неизменны, RC2.
-                print(f"web_export: {exc.reason}: прежний журнал и курсор сохранены")
-                primary_rc = 2
-                return primary_rc
             merged = dict(run.old_cache.get("pages") or {})
             merged.update(run.cache.get("pages") or {})
             run.cache["pages"] = merged
             run.cache["seeds"] = dict(seeds)
             if "robots" in run.old_cache:
                 run.cache["robots"] = run.old_cache["robots"]
-            save_cache(run.cache, area=area)
-            save_seeds(seeds, area=area)
-            save_cursor(0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
-                                                           % max(1, len(opt["pages"]))), area=area)
+            next_seed = run.next_seed if not run.seed_cycle_complete else ""
+            # ADR-073 п. 3: при `report-budget` продолжение не подтверждается, `Next`
+            # не ставится — остаётся метка неподтверждённого продолжения. Финальная
+            # замена не делается вовсе: промежуточный образ и есть итог такого прогона.
+            # Курсор при этом фиксируется: обычный повтор читает курсор, а не отчёт.
+            final_report = run.stop != "report-budget"
+            cursor_idx = 0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
+                                                           % max(1, len(opt["pages"])))
+            # ADR-070 п. 11 и ADR-073 п. 3: успех даёт ровно две атомарные замены
+            # отчёта. Первая — полный промежуточный образ, где вместо `**Next:**`
+            # стоит метка неподтверждённого продолжения: она ничего не обещает, пока
+            # курсор не подтверждён. Между заменами фиксируются кэш, seeds и курсор;
+            # финальный образ прежнего формата ставится только после подтверждения
+            # курсора и содержит `Next` ровно этим подтверждённым числом. Отказ первой
+            # замены не двигает ни кэш, ни курсор; отказ кэша или подтверждения курсора
+            # не вызывает финальной замены; отказ финального образа не откатывает
+            # подтверждённый курсор. Каждый из этих сбоев — RC2, а не молчаливый RC0.
+            try:
+                _write_journal(mirror, run, run.stop, "", run.files_total, interim=True)
+            except _DiskLimit as exc:
+                if not run.stop:
+                    run.stop = exc.reason
+                    print(f"\n⏹ Stop: {run.stop}")
+                print("web_export: прежний журнал сохранён: промежуточная версия не "
+                      "помещается в бюджет, кэш и курсор не продвинуты")
+                primary_rc = 2
+                return primary_rc
+            except _ReportRefusal as exc:
+                # Отказ допуска до мутации: прежний образ, кэш и курсор неизменны, RC2.
+                print(f"web_export: {exc.reason}: прежний журнал и курсор сохранены")
+                primary_rc = 2
+                return primary_rc
+            state_error = ""
+            try:
+                save_cache(run.cache, area=area)
+                save_seeds(seeds, area=area)
+            except _DiskLimit as exc:
+                state_error = exc.reason
+            except OSError as exc:
+                state_error = "disk-budget" if _disk_full(exc) else "state-write-failed"
+            if state_error:
+                if not run.stop:
+                    run.stop = state_error
+                    print(f"\n⏹ Stop: {run.stop}")
+                print("web_export: отказ итогового кэша: курсор не записан, "
+                      "промежуточный образ остаётся без `Next`")
+                primary_rc = 2
+                return primary_rc
+            try:
+                save_cursor(cursor_idx, area=area)
+            except OSError:
+                pass    # подтверждение ниже решает по факту чтения, а не по исключению
+            if not _cursor_confirmed(cursor_idx):
+                if not run.stop:
+                    run.stop = "cursor-unconfirmed"
+                    print(f"\n⏹ Stop: {run.stop}")
+                print("web_export: курсор не подтверждён: продолжение не подтверждено, "
+                      "финальный образ не записан")
+                primary_rc = 2
+                return primary_rc
+            if run.stop and next_seed:
+                # То же сообщение, что и раньше, но после фактического подтверждения:
+                # позиция повтора названа числом, которое перечитано из состояния.
+                print("web_export: курсор сохранён")
+            if final_report:
+                try:
+                    _write_journal(mirror, run, run.stop, next_seed, run.files_total)
+                except _DiskLimit as exc:
+                    if not run.stop:
+                        run.stop = exc.reason
+                        print(f"\n⏹ Stop: {run.stop}")
+                    print("web_export: промежуточный образ сохранён: финальная версия "
+                          "не помещается в бюджет, подтверждённый курсор не откатывается")
+                    primary_rc = 2
+                    return primary_rc
+                except _ReportRefusal as exc:
+                    print(f"web_export: {exc.reason}: промежуточный образ сохранён, "
+                          "финальный не записан, подтверждённый курсор не откатывается")
+                    primary_rc = 2
+                    return primary_rc
         if a.prune and not _VERIFY:
             # A recovery run never reclassifies the just-restored entry for deletion.
             if area and area.prune_recovered:
@@ -8396,6 +8474,26 @@ def _cursor_state():
 
 def load_cursor():
     return _cursor_state()[0]
+
+
+def _cursor_confirmed(idx) -> bool:
+    """Курсор подтверждён: файл перечитан и содержит ровно записанное число.
+
+    ADR-070 п. 11: `Next` в отчёте обещает продолжение от подтверждённого курсора,
+    а поглощённая ошибка и значение по умолчанию при чтении фиксацию не
+    подтверждают. Поэтому читается сам файл, а не `load_cursor`: отсутствующий или
+    битый файл даёт 0 по умолчанию, и для завершённого цикла (индекс 0) это было бы
+    подтверждением несуществующей записи.
+    """
+    try:
+        with open(os.path.join(STATE_DIR, "web_cursor.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    try:
+        return int(data.get("next_seed")) == int(idx)
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def save_cursor(idx, *, interrupted=False, area=None):
