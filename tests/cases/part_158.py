@@ -162,25 +162,29 @@ def test_parallel_heavy_calls_to_a_gateway_that_takes_two_all_get_answers(tmp: P
     import agent_core as AG
     _forget(AG)                                  # карантин прошлого теста не должен решать этот
     lock = threading.Lock()
-    state = {"now": 0, "refused": 0, "answered": 0}
+    first_wave = threading.Barrier(6, timeout=30)
+    state = {"calls": 0, "now": 0, "refused": 0, "answered": 0}
 
     def gateway(kind, backend, payload, timeout):
         if kind != "chat":
             return 404, None, "", 0.0
         with lock:
-            if state["now"] >= 2:
+            state["calls"] += 1
+            first = state["calls"] <= first_wave.parties
+            busy = state["now"] >= 2
+            if busy:
                 state["refused"] += 1
-                return 529, None, "HTTP 529: queue is busy", 0.0
-            state["now"] += 1
+            else:
+                state["now"] += 1
+        if first:
+            first_wave.wait()  # Все шесть вошли до первого ответа: два места заняты, четыре 529.
+        if busy:
+            return 529, None, AG.Refusal("HTTP 529: queue is busy", retry_after=0.1), 0.0
         time.sleep(0.15)
         with lock:
             state["now"] -= 1
             state["answered"] += 1
         return 200, {"choices": [{"message": {"content": "ответ"}, "finish_reason": "stop"}]}, "", 0.15
-
-    def nap(_s):
-        time.sleep(0.02)
-        AG.COOL.clear()                       # прошедшее ожидание: паузы вышли
 
     keep_sem = dict(AG._SEM)
     results: list = [None] * 6
@@ -192,7 +196,7 @@ def test_parallel_heavy_calls_to_a_gateway_that_takes_two_all_get_answers(tmp: P
 
         def one(i):
             results[i] = AG.call_role(cfg, "worker", msgs, transport=gateway,
-                                      deadline=time.time() + 120, sleep=nap)
+                                      deadline=time.time() + 120, sleep=time.sleep)
         threads = [threading.Thread(target=one, args=(i,)) for i in range(6)]
         for t in threads:
             t.start()
@@ -201,7 +205,7 @@ def test_parallel_heavy_calls_to_a_gateway_that_takes_two_all_get_answers(tmp: P
         bad = [r and r["log"][-3:] for r in results if not (r and r["ok"] and r["backend"] == 1)]
         assert not bad, bad
         assert state["answered"] == 6 and 1 not in AG.DOWN, (state, AG.DOWN)
-        assert state["refused"] <= 4, f"движок не держит выученный предел: отказов {state['refused']}"
+        assert state["refused"] == 4, f"после четырёх первых 529 новых отказов быть не должно: {state['refused']}"
     finally:
         _forget(AG)
         AG._SEM.clear()
