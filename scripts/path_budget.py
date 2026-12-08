@@ -26,6 +26,22 @@
   python3 .aurora/scripts/path_budget.py            # проверка и список строк
   python3 .aurora/scripts/path_budget.py --json
 
+Полный обход web-дерева — отдельный явный вход (ADR-073 п. 9 и п. 12, RFC 0020 §4.1):
+
+  python3 scripts/path_budget.py --full-site        # из каталога проверяемого проекта
+
+Единственный вход полного прохода — прямой локальный запуск этого скрипта с флагом.
+Панель (`GET /api/paths`, `POST /api/setup`), командный диспетчер и запуск команды,
+доступный с `remote:write`, полного обхода не получают: они входят с отметкой входа
+и сохраняют интерактивные потолки. Предикат `full_site_admitted` истинен тогда и
+только тогда, когда режим запрошен флагом на этом CLI; ни локальный адрес запроса,
+ни право записи, ни переданный аргумент не заменяют прямой запуск. Допущенный полный
+режим снимает интерактивные потолки для обхода web-дерева — счётчик файлов, срок и
+глубину; для прочих папок интерактивные границы остаются. Полный проход
+только читает: он не мигрирует зеркало, не восстанавливает публикацию и не трогает
+состояние или блокировки. При идущем прогоне web-зеркала или незавершённой публикации
+он отказывает, а не выдаёт частичный обход за полный.
+
 Панель: `kit:paths`
 В отчётах и рекомендациях называйте эту команду так, как она называется в панели
 и в реестре, — а не путём к скрипту: человек нажимает кнопку, а не набирает python3.
@@ -72,6 +88,26 @@ except Exception:  # noqa: BLE001 — нет общей части синка: �
 SCAN_FILES_MAX = 60000  # файлов за одну проверку, все папки вместе; дальше — «проверено частично»
 SCAN_SECONDS = 8.0      # и срок обхода: подвисший диск или бесконечное дерево не задерживают запуск; дальше — то же
 SCAN_MAX_DEPTH = 64     # глубина от корня папки за одну интерактивную проверку; дальше — «проверено частично»
+
+# ------------------------------------------------------------- полный обход web-дерева
+# Полный режим (ADR-073 п. 12, RFC 0020 §4.1, карточка 0020 AC-3/AC-5) снимает интерактивные
+# потолки только для обхода web-дерева: счётчик файлов, срок обхода и предел глубины. Потолки
+# выше остаются границами интерактивной проверки и в полном режиме для всех прочих папок.
+# Бюджеты приёмки (≤60 с и ≤200 МиБ RSS на 100k) — измерение карточки AC-3, а не предел кода:
+# здесь нет второго комплекта чисел, который можно разойтись с интерактивным.
+WEB_KINDS = ("site", "pages")   # web-дерево: выгрузка сайта; `tree` — зеркало вики, не web
+# Отметка входа: панель и её прогоны ставят в окружение дочернего процесса эти переменные.
+# Прямой запуск из терминала их не имеет — только он и даёт допуск. Читаются у входа в `main()`,
+# а не внутри обхода: подменить их данными запроса или аргументом команды нельзя.
+PANEL_ENTRY_ENVS = ("AURORA_PANEL_PID", "AURORA_RUN_DIR")
+# Локальное состояние прогона web-зеркала: по нему полному проходу отказывает busy или recovery.
+STATE_DIR = os.path.join(".aurora", "state")
+LOCK_NAME = "web-sync.lock"
+try:
+    from aurora_common import WEB_RECOVERY_REQUIRED, WEB_PUBLICATION_PENDING
+except Exception:  # noqa: BLE001 — нет общей части: формулировки свои, смысл тот же
+    WEB_RECOVERY_REQUIRED = "требуется восстановление резерва веб-зеркала"
+    WEB_PUBLICATION_PENDING = ".web-publication-pending"
 
 
 def current_system() -> str:
@@ -231,11 +267,13 @@ def scan(folder: str, tops: bool = False, left: list | None = None, deadline: fl
 
     `left` — общий счётчик оставшихся файлов (`[число]`) на все папки одной проверки: кончился —
     обход останавливается, результат помечен `partial`; так же — когда вышел срок `deadline` (`time.monotonic()`).
+    `left = [None]` — счётчика нет: обход идёт до конца папки (полный проход web-дерева).
     `tops` — отдельно по первому уровню.
     `max_depth` — глубина от корня папки: глубже не заходим, и обход помечен `partial`.
-    Предел берёт только интерактивная проверка путей (`SCAN_MAX_DEPTH`); обход без `max_depth`
-    в глубину не ограничен (§4.1 RFC 0020: полный проход отдельного CLI ещё требует
-    дополняющего ADR и не реализован)."""
+    Все три границы задаёт вызывающий: интерактивная проверка передаёт `SCAN_FILES_MAX`,
+    `SCAN_SECONDS` и `SCAN_MAX_DEPTH`, а допущенный полный проход web-дерева (ADR-073 п. 12)
+    передаёт счётчик без предела, `deadline=None` и `max_depth=None`. Обход без `max_depth`
+    в глубину не ограничен; `partial` при этом ставится только на реальном обрыве."""
     res = Scan()
     if left is None:
         left = [SCAN_FILES_MAX]
@@ -264,7 +302,7 @@ def scan(folder: str, tops: bool = False, left: list | None = None, deadline: fl
             except OSError:
                 res.unreadable += 1
                 continue
-            if not is_dir and left[0] <= 0:
+            if not is_dir and left[0] is not None and left[0] <= 0:
                 res.partial = True
                 return res
             name = nfc(e.name)
@@ -283,7 +321,8 @@ def scan(folder: str, tops: bool = False, left: list | None = None, deadline: fl
                     continue
                 stack.append((e.path, rel, mine, depth + 1))
             else:
-                left[0] -= 1
+                if left[0] is not None:
+                    left[0] -= 1
     return res
 
 
@@ -575,6 +614,11 @@ class Report:
     partial: bool = False   # обход упёрся в потолок или папку не открыли: проверено частично
     current: str = ""       # система этой машины: её корень настоящий, остальные — допущения
     unreadable: bool = False  # конфиг или хотя бы одна папка не открылись: обход не полный
+    # Полный обход web-дерева (ADR-073 п. 12): допуск и подтверждение завершения. Допуск сам
+    # по себе успеха не доказывает, а завершённый обход не означает отсутствия находок.
+    full_site_admitted: bool = False
+    walk_completed: bool = False
+    refused: str = ""         # почему полный проход не выполнен (busy, recovery, ошибка): отказ, а не «находок нет»
 
     def keys(self) -> list:
         """Строки конфига с находками — без повторов, в порядке находок."""
@@ -585,7 +629,9 @@ class Report:
         # при этом признаке, и молчание поля она приняла бы за «всё открылось».
         return {"findings": [f.as_dict() for f in self.findings], "lines": len(self.keys()),
                 "models": self.models, "resources": self.resources, "files": self.files,
-                "partial": self.partial, "unreadable": self.unreadable, "current": self.current}
+                "partial": self.partial, "unreadable": self.unreadable, "current": self.current,
+                "full_site_admitted": self.full_site_admitted, "walk_completed": self.walk_completed,
+                "refused": self.refused}
 
     def api(self) -> dict:
         """Ответ панели: те же находки без русских подписей.
@@ -595,8 +641,14 @@ class Report:
         прочитан. Пока он ложен, панель не имеет права говорить «находок нет»: показываются
         «проверено частично» или «не проверено».
         """
-        return dict(self.as_dict(), findings=[f.api() for f in self.findings],
-                    interactive_paths_complete=not (self.partial or self.unreadable) and self.resources > 0)
+        out = dict(self.as_dict(), findings=[f.api() for f in self.findings],
+                   interactive_paths_complete=not (self.partial or self.unreadable) and self.resources > 0)
+        # Полный обход панель не запрашивает и не получает (ADR-073 п. 12): предикат остаётся
+        # в ответе ложным — «подтвердить full_site_admitted=false в точке допуска» видно
+        # на самом ответе, а не выводится из отсутствия поля.
+        out["full_site_admitted"] = self.full_site_admitted
+        out["full_site_complete"] = bool(self.full_site_admitted and self.walk_completed)
+        return out
 
 
 class _Owner:
@@ -664,16 +716,21 @@ def _state_tops(folder: str) -> dict:
 
 
 def _check_folder(root: str, res: Res, models: dict, scans: dict, left: list, report: Report,
-                  deadline: float | None = None) -> list:
+                  deadline: float | None = None, max_depth: int | None = None, full: bool = False) -> list:
     rel = res.path.strip().replace("\\", "/")
     out: list = []
     folder = os.path.normpath(os.path.join(root, rel)) if rel else ""
     real, here = os.path.realpath(folder), os.path.realpath(root)
     scannable = (res.kind != "file" and rel and here != real and not here.startswith(real.rstrip(os.sep) + os.sep))
     tree = res.kind in ("tree", "wiki")
-    cache_key = (folder, tree)
+    # Граница глубины читается в момент вызова, а не в момент определения функции: проверка
+    # потолка подменяет `SCAN_MAX_DEPTH` в модуле. У допущенного полного прохода её нет вовсе.
+    depth_limit = None if full else (SCAN_MAX_DEPTH if max_depth is None else max_depth)
+    cache_key = (folder, tree, full)
     if scannable and cache_key not in scans:
-        scans[cache_key] = scan(folder, tops=tree, left=left, deadline=deadline, max_depth=SCAN_MAX_DEPTH)
+        # `full` — допущенный полный проход web-дерева: для него счётчик, срок и глубина свои
+        # (ADR-073 п. 12); прочие папки одной проверки идут под общими интерактивными границами.
+        scans[cache_key] = scan(folder, tops=tree, left=left, deadline=deadline, max_depth=depth_limit)
         report.files += scans[cache_key].total.files
         report.partial = report.partial or scans[cache_key].partial
     sc = scans.get(cache_key) if scannable else None
@@ -787,31 +844,72 @@ def is_assumed(f: Finding, current: str) -> bool:
     return f.system_id not in (current, "all")
 
 
-def assess(root: str, roots: dict | None = None, current: str | None = None) -> Report:
+def full_site_refusal(root: str) -> str:
+    """Почему полный проход web-дерева нельзя выполнять сейчас; пусто — можно (ADR-073 п. 12).
+
+    Проверяются только локальные признаки прогона web-зеркала: блокировка `busy` и барьер
+    незавершённой публикации `recovery`. Проверка ничего не создаёт и не снимает: право
+    трогать блокировку даёт её владелец, а проверка только читает. Сам сбой проверки —
+    тоже отказ: неполный обход не выдаётся за завершённый."""
+    lock = os.path.join(root, STATE_DIR, LOCK_NAME)
+    if os.path.lexists(lock):
+        return f"busy: идёт прогон web-зеркала ({STATE_DIR}{os.sep}{LOCK_NAME})"
+    try:
+        from aurora_common import project_web_recovery
+        blocked = project_web_recovery(root)
+    except Exception as e:  # noqa: BLE001 — состояние не прочитано: полный обход не подтверждён
+        return f"recovery: состояние публикации не прочитано ({type(e).__name__})"
+    return f"recovery: незавершённая публикация ({blocked})" if blocked else ""
+
+
+def assess(root: str, roots: dict | None = None, current: str | None = None,
+           full_site: bool = False) -> Report:
     """Проверка проекта `root`: каждая строка конфига, которая называет место на диске.
 
     Ничего не пишет и не ходит в сеть. `roots` и `current` — для проверок: корни систем и система
-    «этой машины». Потолок обхода — `SCAN_FILES_MAX` файлов на всё сразу."""
+    «этой машины». Потолок обхода — `SCAN_FILES_MAX` файлов на всё сразу.
+
+    `full_site` — допущенный полный проход web-дерева: его даёт только прямой локальный CLI
+    с флагом (см. `main`), а не этот аргумент. Для web-папок интерактивные потолки сняты,
+    для прочих граница остаётся общей. При `busy` или `recovery` проверка отказывает."""
     current = current or current_system()
+    models = root_models(root, current, roots)
     try:
         with open(os.path.join(root, "aurora.config.yaml"), encoding="utf-8", errors="ignore") as f:
             text = f.read()
     except OSError:
         # Конфиг не открылся: обход не завершён, и «находок нет» по нему не говорится.
-        return Report([], root_models(root, current, roots), current=current, unreadable=True)
-    models = root_models(root, current, roots)
+        return Report([], models, current=current, unreadable=True, full_site_admitted=full_site,
+                      refused="конфиг проекта не открылся" if full_site else "",
+                      partial=full_site)
+    if full_site:
+        refused = full_site_refusal(root)
+        if refused:
+            # Допуск есть, успеха нет: обход не выполнялся, и «находок нет» по нему не говорится.
+            return Report([], models, current=current, full_site_admitted=True,
+                          partial=True, refused=refused)
     res = resources(root, text, config_items(text))
-    report = Report([], models, resources=len(res), current=current)
+    report = Report([], models, resources=len(res), current=current, full_site_admitted=full_site)
     left, scans = [SCAN_FILES_MAX], {}
     deadline = time.monotonic() + SCAN_SECONDS
+    # Полный проход web-дерева (ADR-073 п. 12): у web-папок свой счётчик без предела, без срока
+    # и без предела глубины. Счётчик и срок интерактивной проверки при этом общие на все прочие
+    # папки — не заново на каждый корень (тот же пункт).
+    left_full = [None]
     for r in res:
         try:
-            report.findings += _check_folder(root, r, models, scans, left, report, deadline)
+            if full_site and r.kind in WEB_KINDS:
+                report.findings += _check_folder(root, r, models, scans, left_full, report, None, full=True)
+            else:
+                report.findings += _check_folder(root, r, models, scans, left, report, deadline)
         except (ValueError, OSError):
             continue                    # одна строка конфига с недопустимым путём не гасит проверку остальных
     for f in report.findings:
         # корень чужой системы — допущение, и в сообщении это сказано; имя в знаках UTF-16 от корня не зависит
         f.extra["assumed"] = is_assumed(f, current)
+    # Завершённость подтверждается только штатным обходом всего ожидаемого: без обрыва по
+    # границе, без нечитаемой папки и без отказа. Полнота не означает отсутствия находок.
+    report.walk_completed = bool(full_site) and not (report.partial or report.unreadable or report.refused)
     return report
 
 
@@ -891,6 +989,10 @@ def hint(report: Report, width: int = 3) -> str:
 
 def render(report: Report) -> str:
     """Отчёт для терминала: корни по системам, находки по строкам, подсказка."""
+    if report.refused:
+        # Отказ — отдельный исход: ни «всё помещается», ни «находок нет» по невыполненному обходу.
+        return ("Полный обход web-дерева не выполнен: " + report.refused +
+                ("" if report.full_site_admitted else " Допуск `full_site_admitted` ложен."))
     lines = [f"Длинные пути: проверено строк конфига {report.resources}, файлов просмотрено {report.files}"
              + (" — проверено частично (потолок обхода)" if report.partial else "")]
     for system in SYSTEMS:
@@ -910,21 +1012,52 @@ def render(report: Report) -> str:
     return "\n".join(lines)
 
 
+def entry_admitted(full_site: bool) -> tuple:
+    """Допуск полного прохода и причина отказа: `(full_site_admitted, refused)` (ADR-073 п. 12).
+
+    Истинен только при явном флаге на прямом локальном запуске этого скрипта. Панель и её
+    прогоны ставят в окружение дочернего процесса отметку входа (`PANEL_ENTRY_ENVS`): она есть —
+    допуска нет, даже если флаг передан. Ни адрес запроса, ни право `remote:write`, ни аргумент
+    команды не заменяют прямой запуск; панель и диспетчер не проксируют этот вход."""
+    if not full_site:
+        return False, ""
+    if any(os.environ.get(k) for k in PANEL_ENTRY_ENVS):
+        return False, ("полный обход не открывается панелью, диспетчером или запуском команды: "
+                       "он доступен только прямым локальным запуском этого скрипта")
+    return True, ""
+
+
 def main() -> int:
     import argparse
     import json
     ap = argparse.ArgumentParser(description="Длина путей проекта на Windows, macOS и Linux (только чтение)")
     ap.add_argument("--json", action="store_true", help="машиночитаемый вывод")
+    # Флаг скрыт из `--help`: справочник `kit:list` и `docs/commands.md` строятся из него, а полный
+    # проход — не модификатор команды панели. Реестр его не выдаёт, поэтому и диспетчер, и вход,
+    # доступный с `remote:write`, не могут его передать (ADR-073 п. 12).
+    ap.add_argument("--full-site", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
-    try:
-        report = assess(os.getcwd())
-    except Exception as e:  # noqa: BLE001 — проверка справочная: причина строкой, а не трейсбек
-        print(f"path_budget: проверка не сработала — {type(e).__name__}: {e}", file=sys.stderr)
-        return 2
+    admitted, refused = entry_admitted(a.full_site)
+    report = None
+    if refused:
+        # Запрошен полный обход, а входа нет: отказ без обхода — не ограниченный результат
+        # под видом полного, и не трата срока на проверку, которую в этом виде не просили.
+        report = Report([], root_models(os.getcwd()), current=current_system(), partial=True,
+                        refused=refused)
+    else:
+        try:
+            report = assess(os.getcwd(), full_site=admitted)
+        except Exception as e:  # noqa: BLE001 — проверка справочная: причина строкой, а не трейсбек
+            print(f"path_budget: проверка не сработала — {type(e).__name__}: {e}", file=sys.stderr)
+            return 2
     if a.json:
         print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
     else:
         print(render(report))
+    if report.refused:
+        return 2            # отказ: не успех полного режима и не «находок нет»
+    if admitted and not report.walk_completed:
+        return 2            # незавершённый обход: частичный результат назван, но не принят как полный
     return 1 if report.findings else 0
 
 

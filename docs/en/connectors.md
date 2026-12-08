@@ -370,6 +370,10 @@ limited or "fixed", it is only reported. The same findings come from:
 
 - `kit:paths` — a report in the terminal and the panel (`--json` for machines); read-only, exit code 1 when there are findings;
 - `kit:doctor` — one warning with the number of lines (not an error, not a blocker);
+- `python3 scripts/path_budget.py --full-site` — only a direct local run from the project folder (ADR-073 item 12): a full walk of the web tree without the
+  interactive ceilings on file count, time and depth; other folders keep their bounds. The panel, its `GET`/`POST`, the command dispatcher and a command run
+  with `remote:write` never get the full walk. A running web-mirror sync, an unfinished publication, an unreadable config or a cut-off walk is a refusal with
+  exit code 2, not "no findings";
 - routes with sync steps (for example "Update the base"; button, Cron, terminal) and a single-button sync — one line "Long paths: not everything
   will be loaded — <lines>" at the start of the run (not at every step) and a reminder in the summary (the files that did not fit are named by the
   sync summary); in the console and in the run's `console.log`. When it does not fit only on another system (the project root there is an
