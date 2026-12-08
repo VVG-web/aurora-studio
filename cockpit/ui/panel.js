@@ -493,6 +493,23 @@ const api = async (path, opts={}) => {
   return d;
 };
 
+/* Статусный транспорт одной ручной команды «Найти локальные признаки» (0021 v18). Тот же
+   заголовок сессии и та же локаль, что у `api`, но ни одного побочного эффекта: ни тоста,
+   ни записи ошибки в ленту, ни окна «нет доступа». Возвращает статус и разобранный JSON
+   как есть (не-JSON — `data: null`), а отказ сети или `abort` отдаёт вызывающему. Окно
+   «нет доступа» включается только для отказа текущего поколения, и решение о нём принимает
+   вызывающий код: транспорт не знает, какой клик ещё актуален. */
+const apiStatus = async (path, opts={}) => {
+  const sep = path.includes("?") ? "&" : "?";
+  const lang = (!path.includes("lang=") && typeof S !== "undefined" && S.lang && S.lang !== "ru")
+    ? sep + "lang=" + encodeURIComponent(S.lang) : "";
+  const r = await fetch(path + lang, {...opts, headers:{"Content-Type":"application/json",
+    "X-Aurora-Token": TOKEN, ...(opts.headers||{})}});
+  let d = null;
+  try { d = await r.json(); } catch (e) { d = null; }
+  return {status: r.status, data: d};
+};
+
 // Окно «нет доступа»: токена нет или он не подошёл. Закрыть его нельзя — без токена панель
 // всё равно не получит ни одного ответа; выход один: перечитать страницу или взять новую
 // ссылку у команды `aurora.py cockpit`.
@@ -9046,6 +9063,10 @@ function moduleCtx(id, root){
     // полной перерисовки именно этот вызов. Возвращает функцию отписки.
     on: (event, fn) => moduleOn(id, event, fn),
     t, el, api, toast,
+    // Ручной поиск признаков (0021 v18): статусный транспорт без побочных эффектов и штатное
+    // окно «нет доступа» — его раздел показывает сам и ровно один раз на отказ текущего
+    // поколения. Другим разделам `showAuthGate` не нужен: у `api` он остаётся внутренним.
+    apiStatus, showAuthGate,
     $: (sel) => $(sel, root),
     $$: (sel) => $$(sel, root),
     get token(){ return TOKEN; }, // только чтение; в адреса его не класть — для ссылок есть `openLink`
