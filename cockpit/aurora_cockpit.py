@@ -36,6 +36,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import sys
@@ -9067,6 +9068,267 @@ def _origin_matches_host(origin: str, host_header: str) -> bool:
     return o_host in ("127.0.0.1", "localhost", "[::1]") and o_port == h_port
 
 
+# ── 0021 v18: локальные признаки клиентов (read-only, только macOS) ──────────
+# Ручной поиск шести известных признаков в двух закреплённых папках. Это подсказка,
+# а не доказательство установки, отсутствия, подлинности или исполнимости: сканер
+# ничего не запускает и не открывает найденные объекты, только читает имена и типы.
+INVENTORY_ANCHOR = "/"
+INVENTORY_TARGETS = (
+    b"/api/harness-inventory/v1",
+    b"/api/harness-inventory/v1?lang=en",
+)
+INVENTORY_IDS = (
+    ("chatgpt-desktop", ("Applications",), "ChatGPT.app", "dir"),
+    ("codex", ("usr", "local", "bin"), "codex", "file"),
+    ("pi", ("usr", "local", "bin"), "pi", "file"),
+    ("opencode", ("usr", "local", "bin"), "opencode", "file"),
+    ("oh-my-pi", ("usr", "local", "bin"), "omp", "file"),
+    ("deepseek-harness", ("usr", "local", "bin"), "dsh", "file"),
+)
+INVENTORY_OPEN_MAX = 5       # якорь и четыре фиксированных компонента
+INVENTORY_NEXT_MAX = 512     # начатых next() на корень
+INVENTORY_META_MAX = 6       # отдельных metadata-проверок совпадений
+INVENTORY_EDGE_MAX = 8       # четыре сверки до и четыре после
+_INVENTORY_SLOT = threading.Lock()
+
+
+def _inventory_capable() -> bool:
+    """Только macOS со всеми нужными fd-возможностями stdlib (ADR-073/RFC 0020 §3)."""
+    try:
+        return (sys.platform == "darwin"
+                and os.open in os.supports_dir_fd
+                and os.stat in os.supports_dir_fd
+                and os.stat in os.supports_follow_symlinks
+                and os.scandir in os.supports_fd
+                and all(hasattr(os, name) for name in
+                        ("O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC")))
+    except AttributeError:
+        return False
+
+
+# Возможности платформы не меняются на ходу; фиксируем их до возможных подмен в тестах.
+_INVENTORY_SUPPORTED = _inventory_capable()
+
+
+def _inventory_supported() -> bool:
+    return _INVENTORY_SUPPORTED
+
+
+def _inventory_flags() -> int:
+    return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _inventory_open(component: str, parent_fd: int, budget: dict) -> tuple:
+    """Открыть ровно один компонент от удерживаемого fd; вернуть (fd, (dev, ino))."""
+    fd = os.open(component, _inventory_flags(), dir_fd=parent_fd)
+    budget["fstats"] += 1
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError("linked object is not a directory")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return fd, (st.st_dev, st.st_ino)
+
+
+def _inventory_edge_ok(component: str, parent_fd: int, ident: tuple) -> bool:
+    """Именованное ребро всё ещё ведёт на тот же закреплённый каталог."""
+    try:
+        st = os.stat(component, dir_fd=parent_fd, follow_symlinks=False)
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == ident
+
+
+def _inventory_type_ok(st: os.stat_result, kind: str) -> bool:
+    return stat.S_ISDIR(st.st_mode) if kind == "dir" else stat.S_ISREG(st.st_mode)
+
+
+def _inventory_branch(anchor_fd: int, components: tuple, items: list, budget: dict) -> dict:
+    """Один корень: цепочка по одному компоненту, сверки, один scandir по leaf-fd."""
+    result = {item[0]: "unknown" for item in items}
+    fds: list = []
+    edges: list = []
+    failed = False
+    try:
+        parent = anchor_fd
+        for component in components:
+            if budget["opens"] >= INVENTORY_OPEN_MAX:
+                failed = True
+                break
+            budget["opens"] += 1
+            try:
+                fd, ident = _inventory_open(component, parent, budget)
+            except (OSError, ValueError):
+                failed = True
+                break
+            fds.append(fd)
+            edges.append((component, parent, fd, ident))
+            parent = fd
+        if not failed:
+            for component, parent_fd, _fd, ident in edges:
+                if budget["edges"] >= INVENTORY_EDGE_MAX:
+                    failed = True
+                    break
+                budget["edges"] += 1
+                if not _inventory_edge_ok(component, parent_fd, ident):
+                    failed = True
+                    break
+        found: set = set()
+        per_id_unknown: set = set()
+        seen: set = set()
+        duplicates: set = set()
+        if not failed:
+            it = None
+            eof = False
+            try:
+                it = os.scandir(fds[-1])
+                for _ in range(INVENTORY_NEXT_MAX):
+                    budget["next"] += 1
+                    try:
+                        entry = next(it)
+                    except StopIteration:
+                        eof = True
+                        break
+                    except OSError:
+                        failed = True
+                        break
+                    item = next((x for x in items if x[2] == entry.name), None)
+                    if item is None:
+                        continue            # посторонние имена не сохраняем и не stat'им
+                    if entry.name in seen:
+                        duplicates.add(item[0])     # дубликат не даёт повторного stat
+                        continue
+                    seen.add(entry.name)
+                    if budget["meta"] >= INVENTORY_META_MAX:
+                        per_id_unknown.add(item[0])
+                        continue
+                    budget["meta"] += 1
+                    try:
+                        st = os.stat(entry.name, dir_fd=fds[-1], follow_symlinks=False)
+                    except (OSError, ValueError):
+                        per_id_unknown.add(item[0])
+                        continue
+                    if not _inventory_type_ok(st, item[3]):
+                        per_id_unknown.add(item[0])  # ссылка, битая ссылка, не тот тип
+                        continue
+                    found.add(item[0])
+                else:
+                    failed = True                  # 512 записей без EOF: 513-й next нет
+            except (OSError, ValueError):
+                failed = True
+            finally:
+                if it is not None:
+                    try:
+                        it.close()                 # одна логическая попытка cleanup
+                    except Exception:              # noqa: BLE001 — наблюдаемый сбой cleanup
+                        failed = True
+            if not eof:
+                failed = True
+        if not failed:
+            for component, parent_fd, _fd, ident in edges:
+                if budget["edges"] >= INVENTORY_EDGE_MAX:
+                    failed = True
+                    break
+                budget["edges"] += 1
+                if not _inventory_edge_ok(component, parent_fd, ident):
+                    failed = True
+                    break
+        if not failed:
+            for item in items:
+                if item[0] in per_id_unknown or item[0] in duplicates:
+                    result[item[0]] = "unknown"
+                elif item[0] in found:
+                    result[item[0]] = "found"
+                else:
+                    result[item[0]] = "not_found"
+    finally:
+        close_error = False
+        for fd in reversed(fds):
+            try:
+                os.close(fd)
+            except OSError:
+                close_error = True
+        if close_error:
+            result = {item[0]: "unknown" for item in items}
+    return result
+
+
+def _inventory_scan(anchor: str | None = None) -> dict:
+    """Один допущенный скан: общий якорь, две независимые ветви, без второго прохода."""
+    ids = [item[0] for item in INVENTORY_IDS]
+    result = {item: "unknown" for item in ids}
+    if not _inventory_supported():
+        return result
+    anchor = INVENTORY_ANCHOR if anchor is None else anchor
+    budget = {"opens": 0, "fstats": 0, "edges": 0, "meta": 0, "next": 0}
+    fd = None
+    anchor_failed = False
+    try:
+        if budget["opens"] >= INVENTORY_OPEN_MAX:
+            anchor_failed = True
+        else:
+            budget["opens"] += 1
+            try:
+                fd = os.open(anchor, _inventory_flags())
+                budget["fstats"] += 1
+                st = os.fstat(fd)
+                if not stat.S_ISDIR(st.st_mode):
+                    anchor_failed = True
+            except (OSError, ValueError):
+                anchor_failed = True
+        if not anchor_failed:
+            apps = [item for item in INVENTORY_IDS if item[1] == ("Applications",)]
+            bins = [item for item in INVENTORY_IDS if item[1] == ("usr", "local", "bin")]
+            result.update(_inventory_branch(fd, ("Applications",), apps, budget))
+            result.update(_inventory_branch(fd, ("usr", "local", "bin"), bins, budget))
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                anchor_failed = True
+    if anchor_failed:
+        return {item: "unknown" for item in ids}
+    return result
+
+
+def _inventory_states() -> dict:
+    """Состояния шести признаков: слот неблокирующий, не-macOS не делает файлового скана."""
+    ids = [item[0] for item in INVENTORY_IDS]
+    unknown = {item: "unknown" for item in ids}
+    if not _inventory_supported():
+        return unknown
+    if not _INVENTORY_SLOT.acquire(blocking=False):
+        return unknown
+    try:
+        return _inventory_scan()
+    except Exception:  # noqa: BLE001 — ответ остаётся шестью unknown, а не 500
+        return unknown
+    finally:
+        _INVENTORY_SLOT.release()
+
+
+def _inventory_raw_target(handler) -> bytes | None:
+    """Второй token уже прочитанной стартовой строки, как у BaseHTTPRequestHandler.parse_request."""
+    raw = getattr(handler, "raw_requestline", b"") or b""
+    try:
+        line = raw.decode("iso-8859-1").rstrip("\r\n")
+    except (AttributeError, UnicodeError):
+        return None
+    words = line.split()
+    if len(words) < 3:
+        return None
+    try:
+        return words[1].encode("iso-8859-1")
+    except UnicodeEncodeError:
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "AuroraCockpit"
 
@@ -9445,6 +9707,23 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if not self.guarded(q):
+            return
+        if u.path == "/api/harness-inventory/v1":
+            # 0021 v18: только штатная сессия панели. Remote/knowledge сюда не проходят
+            # даже если когда-нибудь окажутся в allowlist — проверка стоит после guard.
+            if getattr(self, "auth", None) is None or self.auth.kind != "session":
+                self.send_json({"error": "этот путь доступен только сессии панели",
+                                "code": "endpoint"}, 403)
+                return
+            # Сырой request-target: dispatch уже выбрал маршрут по self.path, но допускаются
+            # только два точных origin-form литерала. Никакого percent-декодирования.
+            if _inventory_raw_target(self) not in INVENTORY_TARGETS:
+                self.send_json({"error": "недопустимый request-target",
+                                "code": "inventory_bad_target"}, 400)
+                return
+            states = _inventory_states()
+            self.send_json({"schema": 1, "clients": [
+                {"id": item[0], "state": states[item[0]]} for item in INVENTORY_IDS]})
             return
         if u.path == "/api/ping":
             # По этому ответу второй запуск узнаёт свою же панель, а не чужую программу.

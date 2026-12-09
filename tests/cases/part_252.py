@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1119,3 +1120,382 @@ def test_mcp_cockpit_panel_access_css_responsive_and_focusable(tmp: Path):
         "стили раздела не попадают в документ"
     for fixed in ("width:320px", "width:1440px", "#fff", "#ffffff"):
         assert fixed not in block, f"жёсткая ширина или цвет вне токенов: {fixed}"
+
+
+# ─── 0021 v18: локальные признаки клиентов, backend ─────────────────────────
+# Сканер проверяется на временном якоре: системные /Applications и /usr/local/bin
+# не читаются и не меняются. Маршрут поднимается настоящим Handler на петле.
+
+def _inventory_root(tmp: Path, name: str = "anchor") -> Path:
+    root = tmp / name
+    (root / "Applications" / "ChatGPT.app").mkdir(parents=True)
+    (root / "usr" / "local" / "bin").mkdir(parents=True)
+    return root
+
+
+def _inventory_unknown(ck) -> dict:
+    return {item[0]: "unknown" for item in ck.INVENTORY_IDS}
+
+
+def _raw_call(srv, target: str, token: str):
+    """Сырая стартовая строка: HTTPConnection нормализует часть форм, а нам нужны байты."""
+    with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=20) as sock:
+        request = ("GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                   "X-Aurora-Token: " + token + "\r\nConnection: close\r\n\r\n")
+        sock.sendall(request.encode("latin-1"))
+        chunks = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    data = b"".join(chunks)
+    head, _, body = data.partition(b"\r\n\r\n")
+    status = int(head.split(b" ", 2)[1])
+    headers = {}
+    for line in head.split(b"\r\n")[1:]:
+        if b":" in line:
+            key, value = line.split(b":", 1)
+            headers[key.decode("latin-1").lower()] = value.decode("latin-1").strip()
+    return status, headers, body.decode("utf-8", "replace")
+
+
+@test
+def test_inventory_v18_backend_wire_shape_order_and_locale(tmp: Path):
+    """Только 200 no-store, ровно schema:1 и шесть ID в порядке таблицы; RU и EN совпадают."""
+    kit = _kit(tmp)
+    root = _inventory_root(tmp)
+    (root / "usr" / "local" / "bin" / "codex").write_text("x", encoding="utf-8")
+    ck, srv, close = _panel(tmp, kit, tmp)
+    old_anchor = ck.INVENTORY_ANCHOR
+    ck.INVENTORY_ANCHOR = str(root)
+    try:
+        call = _call(srv)
+        status, headers, raw = call("GET", "/api/harness-inventory/v1",
+                                    _headers("", ck.TOKEN))
+        assert status == 200 and headers.get("cache-control") == "no-store", (status, headers)
+        data = _json(raw)
+        assert list(data) == ["schema", "clients"], data
+        assert data["schema"] == 1 and len(data["clients"]) == 6, data
+        assert [row["id"] for row in data["clients"]] == [item[0] for item in ck.INVENTORY_IDS]
+        assert all(set(row) == {"id", "state"} for row in data["clients"]), data
+        assert data["clients"][0]["state"] == "found", data
+        assert data["clients"][1]["state"] == "found", data
+        assert all(row["state"] in ("found", "not_found", "unknown")
+                   for row in data["clients"]), data
+
+        status, _headers_en, raw_en = call("GET", "/api/harness-inventory/v1?lang=en",
+                                           _headers("", ck.TOKEN))
+        assert status == 200 and _json(raw_en) == data, (status, raw_en)
+    finally:
+        ck.INVENTORY_ANCHOR = old_anchor
+        close()
+
+
+@test
+def test_inventory_v18_backend_session_only_slot_and_non_macos(tmp: Path):
+    """Без сессии и с чужим kind сканер не вызывается; занятый слот и не-macOS дают шесть unknown."""
+    kit = _kit(tmp)
+    root = _inventory_root(tmp)
+    (root / "usr" / "local" / "bin" / "codex").write_text("x", encoding="utf-8")
+    ck, srv, close = _panel(tmp, kit, tmp)
+    call = _call(srv)
+    old_anchor, old_states, old_scan = ck.INVENTORY_ANCHOR, ck._inventory_states, ck._inventory_scan
+    ck.INVENTORY_ANCHOR = str(root)
+    calls = []
+    ck._inventory_states = lambda: (calls.append(1) or _inventory_unknown(ck))
+    try:
+        status, _h, _raw = call("GET", "/api/harness-inventory/v1",
+                                {"Content-Type": "application/json"})
+        assert status == 403 and calls == [], (status, calls)
+
+        token = _token(kit, ["remote:read", "remote:write", "admin"])
+        status, _h, raw = call("GET", "/api/harness-inventory/v1", _headers(token))
+        assert status == 403 and calls == [], (status, raw, calls)
+
+        knowledge = MT.new_token("knowledge", "Знания", "ivanov@corp",
+                                 ["knowledge:read"], ["alpha"], 90, kit=str(kit))["token"]
+        status, _h, raw = call("GET", "/api/harness-inventory/v1", _headers(knowledge))
+        assert status == 403 and calls == [], (status, raw, calls)
+
+        # guard когда-нибудь пропустит иной kind: маршрут обязан отказать сам.
+        with patch.object(ck.G, "remote_allowed", return_value=True), \
+                patch.object(ck.G, "endpoint_scope", return_value=""):
+            for bad_kind in (token, knowledge):
+                status, _h, raw = call("GET", "/api/harness-inventory/v1", _headers(bad_kind))
+                assert status == 403 and calls == [], (status, raw, calls)
+
+        ck._inventory_states = old_states
+        assert ck._INVENTORY_SLOT.acquire(blocking=False)
+        try:
+            status, _h, raw = call("GET", "/api/harness-inventory/v1",
+                                   _headers("", ck.TOKEN))
+            assert status == 200, (status, raw)
+            data = _json(raw)
+            assert [row["state"] for row in data["clients"]] == ["unknown"] * 6, data
+            status, _h, _raw = call("GET", "/api/ping", _headers("", ck.TOKEN))
+            assert status == 200, status
+        finally:
+            ck._INVENTORY_SLOT.release()
+
+        calls.clear()
+        ck._inventory_scan = lambda: (calls.append(1) or _inventory_unknown(ck))
+        with patch.object(ck, "_inventory_supported", return_value=False):
+            status, _h, raw = call("GET", "/api/harness-inventory/v1",
+                                   _headers("", ck.TOKEN))
+            assert status == 200 and calls == [], (status, raw, calls)
+            assert [row["state"] for row in _json(raw)["clients"]] == ["unknown"] * 6
+    finally:
+        ck._inventory_states = old_states
+        ck._inventory_scan = old_scan
+        ck.INVENTORY_ANCHOR = old_anchor
+        close()
+
+
+@test
+def test_inventory_v18_backend_exact_raw_target_matrix(tmp: Path):
+    """Два точных литерала; прочие формы с выбранным маршрутом — 400, иные — штатный исход."""
+    kit = _kit(tmp)
+    root = _inventory_root(tmp)
+    ck, srv, close = _panel(tmp, kit, tmp)
+    old_anchor, old_states = ck.INVENTORY_ANCHOR, ck._inventory_states
+    ck.INVENTORY_ANCHOR = str(root)
+    calls = []
+    ck._inventory_states = lambda: (calls.append(1) or _inventory_unknown(ck))
+    try:
+        for target in ("/api/harness-inventory/v1",
+                       "/api/harness-inventory/v1?lang=en"):
+            calls.clear()
+            status, _h, raw = _raw_call(srv, target, ck.TOKEN)
+            assert status == 200 and len(calls) == 1, (target, status, raw, calls)
+            assert _json(raw)["schema"] == 1, raw
+
+        bad = [
+            "http://localhost/api/harness-inventory/v1",
+            "/api/harness-inventory/v1;params",
+            "/api/harness-inventory/v1#frag",
+            "/api/harness-inventory/v1?lang=en#frag",
+            "/api/harness-inventory/v1?lang=en&",
+            "/api/harness-inventory/v1?lang=%65n",
+            "/api/harness-inventory/v1?",
+            "/api/harness-inventory/v1?x",
+            "/api/harness-inventory/v1?x=",
+            "/api/harness-inventory/v1?lang=",
+            "/api/harness-inventory/v1?lang=en&lang=ru",
+            "/api/harness-inventory/v1?lang=en&c=ticket",
+            "/api/harness-inventory/v1?c=ticket",
+        ]
+        for target in bad:
+            calls.clear()
+            status, _h, raw = _raw_call(srv, target, ck.TOKEN)
+            assert status == 400 and _json(raw).get("code") == "inventory_bad_target", \
+                (target, status, raw)
+            assert calls == [], (target, calls)
+
+        for target in ("//api/harness-inventory/v1",
+                       "///api/harness-inventory/v1",
+                       "/api/harness-inventory/v1/",
+                       "/api/harness-inventory%2Fv1",
+                       "/api/foo/../harness-inventory/v1"):
+            calls.clear()
+            status, _h, _raw = _raw_call(srv, target, ck.TOKEN)
+            assert status != 200 and calls == [], (target, status, calls)
+    finally:
+        ck._inventory_states = old_states
+        ck.INVENTORY_ANCHOR = old_anchor
+        close()
+
+
+@test
+def test_inventory_v18_backend_fixture_found_not_found_and_no_follow(tmp: Path):
+    """Точное имя и тип; ссылка/битая ссылка/не тот тип/цепочка и подмена дают unknown."""
+    ck = importlib.import_module("aurora_cockpit")
+    root = _inventory_root(tmp)
+    bindir = root / "usr" / "local" / "bin"
+    (bindir / "codex").write_text("x", encoding="utf-8")
+    (bindir / "pi").symlink_to(bindir / "codex")
+    (bindir / "omp").mkdir()
+    (bindir / "dsh").symlink_to(tmp / "missing")
+    states = ck._inventory_scan(str(root))
+    assert states == {"chatgpt-desktop": "found", "codex": "found", "pi": "unknown",
+                      "opencode": "not_found", "oh-my-pi": "unknown",
+                      "deepseek-harness": "unknown"}, states
+
+    for link in ("Applications", "usr", "local", "bin"):
+        case = _inventory_root(tmp, "case-" + link)
+        (case / "usr" / "local" / "bin" / "codex").write_text("x", encoding="utf-8")
+        real = tmp / ("real-" + link)
+        target = {
+            "Applications": case / "Applications",
+            "usr": case / "usr",
+            "local": case / "usr" / "local",
+            "bin": case / "usr" / "local" / "bin",
+        }[link]
+        target.rename(real)
+        target.symlink_to(real)
+        got = ck._inventory_scan(str(case))
+        if link == "Applications":
+            assert got["chatgpt-desktop"] == "unknown" and got["codex"] == "found", got
+        else:
+            assert got["codex"] == "unknown" and got["chatgpt-desktop"] == "found", got
+
+    missing = _inventory_root(tmp, "missing-bin")
+    (missing / "usr" / "local" / "bin").rmdir()
+    assert ck._inventory_scan(str(missing))["codex"] == "unknown"
+
+    notdir = _inventory_root(tmp, "notdir-bin")
+    (notdir / "usr" / "local" / "bin").rmdir()
+    (notdir / "usr" / "local" / "bin").write_text("x", encoding="utf-8")
+    assert ck._inventory_scan(str(notdir))["codex"] == "unknown"
+
+    denied = _inventory_root(tmp, "denied-apps")
+    (denied / "Applications").chmod(0)
+    try:
+        assert ck._inventory_scan(str(denied))["chatgpt-desktop"] == "unknown"
+    finally:
+        (denied / "Applications").chmod(0o755)
+
+    # Подмена после opens и до первой сверки: перечисление не начинается.
+    pre = _inventory_root(tmp, "pre-swap")
+    real_stat = os.stat
+    seen = {"n": 0}
+
+    def swap_pre(path, *args, **kwargs):
+        if path == "ChatGPT.app":
+            metadata.append(1)
+        if path == "Applications" and kwargs.get("dir_fd") is not None:
+            seen["n"] += 1
+            if seen["n"] == 1:
+                (pre / "Applications").rename(pre / "Applications.old")
+                (pre / "Applications").mkdir()
+        return real_stat(path, *args, **kwargs)
+
+    metadata = []
+    with patch.object(ck.os, "stat", side_effect=swap_pre):
+        got = ck._inventory_scan(str(pre))
+    assert got["chatgpt-desktop"] == "unknown" and metadata == [], got
+
+    # Подмена после перечисления: найденное имя не публикуется как found.
+    post = _inventory_root(tmp, "post-swap")
+    seen = {"n": 0}
+    metadata = []
+
+    def swap_post(path, *args, **kwargs):
+        if path == "ChatGPT.app":
+            metadata.append(1)
+        if path == "Applications" and kwargs.get("dir_fd") is not None:
+            seen["n"] += 1
+            if seen["n"] == 2:
+                (post / "Applications").rename(post / "Applications.old")
+                (post / "Applications").mkdir()
+        return real_stat(path, *args, **kwargs)
+
+    with patch.object(ck.os, "stat", side_effect=swap_post):
+        got = ck._inventory_scan(str(post))
+    assert got["chatgpt-desktop"] == "unknown" and metadata == [1], (got, metadata)
+
+
+class _InvEntry:
+    def __init__(self, name: str):
+        self.name = name
+
+
+class _InvIter:
+    def __init__(self, names, raise_close: bool = False):
+        self.names = list(names)
+        self.pos = 0
+        self.calls = 0
+        self.closed = 0
+        self.raise_close = raise_close
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.calls += 1
+        if self.pos >= len(self.names):
+            raise StopIteration
+        name = self.names[self.pos]
+        self.pos += 1
+        return _InvEntry(name)
+
+    def close(self):
+        self.closed += 1
+        if self.raise_close:
+            raise OSError("close")
+
+
+@test
+def test_inventory_v18_backend_budget_eof_512_and_duplicate(tmp: Path):
+    """511+EOF допустим; 512 без EOF — unknown без 513-го next; дубликат не даёт второго stat."""
+    ck = importlib.import_module("aurora_cockpit")
+    root = _inventory_root(tmp)
+    (root / "usr" / "local" / "bin" / "codex").write_text("x", encoding="utf-8")
+
+    def run(names, raise_close=False):
+        fakes = []
+        def factory(_fd):
+            fakes.append(_InvIter(names, raise_close=raise_close))
+            return fakes[-1]
+        with patch.object(ck.os, "scandir", side_effect=factory):
+            states = ck._inventory_scan(str(root))
+        return states, fakes
+
+    states, fakes = run([f"junk-{i:03d}" for i in range(511)])
+    assert len(fakes) == 2 and all(f.calls == 512 and f.closed == 1 for f in fakes), \
+        [(f.calls, f.closed) for f in fakes]
+    assert all(v == "not_found" for v in states.values()), states
+
+    states, fakes = run([f"junk-{i:03d}" for i in range(512)])
+    assert all(f.calls == 512 for f in fakes), [f.calls for f in fakes]
+    assert all(v == "unknown" for v in states.values()), states
+
+    states, fakes = run([f"junk-{i:03d}" for i in range(513)])
+    assert all(f.calls == 512 for f in fakes), [f.calls for f in fakes]
+    assert all(v == "unknown" for v in states.values()), states
+
+    real_stat = os.stat
+    meta = []
+
+    def counting(path, *args, **kwargs):
+        if path == "codex" and kwargs.get("dir_fd") is not None:
+            meta.append(1)
+        return real_stat(path, *args, **kwargs)
+
+    with patch.object(ck.os, "stat", side_effect=counting):
+        states, fakes = run(["codex", "codex"])
+    assert states["codex"] == "unknown" and len(meta) == 1, (states, len(meta))
+    assert all(f.closed == 1 for f in fakes), [f.closed for f in fakes]
+
+
+@test
+def test_inventory_v18_backend_cleanup_errors_and_independent_branches(tmp: Path):
+    """Сбой cleanup даёт unknown, не отменяет остальные close и освобождает слот."""
+    ck = importlib.import_module("aurora_cockpit")
+    root = _inventory_root(tmp)
+    (root / "usr" / "local" / "bin" / "codex").write_text("x", encoding="utf-8")
+    old_anchor = ck.INVENTORY_ANCHOR
+    ck.INVENTORY_ANCHOR = str(root)
+    try:
+        with patch.object(ck.os, "scandir", side_effect=lambda _fd: _InvIter([], raise_close=True)):
+            states = ck._inventory_states()
+        assert all(v == "unknown" for v in states.values()), states
+        assert not ck._INVENTORY_SLOT.locked()
+
+        real_close = os.close
+        closed = []
+
+        def bad_close(fd):
+            closed.append(fd)
+            if len(closed) == 1:
+                raise OSError("close")
+            return real_close(fd)
+
+        with patch.object(ck.os, "close", side_effect=bad_close):
+            states = ck._inventory_states()
+        assert states["chatgpt-desktop"] == "unknown", states
+        assert states["codex"] == "found", states
+        assert len(closed) >= 5, closed
+        assert not ck._INVENTORY_SLOT.locked()
+    finally:
+        ck.INVENTORY_ANCHOR = old_anchor
