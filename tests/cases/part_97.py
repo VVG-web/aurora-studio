@@ -230,11 +230,22 @@ def test_web_setup_keeps_a_seed_only_in_the_cache_and_answers_redacted(tmp: Path
         # Синк читает файл плоским словарём (`web_export.py`), обёртку не понимает.
         assert cache[AS.web_seed_key(redacted, qhash)] == seed, cache
         if os.name == "nt":
+            W = importlib.import_module("web_export")
             stored_key = key_path.read_bytes()
-            subprocess.run(["icacls", str(key_path), "/grant", "*S-1-5-32-545:(R)"],
-                           check=True, capture_output=True)
-            assert AS.load_web_query_key(root, create=True) is None, "ключ с явным доступом группы принят"
-            assert key_path.read_bytes() == stored_key, "ключ заменён после отказа"
+            cwd = Path.cwd()
+            os.chdir(root)
+            try:
+                assert W.load_query_key(create=False) == stored_key
+                for path in (key_path.parent, key_path):
+                    subprocess.run(["icacls", str(path), "/grant", "*S-1-5-32-545:(R)"],
+                                   check=True, capture_output=True)
+                    assert AS.load_web_query_key(root, create=True) is None, "явный доступ группы принят"
+                    assert W.load_query_key(create=True) == b"", "sync принял открытый ключ"
+                    assert key_path.read_bytes() == stored_key, "ключ заменён после отказа"
+                    subprocess.run(["icacls", str(path), "/remove:g", "*S-1-5-32-545"],
+                                   check=True, capture_output=True)
+            finally:
+                os.chdir(cwd)
         else:
             os.chmod(key_path, 0o644)
             assert AS.load_web_query_key(root, create=False) is None, "ключ 0644 принят"
@@ -264,6 +275,16 @@ def test_web_seed_storage_refuses_redirected_windows_project_state(tmp: Path):
             assert list(outside.iterdir()) == [], "произошла запись за пределами проекта"
         finally:
             component.rmdir()
+    (outside / "actual").mkdir()
+    alias = tmp / "prefix"
+    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(outside)],
+                   check=True, capture_output=True)
+    try:
+        assert AS.load_web_query_key(alias / "actual", create=True) is None
+        assert not AS.save_web_seed_cache(alias / "actual", {"https://example.test/#-": "https://example.test/"})
+        assert not (outside / "actual" / ".aurora").exists()
+    finally:
+        alias.rmdir()
 
 
 @test

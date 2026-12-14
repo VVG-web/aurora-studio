@@ -629,6 +629,10 @@ def load_query_key(create: bool = True, *, area=None) -> bytes:
     path = QUERY_KEY
     if area:
         area.check(os.path.abspath(path))
+    if os.name == "nt":
+        from aurora_setup import load_web_query_key
+
+        return load_web_query_key(os.getcwd(), create=create) or b""
     try:
         with open(path, "rb") as f:
             data = f.read()

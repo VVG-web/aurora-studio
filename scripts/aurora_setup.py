@@ -20,7 +20,7 @@
 """
 from __future__ import annotations
 import argparse, hashlib, hmac, json, os, re, secrets, sys, tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -155,7 +155,7 @@ def _win_seed_fs():
 @contextmanager
 def _win_seed_directory(project, name, *, create):
     from web_winfs import (DIRECTORY_LIST, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD,
-                           READ_CONTROL, WRITE_DAC, WRITE_OWNER)
+                           READ_CONTROL, TRAVERSE, WRITE_DAC, WRITE_OWNER)
 
     def open_directory(parent, component, access, *, private=False):
         try:
@@ -167,9 +167,16 @@ def _win_seed_directory(project, name, *, create):
 
     fs = _win_seed_fs()
     access = DIRECTORY_LIST | (FILE_ADD_SUBDIRECTORY if create else 0)
-    with fs.directory(os.path.abspath(project), mutate=create) as root:
+    # Закрепляем и проверяем каждый компонент, включая предков корня проекта.
+    drive, *parts = Path(os.path.abspath(project)).parts
+    with ExitStack() as parents:
+        root = parents.enter_context(fs.directory(drive, mutate=create and not parts))
         fs.require_local(root)
-        with fs.owned(open_directory(root, ".aurora", access)) as aurora:
+        for i, part in enumerate(parts):
+            rights = access if i == len(parts) - 1 else DIRECTORY_LIST
+            root = parents.enter_context(fs.owned(fs.open_at(root, part, rights | TRAVERSE, directory=True)))
+            fs.identity(root)
+        with fs.owned(open_directory(root, ".aurora", access | TRAVERSE)) as aurora:
             fs.identity(aurora)
             child_access = DIRECTORY_LIST | READ_CONTROL
             if create:
@@ -181,18 +188,26 @@ def _win_seed_directory(project, name, *, create):
                 yield fs, directory
 
 
-def _win_read_seed(fs, directory, name, size=-1):
-    from web_winfs import FILE_GENERIC_READ, user_sid
+def _win_verify_private(fs, handle):
+    from web_winfs import user_sid
+
+    sid = user_sid()
+    aliases = {"S-1-5-18": "SY", "S-1-5-19": "LS", "S-1-5-20": "NS"}
+    candidates = {sid, "LA" if sid.endswith("-500") else aliases.get(sid, sid)}
+    match = re.fullmatch(r"O:([^:]+)D:P(?:AI)?\(A;(?:OICI)?;FA;;;([^()]+)\)", fs.private_sddl(handle))
+    if not match or not all(principal in candidates for principal in match.groups()):
+        raise PermissionError("web seed DACL")
+
+
+def _win_read_seed(fs, directory, name, size=-1, *, private_directory=False):
+    from web_winfs import FILE_GENERIC_READ
 
     handle = fs.open_at(directory, name, FILE_GENERIC_READ, share=1)
     try:
         fs.identity(handle, directory=False)
-        sid = user_sid()
-        aliases = {"S-1-5-18": "SY", "S-1-5-19": "LS", "S-1-5-20": "NS"}
-        candidates = {sid, "LA" if sid.endswith("-500") else aliases.get(sid, sid)}
-        match = re.fullmatch(r"O:([^:]+)D:P(?:AI)?\(A;(?:OICI)?;FA;;;([^()]+)\)", fs.private_sddl(handle))
-        if not match or not all(principal in candidates for principal in match.groups()):
-            raise PermissionError("web seed DACL")
+        if private_directory:
+            _win_verify_private(fs, directory)
+        _win_verify_private(fs, handle)
         fd = fs.adopt(handle, os.O_RDONLY)
     except BaseException:
         fs.close(handle)
@@ -207,6 +222,7 @@ def _win_write_seed(fs, directory, name, data, *, replace):
     tmp = f".{name}.{secrets.token_hex(8)}.tmp"
     handle = fs.open_at(directory, tmp, FILE_GENERIC_WRITE | DELETE, create=True, private=True, share=1)
     try:
+        _win_verify_private(fs, handle)
         fd = fs.adopt(handle, os.O_WRONLY)
     except BaseException:
         with fs.owned(handle):
@@ -229,15 +245,16 @@ def _win_write_seed(fs, directory, name, data, *, replace):
 def _win_query_key(project, path, create):
     try:
         with _win_seed_directory(project, "state", create=False) as (fs, directory):
-            return _win_read_seed(fs, directory, path.name, 33)
+            return _win_read_seed(fs, directory, path.name, 33, private_directory=True)
     except FileNotFoundError:
         if not create:
             return None
     with _win_seed_directory(project, "state", create=True) as (fs, directory):
         try:
-            return _win_read_seed(fs, directory, path.name, 33)
+            return _win_read_seed(fs, directory, path.name, 33, private_directory=True)
         except FileNotFoundError:
             fs.protect_directory(directory)
+            _win_verify_private(fs, directory)
             data = secrets.token_bytes(32)
             _win_write_seed(fs, directory, path.name, data, replace=False)
             return data
