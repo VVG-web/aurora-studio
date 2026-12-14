@@ -19,7 +19,7 @@
 либо ответы подаются в stdin построчно.
 """
 from __future__ import annotations
-import argparse, hashlib, hmac, json, os, re, secrets, subprocess, sys, tempfile
+import argparse, hashlib, hmac, json, os, re, secrets, sys, tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -143,47 +143,15 @@ def _web_query_key_path(project) -> Path:
     return Path(project) / ".aurora" / "state" / "web_query.key"
 
 
-def _win_user() -> str:
-    """Полное имя пользователя процесса (`HOST\\user`), а не короткое `RUNNER~1`."""
-    try:
-        r = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"],
-                           capture_output=True, text=True, timeout=30)
-        if r.returncode != 0:
-            return ""
-        row = (r.stdout or "").strip().splitlines()[-1]
-        user = row.split(",", 1)[0].strip().strip('"')
-        return user if "\\" in user else ""
-    except (OSError, subprocess.SubprocessError, IndexError):
-        return ""
-
-
 def _win_restrict(path: Path, directory: bool = False) -> bool:
-    """DACL только текущего пользователя (Windows). Ошибка — False, ключ не создаётся.
+    """Закрыть DACL для всех, кроме текущего пользователя, до записи секрета."""
+    from web_winfs import set_private_dacl
 
-    На POSIX ничего не делает: права задаёт `chmod`. Аргументы передаются списком, без
-    shell: имя пользователя из окружения, а не литерал `%USERNAME%` в командной строке.
-    """
-    if os.name != "nt":
-        return True
-    user = _win_user()
-    if not user:
-        return False
     try:
-        r = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
-                           capture_output=True, text=True, timeout=30)
-        if r.returncode != 0:
-            return False
-        # `icacls` подтверждает, что FullControl не унаследован и принадлежит только user.
-        # PowerShell на Windows Server 2025 в CI не грузит модуль Security, поэтому
-        # проверка остаётся на ASCII-кодах прав icacls, а не на локализованных именах.
-        q = subprocess.run(["icacls", str(path)], capture_output=True, text=True, timeout=30)
-        if q.returncode != 0:
-            return False
-        grants = [ln for ln in (q.stdout or "").splitlines()
-                  if user.casefold() in ln.casefold() and "(F)" in ln]
-        return len(grants) == 1 and "(I)" not in grants[0]
-    except (OSError, subprocess.SubprocessError):
+        set_private_dacl(path, directory=directory)
+    except OSError:
         return False
+    return True
 
 
 def load_web_query_key(project, create: bool = False):
@@ -228,10 +196,10 @@ def load_web_query_key(project, create: bool = False):
         data = secrets.token_bytes(32)
         fd, tmp = tempfile.mkstemp(prefix=".web_query.", dir=str(state))
         try:
-            os.chmod(tmp, 0o600)
-            if os.name == "nt" and not _win_restrict(Path(tmp)):
-                raise OSError("DACL")
             with os.fdopen(fd, "wb") as f:
+                os.chmod(tmp, 0o600)
+                if os.name == "nt" and not _win_restrict(Path(tmp)):
+                    raise OSError("DACL")
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
@@ -301,10 +269,10 @@ def save_web_seed_cache(project, cache: dict) -> bool:
         text = json.dumps(cache, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         fd, tmp = tempfile.mkstemp(prefix=".web_seeds.", dir=str(path.parent))
         try:
-            os.chmod(tmp, 0o600)
-            if os.name == "nt" and not _win_restrict(Path(tmp)):
-                raise OSError("DACL")
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                os.chmod(tmp, 0o600)
+                if os.name == "nt" and not _win_restrict(Path(tmp)):
+                    raise OSError("DACL")
                 f.write(text)
                 f.flush()
                 os.fsync(f.fileno())

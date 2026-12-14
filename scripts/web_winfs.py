@@ -1,4 +1,4 @@
-"""Windows handle-relative I/O for web Apply. No name-based mutation fallback."""
+"""Windows filesystem and private DACL helpers for web storage."""
 from __future__ import annotations
 
 import ctypes as C
@@ -93,6 +93,60 @@ def user_sid():
             k.LocalFree(C.cast(text, HANDLE))
     finally:
         k.CloseHandle(token)
+
+
+@lru_cache(maxsize=1)
+def _private_dacl_api():
+    kernel = C.WinDLL("kernel32", use_last_error=True)
+    security = C.WinDLL("advapi32", use_last_error=True)
+    return (
+        _bind(kernel, "CreateFileW", HANDLE, C.c_wchar_p, U32, U32, HANDLE, U32, U32, HANDLE),
+        _bind(kernel, "GetFileInformationByHandleEx", I32, HANDLE, I32, HANDLE, U32),
+        _bind(kernel, "CloseHandle", I32, HANDLE),
+        _bind(kernel, "LocalFree", HANDLE, HANDLE),
+        _bind(security, "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+              I32, C.c_wchar_p, U32, HANDLE, HANDLE),
+        _bind(security, "GetSecurityDescriptorDacl", I32, HANDLE, HANDLE, HANDLE, HANDLE),
+        _bind(security, "SetSecurityInfo", U32, HANDLE, I32, U32, HANDLE, HANDLE, HANDLE, HANDLE),
+    )
+
+
+def set_private_dacl(path, *, directory):
+    """Replace the DACL on this file/directory with one allow ACE for the process SID."""
+    open_file, file_info, close, free, from_sddl, get_dacl, set_security = _private_dacl_api()
+    sid = user_sid()
+    descriptor = HANDLE()
+    if not from_sddl(f"D:P(A;;FA;;;{sid})", 1, C.byref(descriptor), None):
+        raise C.WinError(C.get_last_error())
+    try:
+        acl, present, defaulted = HANDLE(), I32(), I32()
+        if not get_dacl(descriptor, C.byref(present), C.byref(acl), C.byref(defaulted)):
+            raise C.WinError(C.get_last_error())
+        if not present.value or not acl.value:
+            raise WinFSError(errno.EACCES, "missing private DACL")
+        path = os.path.abspath(path)
+        if not path.startswith("\\\\"):
+            path = "\\\\?\\" + path
+        elif not path.startswith("\\\\?\\"):
+            path = "\\\\?\\UNC\\" + path[2:]
+        handle = open_file(path, 0x40000, SHARE_ALL, None, 3,  # WRITE_DAC, OPEN_EXISTING
+                           BACKUP_SEMANTICS | OPEN_REPARSE_POINT, None)
+        if handle in (None, HANDLE(-1).value):
+            raise C.WinError(C.get_last_error())
+        try:
+            attrs = (U32 * 2)()
+            if not file_info(handle, FILE_ATTRIBUTE_TAG_INFO, C.byref(attrs), C.sizeof(attrs)):
+                raise C.WinError(C.get_last_error())
+            if attrs[0] & 0x400 or bool(attrs[0] & 0x10) != directory:
+                raise WinFSError(errno.EINVAL, "unexpected object kind or reparse point")
+            # SE_FILE_OBJECT, PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+            error = set_security(handle, 1, 0x80000004, None, None, acl, None)
+            if error:
+                raise C.WinError(error)
+        finally:
+            close(handle)
+    finally:
+        free(descriptor)
 
 
 class WinFS:

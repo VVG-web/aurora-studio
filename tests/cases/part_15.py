@@ -372,7 +372,10 @@ def test_issue_forms_ask_for_os_and_a_version_from_the_changelog(tmp: Path):
             assert chunk.startswith("dropdown"), f"{name}: «{field}» не выпадающий список"
             assert re.search(r"(?m)^      required: true", chunk), f"{name}: «{field}» не обязателен"
         os_opts = re.findall(r'(?m)^        - (.+)$', blocks["os"])
-        assert os_opts == ["Windows", "macOS", "Linux"], f"{name}: ОС {os_opts}"
+        supported = ["Windows", "macOS"]
+        if name == "bug_report.yml":
+            supported.append("Linux — инфраструктура / infrastructure only")
+        assert os_opts == supported, f"{name}: ОС {os_opts}"
         ver_opts = re.findall(r'(?m)^        - "([^"]+)"$', blocks["version"])
         assert len(ver_opts) == mod.KEEP + 1 and ver_opts[-1] == mod.OLD, f"{name}: версии {ver_opts}"
         assert [tuple(map(int, v.split("."))) for v in ver_opts[:-1]] == sorted(

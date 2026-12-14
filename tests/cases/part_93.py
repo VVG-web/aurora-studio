@@ -723,8 +723,10 @@ def test_ci_installs_fresh_extras_without_quarantine_and_audits_them(tmp: Path):
     """canary ставит надстройку без паузы (он и нужен, чтобы видеть свежее), следит за уязвимостями и не краснит из-за них."""
     text = (KIT / ".github" / "workflows" / "canary.yml").read_text(encoding="utf-8")
     assert "--venv-install --no-quarantine" in text
-    step = text[text.index("Known vulnerabilities in the extras venv"):]
-    step = step[:step.index("- name: Adapter self-check")]
-    assert "continue-on-error: true" in step and "pip-audit" in step, step
+    start = text.index("if ! (python -m pip install --quiet pip-audit")
+    stop = text.index("\n          fi", start)
+    audit = text[start:stop]
+    assert "pip freeze --all" in audit and "pip-audit --requirement" in audit, audit
+    assert "then\n            echo \"::warning::" in audit, audit
     assert "requirements-latest.txt" in text and "pip install --quiet -r requirements.txt" not in text, \
         "canary ставит закреплённый requirements.txt и свежих версий bs4 не увидит"

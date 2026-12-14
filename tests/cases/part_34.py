@@ -102,7 +102,7 @@ def test_the_feature_button_opens_the_feature_form(tmp: Path):
     """«Предложить улучшение» — форма «Предложение» с версией, ОС и разделом, откуда
     нажали; без известного репозитория — репозиторий кита по умолчанию."""
     form = _form("feature_request.yml")
-    url = _issue_url(tmp, "feature", {"version": "1.169.0", "os": "Linux", "python": "3.12.4"},
+    url = _issue_url(tmp, "feature", {"version": "1.169.0", "os": "Windows", "python": "3.12.4"},
                      view="about")
     u = urlparse(url)
     q = {k: v[0] for k, v in parse_qs(u.query).items()}
@@ -111,17 +111,23 @@ def test_the_feature_button_opens_the_feature_form(tmp: Path):
     assert set(q) - {"template"} <= set(form), f"полей {set(q) - set(form)} в форме нет"
     assert "(about)" in q["extra"] and q["version"] == "1.169.0" and q["os"] in form["os"], q
     assert "python" not in q and "area" not in q, "в «Предложение» ушли поля, которых в нём нет"
+    for kind in ("bug", "feature"):
+        linux = _issue_url(tmp, kind, {"os": "Linux"})
+        query = parse_qs(urlparse(linux).query)
+        if kind == "bug":
+            assert query["os"] == ["Linux — инфраструктура / infrastructure only"], linux
+            assert query["os"][0] in _form("bug_report.yml")["os"], linux
+        else:
+            assert "os" not in query, linux
 
 
 @test
 def test_the_server_tells_os_python_and_repo_but_no_paths(tmp: Path):
-    """Сервер отдаёт для формы адрес репозитория кита (форк — свой), ОС подписью из формы и
-    версию Python; ОС, которой в форме нет, остаётся пустой — человек выберет сам."""
+    """Сервер отдаёт имя ОС, Python и адрес репозитория кита, но не пути проекта."""
     if str(COCKPIT) not in sys.path:
         sys.path.insert(0, str(COCKPIT))
     import aurora_cockpit as ck
     saved = (ck.kit_repo, ck.platform.system, dict(ck.CACHE))
-    form_os = _form("bug_report.yml")["os"]
     try:
         ck.kit_repo = lambda: ("acme/fork", "master", "https://github.com/acme/fork")
         for system, want in (("Darwin", "macOS"), ("Windows", "Windows"), ("Linux", "Linux"),
@@ -131,7 +137,6 @@ def test_the_server_tells_os_python_and_repo_but_no_paths(tmp: Path):
             facts = ck.issue_facts()
             assert facts["os"] == want and facts["repo"] == "https://github.com/acme/fork", facts
             assert set(facts) == {"repo", "os", "python"}, facts
-            assert not want or want in form_os, f"ОС «{want}» нет среди вариантов формы {form_os}"
     finally:
         ck.kit_repo, ck.platform.system = saved[0], saved[1]
         ck.CACHE.clear()

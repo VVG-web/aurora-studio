@@ -14,6 +14,7 @@ import importlib
 import json
 import os
 import re
+import subprocess
 import sys
 import textwrap
 
@@ -172,6 +173,12 @@ def test_web_setup_keeps_a_seed_only_in_the_cache_and_answers_redacted(tmp: Path
                        encoding="utf-8")
         seed = "https://example.com/dir/doc?access_token=SECRET&x=1#frag"
         redacted = "https://example.com/dir/doc"
+        if os.name == "nt":
+            # Отключение наследования не удаляет уже явный ACE другой группы.
+            state = root / ".aurora/state"
+            state.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["icacls", str(state), "/inheritance:d", "/grant", "*S-1-5-32-545:(OI)(CI)(RX)"],
+                           check=True, capture_output=True)
         r = _setup(ck, root, {
             "web_pages": [{"url": seed, "trusted": True}],
             "web_page_options": {redacted: {
@@ -205,13 +212,21 @@ def test_web_setup_keeps_a_seed_only_in_the_cache_and_answers_redacted(tmp: Path
 
         key_path = root / ".aurora/state/web_query.key"
         assert key_path.stat().st_size == 32
+        cache_path = root / ".aurora/cache/web_seeds.json"
         if os.name == "nt":
-            assert AS._win_restrict(key_path), "ключ доступен не только владельцу"
-            assert AS._win_restrict(key_path.parent, directory=True), "каталог ключа открыт"
+            from web_winfs import user_sid
+
+            sid = user_sid()
+            saved_acl = tmp / "dacl.txt"
+            for path in (key_path.parent, key_path, cache_path):
+                subprocess.run(["icacls", str(path), "/save", str(saved_acl)], check=True, capture_output=True)
+                sddl = next(line for line in saved_acl.read_text(encoding="utf-16").splitlines() if line.startswith("D:"))
+                match = re.fullmatch(r"D:P(?:AI)?\(A;;FA;;;([^()]+)\)", sddl)
+                assert match and (match[1] == sid or match[1] == "LA" and sid.endswith("-500")), sddl
         else:
             assert (key_path.stat().st_mode & 0o777) == 0o600
             assert (key_path.parent.stat().st_mode & 0o777) == 0o700
-        cache = json.loads((root / ".aurora/cache/web_seeds.json").read_text(encoding="utf-8"))
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
         # Синк читает файл плоским словарём (`web_export.py`), обёртку не понимает.
         assert cache[AS.web_seed_key(redacted, qhash)] == seed, cache
         if os.name != "nt":
