@@ -22,51 +22,54 @@ on:
     workflows: [engine-tests]
     types: [completed]
     branches: [master, 'release/**']
-  workflow_dispatch:
 
-# Верхний уровень — потолок для всех заданий. Здесь он обязан быть write: задание ниже
-# создаёт тег и Release, а job-level `contents: write` не может поднять потолок.
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
+  admission:
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha: ${{ steps.evidence.outputs.sha }}
+      branch: ${{ steps.evidence.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # github.sha is the trusted default-branch revision for workflow_run.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact native CI run attempt
+        id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release_evidence.py
   release:
-    # Master и release/*, и только то, что прошло проверки: PR и чужие ветки выпуска не создают.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      (github.event.workflow_run.head_branch == 'master' ||
-      startsWith(github.event.workflow_run.head_branch, 'release/')))
+    needs: admission
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      # Создать тег и Release. Больше этот workflow не получает ничего.
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v6
         with:
-          # Ровно тот коммит, что прошёл проверки (при ручном запуске — master).
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ needs.admission.outputs.sha }}
           fetch-depth: 0
-      - name: Права токена
-        run: gh api "repos/$GH_REPO" --jq '.permissions'
       - name: Выпустить версию из VERSION
         shell: bash
         env:
-          # Автоматический запуск: выпускаем ровно тот коммит, который проверял engine-tests.
-          # Ручной: вершину master, на которой workflow запустили.
-          EVENT_NAME: ${{ github.event_name }}
-          DISPATCH_SHA: ${{ github.sha }}
-          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          WORKFLOW_RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.admission.outputs.sha }}
+          WORKFLOW_RUN_HEAD_BRANCH: ${{ needs.admission.outputs.branch }}
         run: |
           set -euo pipefail
 
@@ -84,12 +87,6 @@ jobs:
             exit 0
           fi
 
-          # Что выпускаем: автоматический запуск — ровно проверенный коммит, ручной — master.
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TARGET="$DISPATCH_SHA"
-          else
-            TARGET="$WORKFLOW_RUN_HEAD_SHA"
-          fi
           if ! [[ "$TARGET" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Не удалось определить проверенный коммит: «$TARGET»"
             exit 1
@@ -103,8 +100,7 @@ jobs:
           # Старый зелёный прогон не должен выпускать версию, если ветка уже
           # ушла вперёд. Иначе повторный зелёный прогон прошлого коммита
           # ставит тег не на ту вершину.
-          if [ "$EVENT_NAME" != "workflow_dispatch" ] &&
-             [[ "$WORKFLOW_RUN_HEAD_BRANCH" == release/* ]]; then
+          if [[ "$WORKFLOW_RUN_HEAD_BRANCH" == release/* ]]; then
             git fetch --no-tags origin "+refs/heads/$WORKFLOW_RUN_HEAD_BRANCH:refs/remotes/origin/$WORKFLOW_RUN_HEAD_BRANCH"
             BRANCH_HEAD="$(git rev-parse "refs/remotes/origin/$WORKFLOW_RUN_HEAD_BRANCH")"
             if [ "$BRANCH_HEAD" != "$TARGET" ]; then
@@ -117,8 +113,7 @@ jobs:
           # Зелёный release/* выпускает без второго полного прогона: сначала
           # fast-forward master до проверенного коммита. Только если master —
           # предок TARGET, иначе ветка разошлась и выпуск остановлен.
-          if [ "$EVENT_NAME" != "workflow_dispatch" ] &&
-             [[ "$WORKFLOW_RUN_HEAD_BRANCH" == release/* ]]; then
+          if [[ "$WORKFLOW_RUN_HEAD_BRANCH" == release/* ]]; then
             git fetch --no-tags origin "+refs/heads/master:refs/remotes/origin/master"
             MASTER_BEFORE="$(git rev-parse refs/remotes/origin/master)"
             if [ "$MASTER_BEFORE" != "$TARGET" ]; then

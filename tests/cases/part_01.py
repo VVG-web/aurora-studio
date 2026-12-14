@@ -1574,13 +1574,14 @@ def test_no_private_terms_in_tracked_files(tmp: Path):
     terms = _kit_private_terms(terms_file)
     if not terms:
         return
+    import hashlib
     # Отслеживаемые ПЛЮС ещё не добавленные, но и не игнорируемые. Новый файл до первого
     # `git add` проверкой не виден — и уезжает в коммит с внутренними названиями внутри.
     # Так и вышло: `kb_translit.py` прошёл прогон зелёным, а хук отклонил push.
-    tracked = subprocess.run(["git", "ls-files"], cwd=str(KIT),
-                             capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.split()
-    fresh = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"],
-                           cwd=str(KIT), capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.split()
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=KIT, text=True,
+                                      encoding="utf-8", errors="replace").rstrip("\0").split("\0")
+    fresh = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"],
+                                    cwd=KIT, text=True, encoding="utf-8", errors="replace").rstrip("\0").split("\0")
     tracked = list(dict.fromkeys(tracked + fresh))
     rx = term_regex(terms)
     hits = []
@@ -1592,10 +1593,10 @@ def test_no_private_terms_in_tracked_files(tmp: Path):
         if rel.startswith(("tests/corpus/",   # корпус синтетический, домена в нём нет
                            "cockpit/vendor/")):  # чужой код: мы его не пишем и не правим
             continue
+        location = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:12]
         for n, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-            m = rx.search(line)
-            if m and "test_structure_spots" not in line:
-                hits.append(f"{rel}:{n} — «{m.group(0)}»")
+            if rx.search(line) and "test_structure_spots" not in line:
+                hits.append(f"{location}:{n}")
     assert not hits, ("внутренние названия попали в отслеживаемые файлы:\n    "
                       + "\n    ".join(hits[:15])
                       + "\n  Обезличьте текст, а привязку к проекту держите в local/")
@@ -1624,9 +1625,8 @@ def test_no_private_terms_in_commit_messages(tmp: Path):
         if "\x00" not in entry:
             continue
         sha, body = entry.split("\x00", 1)
-        m = rx.search(body)
-        if m:
-            hits.append(f"{sha.strip()[:8]} — «{m.group(0)}»")
+        if rx.search(body):
+            hits.append(sha.strip()[:12])
     assert not hits, ("внутренние названия в сообщениях коммитов:\n    "
                       + "\n    ".join(hits[:10])
                       + "\n  Историю придётся переписывать: git rebase -i / filter-branch."

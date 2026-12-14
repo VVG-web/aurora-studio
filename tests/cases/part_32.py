@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import shutil
 import sys
 import time
@@ -112,6 +113,7 @@ def test_the_console_tree_nests_cron_route_and_command(_t):
     end = ui.index("const LIVE_COLLAPSED", start)
     source = ui[start:end]
     if not shutil.which("node"):
+        assert os.environ.get("AURORA_CI_NATIVE") != "1", "native CI requires Node"
         return
     script = """
 const assert = require("assert");

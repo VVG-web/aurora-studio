@@ -112,8 +112,9 @@ Bugs and ideas are accepted as issues: **New issue** → "Bug" or "Feature reque
 `.github/ISSUE_TEMPLATE/`; blank issues are off). The forms ask for the kit version, OS and steps to reproduce, and remind
 the reporter not to post customer data — the same rule as for commits.
 
-Both forms require the operating system (Windows, macOS, Linux) and the kit version: the five latest versions from
-`CHANGELOG.md` plus `old` for everything older. GitHub cannot pull dropdown options by itself, so after `CHANGELOG.md`
+Both forms require the kit version and a supported OS (Windows or macOS).
+The bug form also has a Linux infrastructure option. The version list contains the five latest
+versions from `CHANGELOG.md` plus `old`. GitHub cannot pull dropdown options by itself, so after `CHANGELOG.md`
 changes in `master` the `issue-form-versions` workflow rewrites the list (the script is
 `.github/scripts/issue_form_versions.py`). The lines between `# versions:begin` and `# versions:end` in the forms are not
 edited by hand.
@@ -219,25 +220,22 @@ corpus, otherwise it will come back. A bug found by hand is closed by a check th
 established first, not guessed from the symptom.
 A test without `@test` and an `assert` with `or True` / a degenerate `or` fail the invariant; in parts ≥14 write new `assert`s with a message.
 
-CI (`.github/workflows/test.yml`; do not rename the `engine-tests` workflow: `release.yml` depends on it):
-`preflight` runs the release check, quality gate, `compileall`, ruff and the platform rules; `tests` runs three shards of
-the full suite on Python 3.14; `floor` compiles and runs the full suite
-on the lowest supported 3.11 (blocks the release); `newer-python` compiles and runs the full suite on 3.12 and 3.13 (non-blocking for now); `legacy-310` compiles and runs `--smoke` on 3.10, does not block and goes
-away after 2027-04; `windows` (3.12, three shards) blocks the release as before: `release.yml` takes only the `success`
-result, and a job with `continue-on-error` does not affect it; `windows-314` (3.14, three shards) and `macos` (3.14) are
-non-blocking for now (`continue-on-error`) and become blocking after stable green runs.
+`engine-tests` requires `windows` (Python 3.12), `macos` (3.14), and `floor`
+(3.11 on both systems), each split into three shards. The quality gate runs once
+on each supported OS. Ubuntu runs infrastructure checks only: static preflight,
+authorship, secrets, the tree and history. Product acceptance runs on Windows and macOS only.
+
+The separate `engine-diagnostics` workflow cannot block a release: `newer-python`
+(3.12 and 3.13), `legacy-310` (until 2027-04), `windows-314`, and `adapter-live`.
 
 Pinning and drift: actions are referenced by version (`@v6`), not by branch; the `beautifulsoup4`, `markdownify` and `ruff`
 versions for CI live in `.github/requirements-ci.txt` (installed with `-c`; `requirements.txt` pins `beautifulsoup4` and `markdownify` to the same versions — mirrors are compared byte for byte — so bumping those two changes both files, and a part 93 test compares them), updates to
-the actions and to that file come from Dependabot (`.github/dependabot.yml`: monthly, one PR per ecosystem, new releases wait 7 days); node is installed with a version (LTS 24), otherwise
-the JS checks are silently skipped. The `adapter-live` job (Linux and Windows, non-blocking) installs the Pydantic AI venv with the engine's real
-install (`agent_core.py --venv-install` under a temporary HOME on the runner: the real install path is exercised: venv, pip, install and the adapter compatibility check (a separate test covers the rollback); no
-per-OS branching in YAML, the venv paths go to `GITHUB_ENV` before the install, and the self-check and live checks still run after a red install), runs `--selfcheck` and three live checks; `AURORA_REQUIRE_VENV=1` turns a skip without a venv into a failure, and
-`AURORA_ADAPTER_VENV` sets the venv directory (locally the checks use the real `~/.aurora/venv`, read-only); the live MCP check does not depend on the code page (a Windows
-cp1252 pipe is simulated by the test itself). The weekly
-`canary.yml` (a separate workflow, it does not affect the release) runs everything on the latest versions with no constraints and
-opens an issue when red.
-The update scenarios from past releases (`tests/cases/part_40.py`) take the releases from git tags, and a shallow clone has none: `AURORA_REQUIRE_TAGS=1` turns a skip without tags into a failure, and in the main CI job it is set together with `fetch-depth: 0` on `actions/checkout`. Without the full history (`fetch-depth: 0`) a job that needs these scenarios would quietly check less than it seems. The Windows jobs still run without tags (`windows-314` gets the history to show a green run before the blocking `windows` does).
+the actions and to that file come from Dependabot (`.github/dependabot.yml`: monthly, one PR per ecosystem, new releases wait 7 days).
+Native checks require Node LTS 24, pandoc, the full checkout, the migration
+snapshot and historical tags (`AURORA_REQUIRE_TAGS=1`). `adapter-live` on Windows
+and macOS checks the actual Pydantic AI installation and live scenarios using a
+temporary HOME. The weekly `canary.yml` checks fresh dependencies on macOS and
+reports failures without affecting releases.
 
 A Dependabot PR is red in the `authors` check by design: its commits are signed `dependabot[bot]`, and an author must be a person.
 Do not merge such a PR with the button (master would get a commit by a bot author, `engine-tests` on master would go red and the
@@ -362,12 +360,11 @@ own in the project's `Templates/`. The passport, the check codes and the `kb:car
   title `vX.Y.Z — the gist` and the text come from that version's entry in `CHANGELOG.md`; no entry — no
   release, and the workflow fails with a clear error. You do not
   need to tag by hand; if you did and it points at the same verified commit, the Release lands on it, while a
-  foreign tag is never overwritten. The workflow never overwrites an existing tag or Release, so running it again
-  is safe. To repeat a release by hand — Actions → release → Run workflow on `master`; to switch it off — delete
-  the file or disable the workflow in the Actions tab.
+  foreign tag is never overwritten. The workflow never overwrites an existing tag or Release.
+  To recover, rerun the original automatic attempt (`Re-run jobs`). A separate manual dispatch
+  cannot publish a release.
 - **Fast release loop** is described in [RELEASE_PROCESS.md](RELEASE_PROCESS.md): `preflight` before the heavy
-  jobs, three Ubuntu shards, cancellation of superseded runs, and a green `release/*` branch that fast-forwards
-  `master` and creates the tag without a second full run on `master`.
+  jobs, native Windows and macOS shards, cancellation of superseded runs, and release from the exact tested SHA.
 - Before a release these are green: `tests/run_tests.py`, `kit_commands.py --check`, `kit_i18n.py --check`.
 - The `Development/` folder (the QA kitchen: cases, scenarios, run journals) does not ride in the kit's git; it is mounted as a
   worktree of the `development` branch: `git worktree add Development development`.

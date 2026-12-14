@@ -77,7 +77,7 @@ body:
       options:
         - Windows
         - macOS
-        - Linux
+        - Linux — инфраструктура / infrastructure only
     validations:
       required: true
   - type: input

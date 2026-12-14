@@ -1241,7 +1241,7 @@ def test_ci_gate_takes_the_names_list_from_a_repository_secret(tmp: Path):
         return subprocess.run([sys.executable, str(script), base, head], cwd=str(repo), capture_output=True,
                               text=True, encoding="utf-8", errors="replace", env={**clean, **env})
     cp = ci(f"в тексте {term}\n", "правка", PRIVATE_TERMS=term + "\n")
-    assert cp.returncode == 1 and term in cp.stderr, cp.stdout + cp.stderr
+    assert cp.returncode == 1 and term not in cp.stdout + cp.stderr, cp.stdout + cp.stderr
     assert (repo / "local/private_terms.txt").read_text(encoding="utf-8").strip() == term
     (repo / "local/private_terms.txt").write_text("Другое\n", encoding="utf-8")     # уже есть — не затирается
     cp = ci(f"снова {term}\n", "ещё", PRIVATE_TERMS=term)
@@ -1251,8 +1251,24 @@ def test_ci_gate_takes_the_names_list_from_a_repository_secret(tmp: Path):
     cp = ci(f"{term} без секрета\n", "без секрета")
     assert cp.returncode == 0 and "::warning::" in cp.stdout and "PRIVATE_TERMS" in cp.stdout, cp.stdout + cp.stderr
     cp = ci(f"{_gh()}\n", "токен")
-    assert cp.returncode == 1 and "github-token" in cp.stderr and _gh() not in cp.stdout + cp.stderr, \
-        cp.stdout + cp.stderr
+    assert cp.returncode == 1 and _gh() not in cp.stdout + cp.stderr, cp.stdout + cp.stderr
+    cp = ci("обычный текст\n", "строгий допуск", REQUIRE_PRIVATE_TERMS="1")
+    assert cp.returncode == 2 and "required for a release-eligible push" in cp.stderr, cp.stdout + cp.stderr
+    from unittest.mock import patch
+    from cases import part_01
+    (repo / "local").mkdir(exist_ok=True)
+    (repo / "local/private_terms.txt").write_text(term, encoding="utf-8")
+    (repo / f"{term} with spaces.txt").write_text(term, encoding="utf-8")
+    _git_in(repo, "add", "-A")
+    _git_in(repo, "commit", "-qm", f"синтетическое совпадение: {term}")
+    with patch.object(part_01, "KIT", repo):
+        for scan in (part_01.test_no_private_terms_in_tracked_files, part_01.test_no_private_terms_in_commit_messages):
+            try:
+                scan(tmp)
+            except AssertionError as exc:
+                assert term not in str(exc), str(exc)
+            else:
+                raise AssertionError(f"redacted scan missed the synthetic secret: {scan.__name__}")
     wf = (KIT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
     job = wf[wf.index("  secrets:"):wf.index("  floor:")]
     assert ".github/scripts/scan_pushed.py" in job and "PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}" in job \
@@ -1446,13 +1462,11 @@ def test_pre_commit_secret_check_reads_only_settings_places_and_sees_mcp_and_hea
 
 @test
 def test_ci_writes_the_private_names_list_before_the_full_suite_and_hook_texts_mention_secrets(tmp: Path):
-    """BL-SEC-18 (проход 2): задание tests пишет `local/private_terms.txt` из секрета PRIVATE_TERMS до полного набора
-    (иначе проверки части 01 тихо выходят) или предупреждает; описание хука в панели и страница wiki про хуки
-    говорят про остановку коммита с секретом и про коды выхода проверки секретов."""
+    """BL-SEC-18: CI проверяет дерево и историю в secrets; хук документирует границы."""
     wf = (KIT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
-    job = wf[wf.index("  tests:"):wf.index("  authors:")]
-    assert job.index("PRIVATE_TERMS") < job.index("name: Full suite") and "private_terms.txt" in job \
-        and "::warning::" in job, job
+    job = wf[wf.index("  secrets:"):wf.index("  floor:")]
+    assert job.index("scan_pushed.py") < job.index('only="no private terms in"')
+    assert "REQUIRE_PRIVATE_TERMS:" in job
     import json
     for lang, word in (("ru", "секрет"), ("en", "secret")):
         cat = json.loads((KIT / "cockpit/modules/install/i18n" / f"{lang}.json").read_text(encoding="utf-8"))

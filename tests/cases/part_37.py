@@ -136,40 +136,29 @@ def test_live_adapter_checks_cannot_be_skipped_silently_in_ci(tmp: Path):
 
 @test
 def test_ci_matrix_pins_versions_and_runs_the_live_venv(tmp: Path):
-    """CI (BL-LCY-06): ОС ubuntu/macos/windows, Python 3.10 (с предупреждением) и 3.13+, ниже 3.10 нет;
-    действия закреплены версией (не веткой), тестовые зависимости и ruff — в requirements-ci.txt;
-    node объявлен; задание adapter-live ставит venv надстройки и требует его; canary по расписанию
-    не входит в engine-tests (иначе release.yml выпускал бы по расписанию)."""
+    """Установщики, версии Python и живой адаптер не теряются при разнесении workflow."""
     wf_dir = KIT / ".github" / "workflows"
     text = (wf_dir / "test.yml").read_text(encoding="utf-8")
     jobs = _workflow_jobs(text)
-    assert {"tests", "floor", "newer-python", "legacy-310", "windows", "macos", "adapter-live"} <= set(jobs), set(jobs)
-    # ОС и версии Python
-    assert re.search(r"runs-on:\s*macos-", jobs["macos"]) and re.search(r"runs-on:\s*windows-", jobs["windows"])
-    assert re.search(r"runs-on:\s*ubuntu-", jobs["tests"])
-    versions = set(re.findall(r'python-version:\s*"?(\d+\.\d+)"?', text)) \
-        | set(re.findall(r'"(3\.\d+)"', jobs["newer-python"]))
-    nums = {tuple(int(x) for x in v.split(".")) for v in versions}
-    assert (3, 10) in nums and any(v >= (3, 13) for v in nums), f"в матрице нет 3.10 или 3.13+: {sorted(nums)}"
-    assert all(v >= (3, 10) for v in nums), f"CI проверяет Python ниже 3.10, который не поддерживается: {sorted(nums)}"
+    diag = (wf_dir / "diagnostics.yml").read_text(encoding="utf-8")
+    jobs.update(_workflow_jobs(diag))
+    native = (wf_dir.parent / "actions" / "native-tests" / "action.yml").read_text(encoding="utf-8")
+    assert "node-version:" in native and 'AURORA_REQUIRE_TAGS: "1"' in text, \
+        "native checks require pinned Node and historical tags"
     # у каждого задания есть timeout, у каждого действия — версия или sha, но не ветка
     for name, body in jobs.items():
         assert "timeout-minutes:" in body, f"у задания {name} нет timeout-minutes"
     for f in sorted(wf_dir.glob("*.yml")):
         for ref in re.findall(r"(?m)^\s*-?\s*uses:\s*(\S+)", f.read_text(encoding="utf-8")):
-            action, _, ver = ref.partition("@")
-            assert re.fullmatch(r"v\d+(\.\d+){0,2}|[0-9a-f]{40}", ver), f"{f.name}: {ref} — ссылка не закреплена версией или sha"
-    # node с версией в заданиях, которые гоняют полный набор
-    for name in ("tests", "floor", "newer-python", "windows", "macos"):
-        assert "actions/setup-node@" in jobs[name] and re.search(r'node-version:\s*"\d+"', jobs[name]), name
+            if ref.startswith("./"):
+                assert (KIT / ref / "action.yml").is_file(), ref
+            else:
+                assert re.fullmatch(r"v\d+(\.\d+){0,2}|[0-9a-f]{40}", ref.partition("@")[2]), ref
     # тестовые зависимости закреплены, CI ставит их только через ограничения
     pins = (KIT / ".github" / "requirements-ci.txt").read_text(encoding="utf-8")
     for pkg in ("beautifulsoup4", "markdownify", "ruff"):
         assert re.search(rf"(?m)^{pkg}==\d+(\.\d+)+$", pins), f"{pkg} не закреплён в requirements-ci.txt"
-    installs = re.findall(r"(?m)^.*pip install.*$", text)
-    assert installs and all("-c .github/requirements-ci.txt" in ln or "$SPEC" in ln or "python-version" in ln
-                            or "--upgrade pip" in ln for ln in installs), \
-        [ln for ln in installs if "-c .github/requirements-ci.txt" not in ln]
+    assert "-c .github/requirements-ci.txt" in native
     dep = (KIT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
     assert "package-ecosystem: github-actions" in dep and "package-ecosystem: pip" in dep
     # каждая PR Dependabot — ручная работа (красная `authors`): раз в месяц, одна на экосистему, новые релизы ждут 7 суток
@@ -204,36 +193,23 @@ def test_ci_matrix_pins_versions_and_runs_the_live_venv(tmp: Path):
     for rel in ("docs/CONTRIBUTING.md", "docs/en/CONTRIBUTING.md"):
         doc = (KIT / rel).read_text(encoding="utf-8")
         assert "reset-author" in doc and "dependabot[bot]" in doc, f"{rel}: нет оговорки о PR Dependabot и проверке authors"
-    # venv надстройки: Linux и Windows, ставится как панель, пропуск = падение, три живые проверки по именам
     ad = jobs["adapter-live"]
-    assert "ubuntu-" in ad and "windows-latest" in ad and 'AURORA_REQUIRE_VENV: "1"' in ad and "AURORA_ADAPTER_VENV" in ad
-    assert "--selfcheck" in ad and "aurora_extras" in ad
-    # venv ставит настоящая установка движка (откат, запасные спецификации), а не копия в YAML; ОС не ветвится по Scripts/bin
-    for what, body in (("adapter-live", ad), ("canary", (wf_dir / "canary.yml").read_text(encoding="utf-8"))):
-        code = "\n".join(ln for ln in body.splitlines() if not ln.lstrip().startswith("#"))
-        assert "scripts/agent_core.py --venv-install" in code, f"{what}: venv не ставится командой движка"
-        assert "-m venv" not in code and "pip install" not in code.replace("-m pip install --quiet -r", "") \
-            and "['pip']" not in code, f"{what}: venv снова собран вручную"
-        assert "/Scripts" not in code and "bin/python" not in code, f"{what}: ветвление Scripts/bin в YAML"
-        assert re.search(r'HOME="\$H"\s+USERPROFILE="\$H"\s+python3? scripts/agent_core\.py', code), \
-            f"{what}: установка идёт не во временный HOME"
-        assert "AURORA_ADAPTER_PYTHON" in code
-    # красная установка (несовместимая версия) не прячет причину: пути в GITHUB_ENV пишутся ДО установки, а
-    # самопроверка идёт и после неё (`if: success() || failure()`), иначе живые проверки падают на «нет venv»
-    canary_code = (wf_dir / "canary.yml").read_text(encoding="utf-8")
-    for what, body in (("adapter-live", ad), ("canary", canary_code)):
-        code = "\n".join(ln for ln in body.splitlines() if not ln.lstrip().startswith("#"))
-        assert code.index('>> "$GITHUB_ENV"') < code.index("agent_core.py --venv-install"), \
-            f"{what}: пути venv пишутся в GITHUB_ENV после установки — красная установка их потеряет"
-        step = re.search(r"- name: Adapter self-check[^\n]*\n(?:        .*\n)+", code)
-        assert step and "if: success() || failure()" in step.group(0), f"{what}: самопроверка не идёт после красной установки"
+    assert "macos-latest" in ad and "windows-latest" in ad and 'AURORA_REQUIRE_VENV: "1"' in ad
+    assert "scripts/agent_core.py --venv-install" in ad and "aurora_extras" in ad
+    commands = "\n".join(line for line in ad.splitlines() if not line.lstrip().startswith("#"))
+    assert commands.index('>> "$GITHUB_ENV"') < commands.index("agent_core.py --venv-install"), \
+        "adapter-live must set the paths before attempting the installation"
+    assert all(term not in commands for term in ("-m venv", "/Scripts", "bin/python")), \
+        "adapter-live must provision the venv through Aurora itself"
     # проверка живого MCP не зависит от кодовой страницы раннера; для читаемого вывода шагов Windows-ветка в UTF-8
     assert 'PYTHONUTF8: "1"' in ad
     # контекст `runner` в `env:` уровня задания недоступен: GitHub отвергает весь workflow, и engine-tests
     # (а за ним release.yml) не запускается; путь venv задаётся шагом через GITHUB_ENV (PyYAML этого не ловит)
     canary_text = (wf_dir / "canary.yml").read_text(encoding="utf-8")
-    for fname, wf in (("test.yml", text), ("canary.yml", canary_text)):
+    for fname, wf in (("test.yml", text), ("diagnostics.yml", diag), ("canary.yml", canary_text)):
         for name, body in _workflow_jobs(wf).items():
+            if name == "notify":
+                assert "actions/checkout" not in body
             for blk in re.findall(r"(?m)^    env:\n((?:      .*\n?)+)", body + "\n"):
                 assert "runner." not in blk, f"{fname}/{name}: `runner` в env уровня задания недоступен"
     assert 'echo "AURORA_ADAPTER_VENV=' in ad and "GITHUB_ENV" in ad
@@ -251,7 +227,8 @@ def test_ci_matrix_pins_versions_and_runs_the_live_venv(tmp: Path):
     canary = (wf_dir / "canary.yml").read_text(encoding="utf-8")
     assert re.search(r"(?m)^\s*-\s*cron:", canary) and "workflow_dispatch" in canary and "issues: write" in canary
     assert "-c .github" not in canary, "canary закреплён, а он для свежих"
-    assert 'echo "AURORA_ADAPTER_VENV=' in canary and "GITHUB_ENV" in canary
+    assert "persist-credentials: false" in canary and "canary_deadline.py" in canary
+    assert "tests/run_tests.py" in canary and "scripts/agent_core.py --venv-install" in canary
     assert re.search(r"--selfcheck\s*\|.*d\.get\('ok'\)", canary), "canary: итог --selfcheck не проверяется"
     assert re.search(r"(?m)^name:\s*canary\s*$", canary) and "workflow_run" not in canary
     assert re.search(r"(?m)^name:\s*engine-tests\s*$", text) and "schedule:" not in text

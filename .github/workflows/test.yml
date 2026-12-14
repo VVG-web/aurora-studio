@@ -22,12 +22,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
-      - name: Engine dependencies
-        run: python3 -m pip install --quiet -r requirements.txt -c .github/requirements-ci.txt
       - name: Version, CHANGELOG and panel agree
         run: python3 tests/check_release.py
-      - name: Quality golden gate
-        run: python3 scripts/quality_eval.py --gate --baseline scripts/quality_baseline.json
       - name: Engine compiles
         run: python3 -m compileall -q scripts cockpit reports aurora.py tests
       # Неиспользуемые импорты и переменные и замыкания в цикле: мёртвый код не копится. F821 —
@@ -41,65 +37,15 @@ jobs:
       - name: Portability rules for changed lines
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [ -z "$BASE_SHA" ] || [[ "$BASE_SHA" =~ ^0+$ ]]; then
-            echo "::warning::новая ветка без базового коммита: portability-проверка пропущена"
-          else
-            python3 scripts/check_portability.py --changed "$BASE_SHA"
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            BASE_SHA=$(git merge-base "refs/remotes/origin/$DEFAULT_BRANCH" HEAD)
+            if [ "$BASE_SHA" = "$(git rev-parse HEAD)" ]; then
+              BASE_SHA=$(git rev-parse --verify 'HEAD^')
+            fi
           fi
-  tests:
-    # Основная проверка — на актуальной версии Python, которую кит рекомендует аналитикам
-    # (docs/CONTRIBUTING.md): 3.14. Нижняя поддерживаемая (3.11) проверяется заданием floor.
-    needs: preflight
-    runs-on: ubuntu-24.04
-    # Полный набор идёт ~30 минут: предел в 30 отменял задание на lint, хотя тесты уже
-    # были зелёными. Запас нужен и линтеру, и медленному раннеру.
-    timeout-minutes: 45
-    # Те же три доли, что у Windows: каждая третья проверка на своей машине.
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    env:
-      # Обновление с прежних выпусков (tests/cases/part_40.py) берёт их из git-тегов: без тегов
-      # сценарий молча пропускался бы, а с этой переменной — падает.
-      AURORA_REQUIRE_TAGS: "1"
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-      # Проверки JS (панель, скрипты страниц) гонит node; без него они молча пропускаются.
-      # Версия закреплена, а не «что есть на образе»: LTS 24.
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-      # Зеркало Confluence разбирает страницы через beautifulsoup4 и markdownify — их
-      # аналитик ставит из «Установки» панели. Без них восемь проверок синка падали
-      # здесь «No module named 'bs4'», и проверка кита не была зелёной ни разу с 28.08.
-      - name: Engine dependencies
-        run: python3 -m pip install --quiet -r requirements.txt -c .github/requirements-ci.txt
-      - name: Install pandoc
-        run: sudo apt-get update && sudo apt-get install -y pandoc
-      - name: Smoke (source-scan invariants)
-        run: python3 tests/run_tests.py --smoke
-      # Проверки «внутренних названий нет в отслеживаемых файлах и в сообщениях коммитов» (part_01) без
-      # `local/private_terms.txt` тихо выходят, а в чистом клоне его нет. Список — из секрета репозитория
-      # PRIVATE_TERMS (у форка секрета нет: тогда в журнале предупреждение, а не молчание).
-      - name: Private names list for the full-tree checks
-        env:
-          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
-        run: |
-          if [ -n "$PRIVATE_TERMS" ]; then
-            mkdir -p local
-            [ -f local/private_terms.txt ] || printf '%s\n' "$PRIVATE_TERMS" > local/private_terms.txt
-          else
-            echo "::warning::PRIVATE_TERMS не задан: проверки внутренних названий по всему дереву и истории пропущены"
-          fi
-      - name: Full suite (shard ${{ matrix.shard }} of 3)
-        run: python3 tests/run_tests.py --shard=${{ matrix.shard }}/3
+          python3 scripts/check_portability.py --changed "$BASE_SHA"
   authors:
     # Автор коммита — только человек (docs/CONTRIBUTING.md): ни имени модели, ни бота, ни
     # трейлера Co-Authored-By с ними. Ассистент в облачной сессии подписывает коммиты своим
@@ -122,299 +68,86 @@ jobs:
           OWNER_ID: ${{ github.repository_owner_id }}
         run: python3 .github/scripts/check_authors.py "$BASE" "$HEAD_SHA"
   secrets:
-    # Внутренние названия и секреты в пришедших коммитах (BL-SEC-18). Защита публикации держалась на
-    # локальных хуках, которых нет на чужой машине и в веб-интерфейсе GitHub, а тесты проверки
-    # названий без `local/private_terms.txt` молча выходили — в чистом клоне CI его никогда нет.
-    # Сканер тот же, что у pre-push кита (`scripts/aurora_hooks.py --scan-push`); список названий
-    # берётся из секрета репозитория PRIVATE_TERMS (один термин на строку), без него в журнале
-    # предупреждение, а секреты проверяются всё равно. Блокирующее: красная проверка не даёт выпуску собраться.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - name: Private names and secrets in pushed commits
+          persist-credentials: false
+      - name: Scan pushed range
         env:
           PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+          REQUIRE_PRIVATE_TERMS: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/release/')) && '1' || '0' }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 .github/scripts/scan_pushed.py "$BASE" "$HEAD_SHA"
+      - name: Scan tree and commit messages
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -s local/private_terms.txt ]; then
+            python3 tests/run_tests.py --only="no private terms in" --no-invariants
+          fi
   floor:
-    # Нижняя поддерживаемая версия — Python 3.11 (политика версий, BL-DEC-01). Строка, понятная
-    # только 3.12+ (кавычки того же вида внутри f-строки), роняла kb_lint на старом Python целиком
-    # с 1.112.0 по 1.143.0, и проверка на новой версии этого не видела. Задание блокирующее:
-    # выпуск ждёт его вместе с основным.
-    needs: preflight
-    runs-on: ubuntu-24.04
-    # Полный набор идёт около 30 минут: предел в 30 отменял задание на самой границе, а отмена
-    # job по таймауту отменяет весь run (continue-on-error не спасает), и release не запускается.
-    # Берём 60, как у newer-python: запас должен быть больше самого долгого прогона.
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    env:
-      # Миграционные проверки берут снимок 1.231.20 из истории. На неглубоком
-      # клоне они уходили в SkipTest, и задание оставалось зелёным.
-      AURORA_REQUIRE_TAGS: "1"
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.11"
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-      - name: Engine compiles on the lowest supported Python
-        run: python3 -m compileall -q scripts cockpit reports aurora.py tests
-      - name: Engine dependencies
-        run: python3 -m pip install --quiet -r requirements.txt -c .github/requirements-ci.txt
-      - name: Install pandoc
-        run: sudo apt-get update && sudo apt-get install -y pandoc
-      - name: Full suite on the lowest supported Python (shard ${{ matrix.shard }} of 3)
-        run: python3 tests/run_tests.py --shard=${{ matrix.shard }}/3
-  newer-python:
-    # Промежуточные версии между нижней (3.11) и основной (3.14): системная на Ubuntu 24.04 — 3.12,
-    # у аналитиков с Homebrew чаще всего 3.13. Политика версий (BL-DEC-01) обещает «3.11+ тестируем»,
-    # регрессия, видная только на одной из них, иначе CI не заметит. Пока неблокирующее, как и
-    # остальные новые задания матрицы ОС × Python (BL-DEC-02); блокирующим — после зелёных прогонов.
-    needs: preflight
-    runs-on: ubuntu-24.04
-    # 60, а не 30: полный набор на 3.14 занимает 30:28, на 3.13 — 28:41, а на 3.12 медленнее.
-    # Отмена job по таймауту отменяет весь run (continue-on-error не спасает), и релизный
-    # workflow не запускается. Запас должен быть больше самого долгого наблюдаемого прогона.
-    timeout-minutes: 60
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.12", "3.13"]
-        shard: [1, 2, 3]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python }}
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-      - name: Engine compiles on Python ${{ matrix.python }}
-        run: python3 -m compileall -q scripts cockpit reports aurora.py tests
-      - name: Engine dependencies
-        run: python3 -m pip install --quiet -r requirements.txt -c .github/requirements-ci.txt
-      - name: Install pandoc
-        run: sudo apt-get update && sudo apt-get install -y pandoc
-      - name: Full suite on Python ${{ matrix.python }} (shard ${{ matrix.shard }} of 3)
-        run: python3 tests/run_tests.py --shard=${{ matrix.shard }}/3
-  legacy-310:
-    # Поддержка Python 3.10 заканчивается в октябре 2026 (PEP 619): движок на нём работает, но с предупреждением.
-    # Задание не блокирует выпуск (continue-on-error); убрать после 2027-04, когда 3.10 перестанет
-    # быть «работает с предупреждением» (календарь пересмотра — в политике версий).
-    needs: preflight
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.10"
-      - name: Engine compiles on Python 3.10
-        run: python3 -m compileall -q scripts cockpit reports aurora.py tests
-      - name: Engine dependencies
-        run: python3 -m pip install --quiet -r requirements.txt -c .github/requirements-ci.txt
-      - name: Tomli backport for Python 3.10 test imports
-        run: python3 -m pip install --quiet -c .github/requirements-ci.txt "tomli>=2.0,<3"
-      - name: Smoke (source-scan invariants)
-        run: python3 tests/run_tests.py --smoke
-  adapter-live:
-    # Живой контур надстройки Pydantic AI: настоящий venv, самопроверка адаптера и три проверки на
-    # настоящем фреймворке (шлюз с нестандартными метаданными, откат при несовместимом обновлении,
-    # ленивый MCP со сторожем). Раньше без `~/.aurora/venv` они возвращали «пропускаем» и считались
-    # зелёными, а Windows (`Scripts/python.exe`) пропускал их даже при поставленном venv.
-    # AURORA_REQUIRE_VENV=1 превращает пропуск в падение. venv ставит сам движок
-    # (`agent_core.py --venv-install` → `aurora_extras.install()`: venv, обновление pip, установка,
-    # проверка совместимости адаптера; откат проверяет отдельный тест), но под временным HOME раннера, а не в домашней папке.
-    # Неблокирующее (BL-DEC-02): красный здесь — сигнал о дрейфе чужой библиотеки, а не повод
-    # останавливать выпуск; блокирующим его делают после стабильных зелёных прогонов. Свежие
-    # версии — canary.yml. PYTHONUTF8=1 только для читаемого вывода шагов: сами проверки от
-    # кодовой страницы не зависят (труба Windows в cp1252 моделируется в тесте).
+    name: floor (${{ matrix.os }}, ${{ matrix.shard }})
     needs: preflight
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    continue-on-error: true
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest]
-    env:
-      AURORA_REQUIRE_VENV: "1"
-      PYTHONUTF8: "1"
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Engine dependencies
-        run: python -m pip install --quiet -r requirements.txt -c .github/requirements-ci.txt
-      # Контекст `runner` в `env:` уровня задания недоступен (workflow целиком не проходит проверку),
-      # поэтому домашнюю папку и путь venv задаём шагом. Слэши прямые: так путь понимают и bash, и python на Windows.
-      # Пути берём у движка (`aurora_extras`), а не собираем по ОС (`Scripts/python.exe` или `bin/python`).
-      - name: Pydantic AI venv (installed by the engine)
-        shell: bash
-        # Пути пишутся в GITHUB_ENV до установки: красная установка не должна прятать причину от шагов ниже.
-        run: |
-          set -euo pipefail
-          H="${RUNNER_TEMP//\\//}/h"
-          mkdir -p "$H"
-          paths="$(HOME="$H" USERPROFILE="$H" python -c "import sys; sys.path.insert(0, 'scripts'); import aurora_extras as E; print(E.EXTRAS['pydantic-ai']['venv'].as_posix()); print(E.venv_python('pydantic-ai').as_posix())")"
-          echo "AURORA_ADAPTER_VENV=$(echo "$paths" | sed -n 1p)" >> "$GITHUB_ENV"
-          echo "AURORA_ADAPTER_PYTHON=$(echo "$paths" | sed -n 2p)" >> "$GITHUB_ENV"
-          HOME="$H" USERPROFILE="$H" python scripts/agent_core.py --venv-install
-      - name: Adapter self-check on the real framework
-        shell: bash
-        if: success() || failure()
-        run: |
-          set -euo pipefail
-          # --selfcheck печатает JSON и возвращает 0 при любом итоге: красным шаг делает только проверка ok.
-          "$AURORA_ADAPTER_PYTHON" scripts/agents/pydantic_ai_adapter.py --selfcheck | python -c "import json,sys; d=json.loads(sys.stdin.read().strip().splitlines()[-1]); print(d); sys.exit(0 if d.get('ok') else 1)"
-      # Каждая проверка отдельно: --only берёт одну подстроку, а за один прогон нужен весь список падений.
-      - name: Live adapter checks
-        shell: bash
-        if: success() || failure()
-        run: |
-          fail=0
-          for name in "pydantic ai reads a gateway with nonstandard metadata" \
-                      "a pydantic update is checked before it works" \
-                      "mcp servers start only when needed"; do
-            python tests/run_tests.py --only="$name" || fail=1
-          done
-          exit $fail
-  windows:
-    # Кит ставят и на Windows (start-aurora.bat, install_aurora.py). Кодировка консоли и
-    # файлов там cp125x, пути с «\\», открытые файлы нельзя переименовать, нет fcntl и
-    # bash — на ubuntu этого не видно. UTF-8-режим сознательно не включаем: аналитик его не
-    # включает.
-    # Задание БЛОКИРУЮЩЕЕ: release.yml берёт только итог workflow success, а задание с
-    # continue-on-error на этот итог не влияет — выпуск ушёл бы при красных тестах на Windows.
-    # Версия — 3.12, как у проверенного прогона; 3.14 на Windows идёт отдельным неблокирующим
-    # заданием windows-314 (BL-DEC-02), блокирующим его делают после стабильных зелёных прогонов.
-    needs: preflight
-    runs-on: windows-latest
-    # Шард 3 на медленном раннере идёт около 45 минут: запас нужен, иначе задание
-    # отменяется по времени, а не по падению.
-    timeout-minutes: 60
-    # Полный прогон на Windows занимает ~12 минут, а выпуск ждёт все проверки: набор режется на
-    # три доли, и каждая идёт на своей машине (`--shard=i/3` — каждая третья проверка).
-    strategy:
-      fail-fast: false
-      matrix:
+        os: [windows-latest, macos-latest]
         shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - name: Require the migration source snapshot
-        run: git cat-file -e "6b8e8669f66cf910000aa41ed5f3de7501b112db^{commit}"
-      - uses: actions/setup-python@v6
+          persist-credentials: false
+      - name: Required native shard
+        uses: ./.github/actions/native-tests
         with:
-          python-version: "3.12"
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-      - name: Install pandoc
-        shell: pwsh
-        run: |
-          for ($i = 1; $i -le 3; $i++) {
-            choco install pandoc -y --no-progress
-            if (Get-Command pandoc -ErrorAction SilentlyContinue) { break }
-            Write-Host "pandoc is not available yet; retry $i"
-            Start-Sleep -Seconds 10
-          }
-          if (-not (Get-Command pandoc -ErrorAction SilentlyContinue)) {
-            $fallback = "C:\Program Files\Pandoc"
-            if (-not (Test-Path "$fallback\pandoc.exe")) { throw "pandoc is not installed" }
-            $fallback | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-            $env:PATH = "$fallback;$env:PATH"
-          }
-          pandoc --version
-      - name: Engine dependencies
-        run: python -m pip install --quiet -r requirements.txt -c .github/requirements-ci.txt
-      - name: Smoke (source-scan invariants)
-        run: python tests/run_tests.py --smoke
-      # Полный набор идёт и после красной проверки инвариантов: за один прогон нужен весь
-      # список падений на Windows, а не первое из них.
-      - name: Full suite (shard ${{ matrix.shard }} of 3)
-        if: success() || failure()
-        run: python tests/run_tests.py --shard=${{ matrix.shard }}/3
-  windows-314:
-    # Windows на основной версии Python (3.14; бинарная сборка с патчами, тогда как для 3.12
-    # setup-python на Windows берёт старую 3.12.10). Не блокирует выпуск (continue-on-error):
-    # блокирующим остаётся windows на 3.12; перевести сюда после стабильных зелёных прогонов.
-    needs: preflight
-    runs-on: windows-latest
-    timeout-minutes: 45
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    steps:
-      # История с тегами: сценарий обновления с прежних выпусков (tests/cases/part_40.py) берёт их
-      # из тегов, а без них молча возвращается. Самый важный для Windows случай — проект,
-      # заведённый прежним выпуском (CRLF у .bat). Пока без AURORA_REQUIRE_TAGS: блокирующим
-      # `windows` его делают после зелёных прогонов здесь.
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-      - name: Install pandoc
-        shell: pwsh
-        run: |
-          for ($i = 1; $i -le 3; $i++) {
-            choco install pandoc -y --no-progress
-            if (Get-Command pandoc -ErrorAction SilentlyContinue) { break }
-            Write-Host "pandoc is not available yet; retry $i"
-            Start-Sleep -Seconds 10
-          }
-          if (-not (Get-Command pandoc -ErrorAction SilentlyContinue)) {
-            $fallback = "C:\Program Files\Pandoc"
-            if (-not (Test-Path "$fallback\pandoc.exe")) { throw "pandoc is not installed" }
-            $fallback | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-            $env:PATH = "$fallback;$env:PATH"
-          }
-          pandoc --version
-      - name: Engine dependencies
-        run: python -m pip install --quiet -r requirements.txt -c .github/requirements-ci.txt
-      - name: Smoke (source-scan invariants)
-        run: python tests/run_tests.py --smoke
-      - name: Full suite (shard ${{ matrix.shard }} of 3)
-        if: success() || failure()
-        # Два настоящих процесса `update` разом (part_40) идут только здесь: итог этого неблокирующего
-        # задания покажет, падают ли они «по причине самой системы» или это дефект движка.
+          python: "3.11"
+      - name: Native suite
+        shell: bash
         env:
-          AURORA_TEST_PARALLEL_WIN: "1"
-        run: python tests/run_tests.py --shard=${{ matrix.shard }}/3
+          AURORA_REQUIRE_TAGS: "1"
+          AURORA_CI_NATIVE: "1"
+          SHARD: ${{ matrix.shard }}
+        run: python tests/run_tests.py --shard="$SHARD/3"
+  windows:
+    name: windows (${{ matrix.shard }})
+    needs: preflight
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Required native shard
+        uses: ./.github/actions/native-tests
+        with:
+          python: "3.12"
+      - name: Native suite
+        shell: bash
+        env:
+          AURORA_REQUIRE_TAGS: "1"
+          AURORA_CI_NATIVE: "1"
+          SHARD: ${{ matrix.shard }}
+        run: python tests/run_tests.py --shard="$SHARD/3"
+      - name: Golden quality gate
+        if: matrix.shard == 1
+        run: python scripts/quality_eval.py --gate --baseline scripts/quality_baseline.json
   macos:
-    # Кит ставят и на macOS (start-aurora.command, install_aurora.py): системный Python там старый,
-    # пути и оболочка другие, а CI до сих пор macOS не покрывал. Пока неблокирующее
-    # (continue-on-error): сделать блокирующим, когда задание станет стабильно зелёным.
+    name: macos (${{ matrix.shard }})
     needs: preflight
     runs-on: macos-latest
-    # Полный набор на macOS идёт дольше 30 минут; отмена по таймауту делает итог workflow
-    # cancelled, и release.yml, который ждёт только success, молча не выпускает версию.
     timeout-minutes: 90
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -423,21 +156,18 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - name: Require the migration source snapshot
-        run: git cat-file -e "6b8e8669f66cf910000aa41ed5f3de7501b112db^{commit}"
-      - uses: actions/setup-python@v6
+          persist-credentials: false
+      - name: Required native shard
+        uses: ./.github/actions/native-tests
         with:
-          python-version: "3.14"
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-      - name: Install pandoc
-        run: brew install pandoc
-      - name: Engine dependencies
-        run: python3 -m pip install --quiet -r requirements.txt -c .github/requirements-ci.txt
-      - name: Smoke (source-scan invariants)
-        run: python3 tests/run_tests.py --smoke
-      # Полный набор идёт и после красной проверки инвариантов: за один прогон нужен весь список падений.
-      - name: Full suite (shard ${{ matrix.shard }} of 3)
-        if: success() || failure()
-        run: python3 tests/run_tests.py --shard=${{ matrix.shard }}/3
+          python: "3.14"
+      - name: Native suite
+        shell: bash
+        env:
+          AURORA_REQUIRE_TAGS: "1"
+          AURORA_CI_NATIVE: "1"
+          SHARD: ${{ matrix.shard }}
+        run: python tests/run_tests.py --shard="$SHARD/3"
+      - name: Golden quality gate
+        if: matrix.shard == 1
+        run: python scripts/quality_eval.py --gate --baseline scripts/quality_baseline.json
