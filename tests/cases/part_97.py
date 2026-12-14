@@ -220,8 +220,8 @@ def test_web_setup_keeps_a_seed_only_in_the_cache_and_answers_redacted(tmp: Path
             saved_acl = tmp / "dacl.txt"
             for path in (key_path.parent, key_path, cache_path):
                 subprocess.run(["icacls", str(path), "/save", str(saved_acl)], check=True, capture_output=True)
-                sddl = next(line for line in saved_acl.read_text(encoding="utf-16").splitlines() if line.startswith("D:"))
-                match = re.fullmatch(r"D:P(?:AI)?\(A;;FA;;;([^()]+)\)", sddl)
+                sddl = next(line for line in saved_acl.read_text(encoding="utf-16-le").splitlines() if line.startswith("D:"))
+                match = re.fullmatch(r"D:P(?:AI)?\(A;(?:OICI)?;FA;;;([^()]+)\)", sddl)
                 assert match and (match[1] == sid or match[1] == "LA" and sid.endswith("-500")), sddl
         else:
             assert (key_path.stat().st_mode & 0o777) == 0o600
@@ -229,11 +229,41 @@ def test_web_setup_keeps_a_seed_only_in_the_cache_and_answers_redacted(tmp: Path
         cache = json.loads(cache_path.read_text(encoding="utf-8"))
         # Синк читает файл плоским словарём (`web_export.py`), обёртку не понимает.
         assert cache[AS.web_seed_key(redacted, qhash)] == seed, cache
-        if os.name != "nt":
+        if os.name == "nt":
+            stored_key = key_path.read_bytes()
+            subprocess.run(["icacls", str(key_path), "/grant", "*S-1-5-32-545:(R)"],
+                           check=True, capture_output=True)
+            assert AS.load_web_query_key(root, create=True) is None, "ключ с явным доступом группы принят"
+            assert key_path.read_bytes() == stored_key, "ключ заменён после отказа"
+        else:
             os.chmod(key_path, 0o644)
             assert AS.load_web_query_key(root, create=False) is None, "ключ 0644 принят"
     finally:
         restore()
+
+
+@test
+def test_web_seed_storage_refuses_redirected_windows_project_state(tmp: Path):
+    if os.name != "nt":
+        from unittest import SkipTest
+
+        raise SkipTest("Windows junction fixture")
+    AS = _ck().AS
+    root, outside = tmp / "project", tmp / "outside"
+    root.mkdir()
+    outside.mkdir()
+    for component in (root / ".aurora", root / ".aurora" / "state", root / ".aurora" / "cache"):
+        component.parent.mkdir(exist_ok=True)
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(component), str(outside)],
+                       check=True, capture_output=True)
+        try:
+            if component.name != "cache":
+                assert AS.load_web_query_key(root, create=True) is None
+            if component.name != "state":
+                assert not AS.save_web_seed_cache(root, {"https://example.test/#-": "https://example.test/"})
+            assert list(outside.iterdir()) == [], "произошла запись за пределами проекта"
+        finally:
+            component.rmdir()
 
 
 @test
