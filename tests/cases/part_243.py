@@ -1822,7 +1822,9 @@ def test_qa_deadline_late_real_call_keeps_the_verdict_and_releases_only_in_final
             return 404, {}, None, 0.0
         physical.append((backend["n"], timeout))
         entered.set()
-        assert let_finish.wait(2), "тест не выпустил офлайн-транспорт"
+        # Только сам тест освобождает фиктивный транспорт, в том числе в finally.
+        # Иначе медленные повторы на Windows успевают открыть новый вызов.
+        let_finish.wait()
         answer = {"choices": [{"message": {"content": _QA_TEXT["qa"]}}]}
         return 200, answer, None, 0.01
 
@@ -1844,7 +1846,8 @@ def test_qa_deadline_late_real_call_keeps_the_verdict_and_releases_only_in_final
             first = run("late-first")
             saved = first.state.manifest_path.read_bytes()
             failed = _qa_record(first)
-            assert first.res["status"] == "partial" and failed["verdict"] == "failed" and failed["timed_out"], failed
+            assert first.res["status"] == "partial", (first.res["status"], first.res.get("degraded"), failed)
+            assert failed["verdict"] == "failed" and failed["timed_out"], failed
             assert failed["transport"] == {"control_returned": True, "cancel_sent": False,
                                             "request_stopped": False, "slot_released": False,
                                             "abandoned": True, "stuck_previous": False}, failed

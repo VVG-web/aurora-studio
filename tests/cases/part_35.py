@@ -121,69 +121,159 @@ def test_workflows_sign_commits_with_the_person_who_ran_them(tmp: Path):
 
 @test
 def test_ci_matrix_covers_oses_and_python_floor_without_breaking_release(tmp: Path):
-    """CI-матрица ОС x Python (BL-DEC-02): блокирующие `tests` (3.14), `floor` (3.11) и `windows` (3.12, три доли),
-    неблокирующие `newer-python` (3.12 и 3.13), `legacy-310`, `adapter-live` (venv Pydantic AI, Linux и Windows),
-    `windows-314` (3.14, три доли) и `macos` (3.14);
-    блокирующий Windows нельзя ослабить: release.yml берёт только итог success, а continue-on-error на него не влияет;
-    имя workflow не менялось (от него зависит release.yml),
-    release-проверка и ruff на месте, действия не на снятом с раннеров Node 20 (checkout/setup-python v4/v5).
-    Структура проверяется по тексту: pyyaml в тестовом окружении нет (штатный разбор — `ruby -ryaml`).
-    Документы называют те же задания и версии; в тексте нет сросшихся скобок политики версий."""
+    """ADR-074: только нативный продуктовый допуск; диагностика не входит в него."""
     text = (WORKFLOWS / "test.yml").read_text(encoding="utf-8")
-    assert text.startswith("name: engine-tests\n"), "имя workflow изменено: release.yml перестанет ждать проверки"
-    assert "workflows: [engine-tests]" in (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
-    assert "\t" not in text, "табуляция в YAML"
-    lines = text.split("\n")
-    start = lines.index("jobs:")
-    jobs: dict = {}
-    cur = None
-    for ln in lines[start + 1:]:
-        m = re.match(r"^  ([a-z0-9-]+):\s*$", ln)
-        if m:
-            cur = m.group(1)
-            jobs[cur] = []
-        elif cur is not None:
-            jobs[cur].append(ln)
-    assert list(jobs) == ["preflight", "tests", "authors", "secrets", "floor", "newer-python",
-                          "legacy-310", "adapter-live", "windows", "windows-314", "macos"], list(jobs)
-    body = {k: "\n".join(v) for k, v in jobs.items()}
-    for name, py in (("tests", "3.14"), ("floor", "3.11"), ("legacy-310", "3.10"),
-                     ("windows", "3.12"), ("windows-314", "3.14"), ("macos", "3.14")):
-        assert re.search(rf'^\s+python-version: "{re.escape(py)}"$', body[name], re.M), (name, py)
-    assert "runs-on: windows-latest" in body["windows"] and "runs-on: windows-latest" in body["windows-314"]
-    assert "runs-on: macos-latest" in body["macos"]
-    assert re.search(r'^        python: \["3\.12", "3\.13"\]$', body["newer-python"], re.M), "матрица newer-python"
-    assert "runs-on: ubuntu-24.04" in body["newer-python"] and "fail-fast: false" in body["newer-python"]
-    assert "tests/run_tests.py" in body["newer-python"] and "compileall" in body["newer-python"]
-    for name in ("newer-python", "legacy-310", "adapter-live", "windows-314", "macos"):
-        assert re.search(r"^    continue-on-error: true$", body[name], re.M), f"{name}: должен быть неблокирующим"
-    for name in ("tests", "authors", "secrets", "floor", "windows"):
-        assert not re.search(r"^\s*continue-on-error:", body[name], re.M), f"{name}: блокирует выпуск, его нельзя ослаблять"
-    assert "tests/check_release.py" in body["preflight"]
-    assert "ruff check --select F401,F841,B023" in body["preflight"]
-    assert "check_portability.py" in body["preflight"]
-    assert "tests/run_tests.py --smoke" in body["tests"]
-    assert "tests/run_tests.py" in body["floor"] and "compileall" in body["floor"]
-    for name in ("tests", "floor", "windows", "windows-314"):
-        assert "--shard=${{ matrix.shard }}/3" in body[name], name
-        assert re.search(r"^        shard: \[1, 2, 3\]$", body[name], re.M), f"{name}: три доли"
-    for wf in sorted(WORKFLOWS.glob("*.yml")):
-        src = wf.read_text(encoding="utf-8")
-        assert not re.search(r"actions/(checkout@v[1-5]|setup-python@v[1-5])\b", src), \
-            f"{wf.name}: действие на снятом Node 20"
-    # Документация называет те же задания; ADR не обещает того, чего в CI нет.
-    for rel in ("docs/CONTRIBUTING.md", "docs/en/CONTRIBUTING.md"):
-        doc = (KIT / rel).read_text(encoding="utf-8")
-        assert "`newer-python`" in doc and "3.12 " in doc and "3.13" in doc, f"{rel}: newer-python не описан"
-        assert "( 3." not in doc, f"{rel}: сросшиеся скобки политики версий"
-        assert "`windows-314`" in doc, f"{rel}: windows-314 не описан"
-    for rel in ("docs/architecture.md", "docs/en/architecture.md"):
-        doc = (KIT / rel).read_text(encoding="utf-8")
-        assert ") (" not in doc[doc.index("test.yml"):doc.index("test.yml") + 700], f"{rel}: две скобочные вставки подряд"
-    adr = (KIT / "docs" / "decisions" / "ADR-059-deployment-profiles.md").read_text(encoding="utf-8")
-    assert "`oldest-python` заменено" in adr and "`newer-python`" in adr, "ADR-059 расходится с заданиями CI"
-    assert "блокирующее задание на 3.11 и 3.12" not in adr
-    assert "`windows-314`" in adr and "`windows` (3.12" in adr, "ADR-059: Windows 3.12 блокирует, 3.14 отдельно"
+    release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    assert text.startswith("name: engine-tests\n") and "workflows: [engine-tests]" in release
+    assert "workflow_dispatch:" not in release and "needs: admission" in release
+    jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", text.split("jobs:\n", 1)[1]))
+    assert set(jobs) == {"preflight", "authors", "secrets", "floor", "windows", "macos"}
+    for name, version in (("floor", "3.11"), ("windows", "3.12"), ("macos", "3.14")):
+        body = jobs[name]
+        assert "continue-on-error" not in body and "shard: [1, 2, 3]" in body, name
+        assert f'python: "{version}"' in body and "native-tests" in body, name
+    assert "os: [windows-latest, macos-latest]" in jobs["floor"]
+    assert "runs-on: windows-latest" in jobs["windows"]
+    assert "runs-on: macos-latest" in jobs["macos"]
+    for name in ("windows", "macos"):
+        assert "name: Golden quality gate" in jobs[name] and "quality_eval.py --gate" in jobs[name]
+    for name in ("preflight", "authors", "secrets"):
+        assert "runs-on: ubuntu-" in jobs[name] and "native-tests" not in jobs[name]
+        assert "quality_eval.py" not in jobs[name]
+    assert all(x in jobs["preflight"] for x in ("tests/check_release.py", "ruff check", "check_portability.py"))
+    diag = (WORKFLOWS / "diagnostics.yml").read_text(encoding="utf-8")
+    assert "ubuntu-" not in diag and all(f"  {n}:" in diag for n in
+                                        ("newer-python", "legacy-310", "adapter-live", "windows-314"))
+    assert "engine-diagnostics" not in release
+
+
+@test
+def test_release_admission_rejects_incomplete_or_foreign_evidence(tmp: Path):
+    """Статус success всего прогона не заменяет исходное событие и доказательство долей."""
+    from copy import deepcopy
+    from unittest.mock import patch
+    import json
+    import runpy
+
+    repo = {"full_name": "VVG-web/aurora-studio"}
+    sha = "4" * 40
+    run = dict(id=47, run_attempt=2, head_sha=sha, head_branch="release/1.2.3",
+               event="push", status="completed", conclusion="success", path=".github/workflows/test.yml",
+               repository=repo, head_repository=repo)
+    names = ["preflight", "authors", "secrets"]
+    for i in (1, 2, 3):
+        names += [f"windows ({i})", f"macos ({i})", f"floor (windows-latest, {i})", f"floor (macos-latest, {i})"]
+    audit = {
+        "preflight": ("Version, CHANGELOG and panel agree", "Engine compiles", "Lint (ruff)",
+                      "Portability rules for changed lines"),
+        "authors": ("Commit authors are people",),
+        "secrets": ("Scan pushed range", "Scan tree and commit messages"),
+    }
+    rows = [
+        dict(name=name, status="completed", conclusion="success", run_id=47, run_attempt=2, head_sha=sha,
+             steps=[dict(name=step, status="completed", conclusion="success") for step in audit.get(
+                 name, ("Required native shard", "Native suite", "Golden quality gate")
+                 if name in ("windows (1)", "macos (1)") else ("Required native shard", "Native suite"))])
+        for name in names
+    ]
+    candidate = tmp / "github-event.json"
+    output = tmp / "output"
+    main = runpy.run_path(str(WORKFLOWS.parent / "scripts" / "release_evidence.py"))["main"]
+
+    def verify(*, push=run, api_run=run, jobs=rows, event_name="workflow_run", offline=False):
+        candidate.write_text(json.dumps(dict(action="completed", repository=repo, workflow_run=push)), encoding="utf-8")
+        output.write_text("", encoding="utf-8")
+        def api(path, *, paginated=False):
+            assert "/actions/runs/47/attempts/2" in path, path
+            if offline:
+                raise TimeoutError("API unavailable")
+            return [{"jobs": jobs[:4]}, {"jobs": jobs[4:]}] if paginated else api_run
+        with patch.dict(main.__globals__, {"api": api}), patch.dict(os.environ, {
+            "GITHUB_EVENT_PATH": str(candidate), "GITHUB_OUTPUT": str(output),
+            "GITHUB_EVENT_NAME": event_name, "GITHUB_REPOSITORY": repo["full_name"],
+        }):
+            status = main()
+        return status, output.read_text(encoding="utf-8")
+
+    assert verify() == (0, f"sha={sha}\nbranch=release/1.2.3\n"), "trusted release attempt refused"
+    for changed in (
+        dict(event_name="workflow_dispatch"), dict(offline=True), dict(jobs=rows[:-1]),
+        dict(jobs=rows + [rows[0]]), dict(api_run={**run, "head_sha": "0" * 40}),
+        dict(push={**run, "head_branch": "probe/0030"}), dict(push={**run, "event": "pull_request"}),
+        dict(push={**run, "head_repository": {"full_name": "fork/aurora-studio"}}),
+        dict(push={**run, "path": ".github/workflows/other.yml"}),
+        dict(jobs=[{**rows[0], "run_attempt": 1}, *rows[1:]]),
+    ):
+        assert verify(**changed) == (1, ""), changed
+    for result in ("failure", "skipped", "cancelled", "timed_out"):
+        failed = [{**rows[0], "conclusion": result}, *rows[1:]]
+        assert verify(jobs=failed) == (1, ""), result
+    for os_name in ("windows (1)", "macos (1)"):
+        for result in (None, "skipped", "failure"):
+            broken = deepcopy(rows)
+            job = next(j for j in broken if j["name"] == os_name)
+            golden = next(s for s in job["steps"] if s["name"] == "Golden quality gate")
+            if result is None:
+                job["steps"].remove(golden)
+            else:
+                golden["conclusion"] = result
+            assert verify(jobs=broken) == (1, ""), (os_name, result)
+    broken = deepcopy(rows)
+    job = next(j for j in broken if j["name"] == "floor (windows-latest, 1)")
+    next(step for step in job["steps"] if step["name"] == "Native suite")["conclusion"] = "skipped"
+    assert verify(jobs=broken) == (1, ""), "a green provisioning wrapper cannot replace a skipped suite"
+
+
+@test
+def test_release_rejects_evidence_from_prior_publication_attempt(tmp: Path):
+    """Re-running failed jobs does not reuse an admission from a different release attempt."""
+    if not (bash := shutil.which("bash")) or os.name == "nt":
+        return
+    wf = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    gate = wf.split("      - name: Require fresh admission", 1)[1].split("      - ", 1)[0]
+    script = "\n".join(line[10:] for line in gate.split("        run: |\n", 1)[1].splitlines())
+    for admitted, expected in (("1", 1), ("2", 0), ("", 1)):
+        p = subprocess.run([bash, "-c", script], capture_output=True, text=True,
+                           env={**os.environ, "GITHUB_RUN_ATTEMPT": "2", "ADMITTED_ATTEMPT": admitted})
+        assert p.returncode == expected, (admitted, p.stdout, p.stderr)
+
+
+@test
+def test_native_ci_rejects_missing_assigned_scenario(tmp: Path):
+    """A nonempty shard returning green for another test cannot hide an omitted required case."""
+    from harness import INVARIANTS, REGISTRY
+
+    name = "the console tree nests cron route and command"
+    i = [n for n, _ in REGISTRY if n not in INVARIANTS].index(name) % 3 + 1
+    runner = KIT / "tests" / "run_tests.py"
+    code = (
+        f"import sys, runpy; sys.path.insert(0, {str(runner.parent)!r}); "
+        f"sys.argv = [{str(runner)!r}, '--shard={i}/3']; import harness; "
+        "harness.select_tests = lambda **kw: [('unrelated passing case', lambda _: None, False)]; "
+        f"runpy.run_path({str(runner)!r}, run_name='__main__')"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8",
+                            env={**os.environ, "AURORA_CI_NATIVE": "1", "AURORA_TESTS_ISOLATED": "1"})
+    output = result.stdout + result.stderr
+    assert result.returncode != 0 and "unrelated passing case" in output and name in output, \
+        f"exit={result.returncode}\n{output}"
+
+
+@test
+def test_native_ci_rejects_missing_tools_and_history(tmp: Path):
+    """A missing prerequisite cannot produce a green native shard."""
+    import runpy
+    from unittest.mock import patch
+
+    module = runpy.run_path(str(WORKFLOWS.parent / "scripts" / "check_native.py"))
+    main = module["main"]
+    for missing in (None, "node", "pandoc", "refs/tags/v1.169.0", module["HISTORY"][0]):
+        def command(args, **_):
+            if args[0] == missing:
+                raise FileNotFoundError(missing)
+            return subprocess.CompletedProcess(args, int(missing is not None and args[-1] == missing + "^{commit}"))
+        with patch.object(subprocess, "run", side_effect=command):
+            assert main() == int(missing is not None), f"incorrect native prerequisite result: {missing}"
 
 
 @test
@@ -340,10 +430,8 @@ exit 99
            "GH_CALLS": str(calls),
            "GITHUB_STEP_SUMMARY": str(summary),
            "RUNNER_TEMP": str(runner),
-           "EVENT_NAME": "workflow_run",
-           "WORKFLOW_RUN_HEAD_SHA": target,
-           "WORKFLOW_RUN_HEAD_BRANCH": branch,
-           "DISPATCH_SHA": target}
+           "TARGET": target,
+           "WORKFLOW_RUN_HEAD_BRANCH": branch}
     cp = subprocess.run([bash, str(script)], cwd=work, env=env, capture_output=True,
                         text=True, encoding="utf-8", errors="replace", timeout=60)
     return cp, summary, calls
@@ -361,8 +449,7 @@ def test_release_tags_the_commit_that_passed_ci_and_skips_when_product_moved(_t)
     Существующий тег и Release не перезаписываются, force-push нет.
     """
     text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
-    assert 'TARGET="$WORKFLOW_RUN_HEAD_SHA"' in text and 'TARGET="$DISPATCH_SHA"' in text, \
-        "метка ставится не на проверенный коммит (или ручной запуск не выпускает master)"
+    assert "TARGET: ${{ needs.admission.outputs.sha }}" in text and "workflow_dispatch:" not in text
     assert '--target "$TARGET"' in text, "тег ставится не на проверенный коммит"
     assert 'refs/remotes/origin/master' in text and \
            'git merge-base --is-ancestor "$TARGET" "$MASTER_SHA"' in text, \

@@ -1779,9 +1779,6 @@ def test_web_url_and_seed(tmp: Path):
     assert len(W.query_sha256("https://e.example/a?x=1", key)) == 64
     assert W.query_sha256("https://e.example/a?x=1", key) != \
         W.query_sha256("https://e.example/a?x=2", key)
-    W.SEEDS_CACHE = str(tmp / "seeds.json")
-    W.QUERY_KEY = str(tmp / "key")
-    (tmp / "key").write_bytes(key)
     assert W.resolve_seed("https://e.example/a", "", key, {}) == "https://e.example/a"
     assert W.resolve_seed("https://e.example/a", "abc", key, {}) == ""
 
@@ -6575,12 +6572,7 @@ def test_web_legacy_adapter(tmp: Path):
                  url="https://site.example/old?token=TOPSECRET")
     key_path = qcase / "p" / ".aurora" / "state" / "web_query.key"
     assert not key_path.exists()
-    saved_key = W.QUERY_KEY
-    W.QUERY_KEY = str(key_path)
-    try:
-        rc, out, text = _migrate(qcase, ("--migrate-layout",))
-    finally:
-        W.QUERY_KEY = saved_key
+    rc, out, text = _migrate(qcase, ("--migrate-layout",))
     assert rc == 2 and "seed-secret-missing" in text, text
     assert "TOPSECRET" not in text, "секрет из query попал в отчёт"
     assert not (out / "old").exists(), "отказ создал дерево"
@@ -6626,22 +6618,20 @@ def test_web_legacy_adapter(tmp: Path):
                  url="https://site.example/old?x=1")
     _legacy_page(both / "p/Sources/Web/two.md", "Текст страницы.",
                  url="https://site.example/old?x=2")
-    W.QUERY_KEY = str(tmp / "keyfile")
-    Path(W.QUERY_KEY).write_bytes(key)
-    try:
-        rc, out, text = _migrate(both)
-        assert rc == 0, text
-        ids = {_head(p)["id"] for p in _indexes(out)}
-        assert len(ids) == 2 and len(_indexes(out)) == 2, (sorted(ids), text)
-        assert all(i.startswith("legacy:") for i in ids), ids
-        assert "x=1" not in json.dumps([_head(p) for p in _indexes(out)]), "query в шапке"
-        # повторный план: переносить нечего, дерево не меняется
-        snapshot = _bundle(out)
-        rc, _o, text = _migrate(both, ("--migrate-layout",))
-        assert rc == 0 and "переносить нечего" in text, text
-        assert _bundle(out) == snapshot, "повторный план изменил зеркало"
-    finally:
-        W.QUERY_KEY = os.path.join(".aurora", "state", "web_query.key")
+    from aurora_setup import load_web_query_key
+
+    assert load_web_query_key(both / "p", create=True) is not None
+    rc, out, text = _migrate(both)
+    assert rc == 0, text
+    ids = {_head(p)["id"] for p in _indexes(out)}
+    assert len(ids) == 2 and len(_indexes(out)) == 2, (sorted(ids), text)
+    assert all(i.startswith("legacy:") for i in ids), ids
+    assert "x=1" not in json.dumps([_head(p) for p in _indexes(out)]), "query в шапке"
+    # повторный план: переносить нечего, дерево не меняется
+    snapshot = _bundle(out)
+    rc, _o, text = _migrate(both, ("--migrate-layout",))
+    assert rc == 0 and "переносить нечего" in text, text
+    assert _bundle(out) == snapshot, "повторный план изменил зеркало"
 
 
 @test

@@ -57,7 +57,8 @@ for _part in ['part_01', 'part_02', 'part_03', 'part_04', 'part_05', 'part_06', 
 def test_smoke_invariants_always_run_with_filter(_t):
     """Пустой фильтр: rc 1 + warning «не подошёл», но инварианты всё равно прогнаны (урок T5)."""
     cp = subprocess.run([sys.executable, __file__, "--only=zzz_no_match_zzz"],
-                      capture_output=True, text=True, encoding="utf-8", errors="replace", env={**os.environ, "AURORA_TESTS_ISOLATED": "1"})
+                      capture_output=True, text=True, encoding="utf-8", errors="replace",
+                      env={**os.environ, "AURORA_TESTS_ISOLATED": "1", "AURORA_CI_NATIVE": "0"})
     out = cp.stdout + cp.stderr
     assert cp.returncode == 1, out
     assert "не подошёл" in out, out
@@ -69,7 +70,8 @@ def test_smoke_invariants_always_run_with_filter(_t):
 def test_smoke_runs_only_invariants(_t):
     """--smoke гоняет только инварианты, без тяжёлых интеграционных проверок."""
     cp = subprocess.run([sys.executable, __file__, "--smoke"],
-                      capture_output=True, text=True, encoding="utf-8", errors="replace", env={**os.environ, "AURORA_TESTS_ISOLATED": "1"})
+                      capture_output=True, text=True, encoding="utf-8", errors="replace",
+                      env={**os.environ, "AURORA_TESTS_ISOLATED": "1", "AURORA_CI_NATIVE": "0"})
     out = cp.stdout + cp.stderr
     assert cp.returncode == 0, out
     for name in INVARIANTS:
@@ -81,6 +83,21 @@ def test_smoke_runs_only_invariants(_t):
 # (декоратор лишь регистрирует; исполнение здесь — чтобы --only/--smoke/--no-invariants
 # решали состав до прогона).
 selected = select_tests(only=ONLY, smoke=SMOKE, no_invariants=NO_INVARIANTS, shard=SHARD)
+required_native = {
+    "the console tree nests cron route and command",
+    "w1 reference pandoc sees heading1 and firm chain",
+    "lifecycle update from past releases n to n plus k",
+    "lifecycle update from project copy of a past release adds gitignore rules",
+} if os.environ.get("AURORA_CI_NATIVE") == "1" else ()
+expected_native = set()
+if required_native:
+    if not SHARD or SHARD[1] != 3 or SMOKE or ONLY or NO_INVARIANTS or not selected:
+        sys.exit("native CI requires a nonempty, unfiltered shard from the three-part suite")
+    full = [name for name, _fn in harness.REGISTRY if name not in INVARIANTS]
+    if missing := set(required_native).difference(full):
+        sys.exit("required native scenarios were not registered: " + ", ".join(sorted(missing)))
+    expected_native = {name for i, name in enumerate(full) if i % SHARD[1] == SHARD[0] - 1
+                       and name in required_native}
 # Прогон строит проекты и git-заготовки во временном каталоге. На почти полном диске он
 # падает посреди работы и оставляет мусор: лучше отказаться до первой записи и назвать
 # порог числом (5 ГБ).
@@ -118,8 +135,12 @@ try:
             RESULTS.append((_n, None))
             print(f"  ✅ {_n}")
         except SkipTest as e:
-            skipped += 1
-            print(f"  ⏭️ {_n}: пропущено ({e})")
+            if _n in required_native:
+                RESULTS.append((_n, "required native scenario was skipped"))
+                print(f"  ❌ {_n}: обязательный нативный сценарий пропущен")
+            else:
+                skipped += 1
+                print(f"  ⏭️ {_n}: пропущено ({e})")
         except AssertionError as e:
             RESULTS.append((_n, why(e)))
             print(f"  ❌ {_n}\n     {why(e).splitlines()[0]}")
@@ -146,6 +167,10 @@ def main() -> int:
         print(f"Ни одна проверка не подошла под «{ONLY}».")
     if FILTER_MISSED:
         print(f"⚠️ фильтр «{ONLY}» не подошёл ни одной проверке — инварианты прогнаны; проверьте опечатку в фильтре")
+        return 1
+    passed_native = {name for name, error in RESULTS if error is None and name in expected_native}
+    if missing := expected_native - passed_native:
+        print("Required native scenarios not passed: " + ", ".join(sorted(missing)))
         return 1
     failed = [(n, e) for n, e in RESULTS if e]
     print(f"\nПройдено: {len(RESULTS) - len(failed)}/{len(selected)}")

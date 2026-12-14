@@ -19,7 +19,9 @@
 либо ответы подаются в stdin построчно.
 """
 from __future__ import annotations
-import argparse, hashlib, hmac, json, os, re, secrets, subprocess, sys, tempfile
+import argparse, hashlib, hmac, json, os, re, secrets, sys, tempfile
+from contextlib import ExitStack, contextmanager
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -143,47 +145,119 @@ def _web_query_key_path(project) -> Path:
     return Path(project) / ".aurora" / "state" / "web_query.key"
 
 
-def _win_user() -> str:
-    """Полное имя пользователя процесса (`HOST\\user`), а не короткое `RUNNER~1`."""
+@lru_cache(maxsize=1)
+def _win_seed_fs():
+    from web_winfs import WinFS, user_sid
+
+    return WinFS(sid=user_sid)
+
+
+@contextmanager
+def _win_seed_directory(project, name, *, create):
+    from web_winfs import (DIRECTORY_LIST, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD,
+                           READ_CONTROL, TRAVERSE, WRITE_DAC, WRITE_OWNER)
+
+    def open_directory(parent, component, access, *, private=False):
+        try:
+            return fs.open_at(parent, component, access, directory=True)
+        except FileNotFoundError:
+            if not create:
+                raise
+            return fs.open_at(parent, component, access, directory=True, create=True, private=private)
+
+    fs = _win_seed_fs()
+    access = DIRECTORY_LIST | (FILE_ADD_SUBDIRECTORY if create else 0)
+    # Закрепляем и проверяем каждый компонент, включая предков корня проекта.
+    drive, *parts = Path(os.path.abspath(project)).parts
+    with ExitStack() as parents:
+        root = parents.enter_context(fs.directory(drive, mutate=create and not parts))
+        fs.require_local(root)
+        for i, part in enumerate(parts):
+            rights = access if i == len(parts) - 1 else DIRECTORY_LIST
+            root = parents.enter_context(fs.owned(fs.open_at(root, part, rights | TRAVERSE, directory=True)))
+            fs.identity(root)
+        with fs.owned(open_directory(root, ".aurora", access | TRAVERSE)) as aurora:
+            fs.identity(aurora)
+            child_access = DIRECTORY_LIST | READ_CONTROL
+            if create:
+                child_access |= FILE_ADD_FILE | FILE_DELETE_CHILD
+                if name == "state":
+                    child_access |= WRITE_DAC | WRITE_OWNER
+            with fs.owned(open_directory(aurora, name, child_access, private=name == "state")) as directory:
+                fs.identity(directory)
+                yield fs, directory
+
+
+def _win_verify_private(fs, handle):
+    from web_winfs import user_sid
+
+    sid = user_sid()
+    aliases = {"S-1-5-18": "SY", "S-1-5-19": "LS", "S-1-5-20": "NS"}
+    candidates = {sid, "LA" if sid.endswith("-500") else aliases.get(sid, sid)}
+    match = re.fullmatch(r"O:([^:]+)D:P(?:AI)?\(A;(?:OICI)?;FA;;;([^()]+)\)", fs.private_sddl(handle))
+    if not match or not all(principal in candidates for principal in match.groups()):
+        raise PermissionError("web seed DACL")
+
+
+def _win_read_seed(fs, directory, name, size=-1, *, private_directory=False):
+    from web_winfs import FILE_GENERIC_READ
+
+    handle = fs.open_at(directory, name, FILE_GENERIC_READ, share=1)
     try:
-        r = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"],
-                           capture_output=True, text=True, timeout=30)
-        if r.returncode != 0:
-            return ""
-        row = (r.stdout or "").strip().splitlines()[-1]
-        user = row.split(",", 1)[0].strip().strip('"')
-        return user if "\\" in user else ""
-    except (OSError, subprocess.SubprocessError, IndexError):
-        return ""
+        fs.identity(handle, directory=False)
+        if private_directory:
+            _win_verify_private(fs, directory)
+        _win_verify_private(fs, handle)
+        fd = fs.adopt(handle, os.O_RDONLY)
+    except BaseException:
+        fs.close(handle)
+        raise
+    with os.fdopen(fd, "rb") as f:
+        return f.read(size)
 
 
-def _win_restrict(path: Path, directory: bool = False) -> bool:
-    """DACL только текущего пользователя (Windows). Ошибка — False, ключ не создаётся.
+def _win_write_seed(fs, directory, name, data, *, replace):
+    from web_winfs import DELETE, FILE_GENERIC_WRITE
 
-    На POSIX ничего не делает: права задаёт `chmod`. Аргументы передаются списком, без
-    shell: имя пользователя из окружения, а не литерал `%USERNAME%` в командной строке.
-    """
-    if os.name != "nt":
-        return True
-    user = _win_user()
-    if not user:
-        return False
+    tmp = f".{name}.{secrets.token_hex(8)}.tmp"
+    handle = fs.open_at(directory, tmp, FILE_GENERIC_WRITE | DELETE, create=True, private=True, share=1)
     try:
-        r = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
-                           capture_output=True, text=True, timeout=30)
-        if r.returncode != 0:
-            return False
-        # `icacls` подтверждает, что FullControl не унаследован и принадлежит только user.
-        # PowerShell на Windows Server 2025 в CI не грузит модуль Security, поэтому
-        # проверка остаётся на ASCII-кодах прав icacls, а не на локализованных именах.
-        q = subprocess.run(["icacls", str(path)], capture_output=True, text=True, timeout=30)
-        if q.returncode != 0:
-            return False
-        grants = [ln for ln in (q.stdout or "").splitlines()
-                  if user.casefold() in ln.casefold() and "(F)" in ln]
-        return len(grants) == 1 and "(I)" not in grants[0]
-    except (OSError, subprocess.SubprocessError):
-        return False
+        _win_verify_private(fs, handle)
+        fd = fs.adopt(handle, os.O_WRONLY)
+    except BaseException:
+        with fs.owned(handle):
+            fs.dispose(handle)
+        raise
+    with os.fdopen(fd, "wb") as f:
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            fs.rename(handle, directory, name, replace=replace)
+        except BaseException:
+            try:
+                fs.dispose(handle)
+            except OSError:
+                pass
+            raise
+
+
+def _win_query_key(project, path, create):
+    try:
+        with _win_seed_directory(project, "state", create=False) as (fs, directory):
+            return _win_read_seed(fs, directory, path.name, 33, private_directory=True)
+    except FileNotFoundError:
+        if not create:
+            return None
+    with _win_seed_directory(project, "state", create=True) as (fs, directory):
+        try:
+            return _win_read_seed(fs, directory, path.name, 33, private_directory=True)
+        except FileNotFoundError:
+            fs.protect_directory(directory)
+            _win_verify_private(fs, directory)
+            data = secrets.token_bytes(32)
+            _win_write_seed(fs, directory, path.name, data, replace=False)
+            return data
 
 
 def load_web_query_key(project, create: bool = False):
@@ -195,6 +269,12 @@ def load_web_query_key(project, create: bool = False):
     записью; на POSIX файл 0600 и каталог 0700, на Windows DACL до записи.
     """
     path = _web_query_key_path(project)
+    if os.name == "nt":
+        try:
+            data = _win_query_key(project, path, create)
+        except OSError:
+            return None
+        return data if data is not None and len(data) == 32 else None
     if path.is_file():
         try:
             data = path.read_bytes()
@@ -202,36 +282,24 @@ def load_web_query_key(project, create: bool = False):
             return None
         if len(data) != 32:
             return None
-        if os.name != "nt":
-            # Каталог состояния — тоже секрет: 0755 показывает имена, а ключ
-            # должен лежать в 0700. Старый каталог чиним, а не принимаем молча.
-            try:
-                if (path.parent.stat().st_mode & 0o777) != 0o700:
-                    os.chmod(path.parent, 0o700)
-            except OSError:
-                return None
-        # Ключ, который кто-то сделал читаемым для всех, больше не секрет: старые
-        # хеши всё равно нечем подтвердить, поэтому отказ, а не молчаливое доверие.
-        if os.name == "nt":
-            return data if _win_restrict(path) else None
+        # Ключ, который кто-то сделал читаемым для всех, больше не секрет.
+        try:
+            if (path.parent.stat().st_mode & 0o777) != 0o700:
+                os.chmod(path.parent, 0o700)
+        except OSError:
+            return None
         return data if (path.stat().st_mode & 0o777) == 0o600 else None
     if not create:
         return None
     try:
         state = path.parent
         state.mkdir(parents=True, exist_ok=True)
-        if os.name == "nt":
-            if not _win_restrict(state, directory=True):
-                return None
-        else:
-            os.chmod(state, 0o700)
+        os.chmod(state, 0o700)
         data = secrets.token_bytes(32)
         fd, tmp = tempfile.mkstemp(prefix=".web_query.", dir=str(state))
         try:
-            os.chmod(tmp, 0o600)
-            if os.name == "nt" and not _win_restrict(Path(tmp)):
-                raise OSError("DACL")
             with os.fdopen(fd, "wb") as f:
+                os.chmod(tmp, 0o600)
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
@@ -281,7 +349,11 @@ def load_web_seed_cache(project) -> dict:
     """
     path = _web_seed_cache_path(project)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if os.name == "nt":
+            with _win_seed_directory(project, "cache", create=False) as (fs, directory):
+                data = json.loads(_win_read_seed(fs, directory, path.name).decode("utf-8"))
+        else:
+            data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {}
     if not isinstance(data, dict):
@@ -294,27 +366,22 @@ def load_web_seed_cache(project) -> dict:
 
 def save_web_seed_cache(project, cache: dict) -> bool:
     path = _web_seed_cache_path(project)
+    text = json.dumps(cache, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     try:
+        if os.name == "nt":
+            with _win_seed_directory(project, "cache", create=True) as (fs, directory):
+                _win_write_seed(fs, directory, path.name, text.encode("utf-8"), replace=True)
+            return True
         path.parent.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            os.chmod(path.parent, 0o700)
-        text = json.dumps(cache, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        os.chmod(path.parent, 0o700)
         fd, tmp = tempfile.mkstemp(prefix=".web_seeds.", dir=str(path.parent))
         try:
-            os.chmod(tmp, 0o600)
-            if os.name == "nt" and not _win_restrict(Path(tmp)):
-                raise OSError("DACL")
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                os.chmod(tmp, 0o600)
                 f.write(text)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
-            if os.name == "nt" and not _win_restrict(path):
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
-                raise OSError("DACL")
         except Exception:
             try:
                 os.unlink(tmp)

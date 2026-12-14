@@ -10,28 +10,26 @@ mechanically.
 `engine-tests` has a `preflight` job:
 
 - `tests/check_release.py`;
-- `scripts/quality_eval.py --gate`;
 - `compileall`;
 - `ruff`;
 - `scripts/check_portability.py --changed <base>`.
 
-Heavy jobs (`tests`, `floor`, `newer-python`, `windows`, `windows-314`,
-`macos`, `adapter-live`, `legacy-310`) wait for `preflight`. A red preflight
-does not spend forty minutes on the full suite.
+Native `floor`, `windows` and `macos` jobs wait for `preflight`. Ubuntu is for
+infrastructure only, including static checks, authorship and secret scanning.
 
 ## 2. One full run per release
 
-The Ubuntu `tests` job is split into three shards, like `windows`; `floor`,
-`newer-python`, and `macos` are also split into three shards. Each shard runs on
-its own machine; invariants stay in shard one.
+Windows and macOS each run three shards on the primary Python and three on the
+3.11 floor. Invariants stay in shard one, which also runs the required quality
+gate on each primary Python. Diagnostics and canary do not gate releases.
 
 A new push to the same branch cancels the previous run (`concurrency`). The old
 run is no longer about the current commit.
 
-A green `engine-tests` on a `release/*` branch fast-forwards `master` to the
-verified commit and creates the tag. The second full run on `master` is no
-longer needed. If `master` is not an ancestor of the verified commit, the
-release stops.
+Release requires the complete mandatory `engine-tests` result for the exact SHA
+from one push run attempt. For `release/*`, it fast-forwards `master` to that
+commit and tags it only if `master` is its ancestor. To recover, rerun the original
+automatic attempt; do not dispatch a release for an arbitrary SHA.
 
 ## 3. Release freeze
 
@@ -45,8 +43,8 @@ release stops.
 
 - 4-5 independent lanes per release, each owning its own files.
 - An integrator merges the lanes and runs the full matrix once.
-- A dedicated platform agent owns Windows and Ubuntu failures so feature
-  authors do not wait in its queue.
+- Product failures are investigated on Windows and macOS; Ubuntu failures
+  concern infrastructure rather than product support.
 - A lane is not done until its tests pass on its branch.
 
 ## 5. Platform rules

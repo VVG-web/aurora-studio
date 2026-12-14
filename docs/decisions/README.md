@@ -24,6 +24,7 @@ PRJ-A», «проект заказчика»; решения по конкрет
 | ADR-070 | [Вид зеркала `site` и иерархическая раскладка web-страницы](ADR-070-hierarchical-web-mirror.md) | accepted |
 | ADR-071 | [Граница домена web-обхода: registrable domain по Public Suffix List](ADR-071-web-domain-boundary.md) | accepted |
 | ADR-072 | [`robots.txt` по умолчанию: соблюдать, без обхода](ADR-072-robots-policy.md) | accepted |
+| ADR-074 | [Целевые ОС и обязательные платформенные проверки](ADR-074-supported-platforms.md) | accepted |
 
 Номера сквозные: они взяты из предложений глобального ревью 08.10.2026, чтобы ссылки из бэклога
 не терялись. Пропуски в нумерации — это записи, которых ещё нет в каталоге.

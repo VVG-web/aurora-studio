@@ -538,6 +538,7 @@ def test_w1_reference_pandoc_sees_heading1_and_firm_chain(tmp: Path):
     """Функциональная проба: pandoc сохраняет Heading1, outlineLvl=0 и Firm_1."""
     pandoc = shutil.which("pandoc")
     if not pandoc:
+        assert os.environ.get("AURORA_CI_NATIVE") != "1", "native CI requires Pandoc"
         return
     meta = _build(tmp)
     md = tmp / "probe.md"

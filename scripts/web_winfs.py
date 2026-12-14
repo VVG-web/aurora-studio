@@ -1,4 +1,4 @@
-"""Windows handle-relative I/O for web Apply. No name-based mutation fallback."""
+"""Windows filesystem and private DACL helpers for web storage."""
 from __future__ import annotations
 
 import ctypes as C
@@ -13,7 +13,10 @@ from functools import lru_cache
 # ctypes.wintypes uses the host's C long. Fixed NT widths also let us test
 # the buffers and API calls on a non-Windows host.
 U32, I32, HANDLE = C.c_uint32, C.c_int32, C.c_void_p
-DELETE, READ_CONTROL, SYNCHRONIZE = 0x10000, 0x20000, 0x100000
+DELETE, READ_CONTROL, WRITE_DAC, WRITE_OWNER, SYNCHRONIZE = 0x10000, 0x20000, 0x40000, 0x80000, 0x100000
+REPLACE_POSIX = 3  # FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS
+FILE_OBJECT = 1
+PROTECTED_OWNER_DACL = 0x80000005
 READ_ATTRIBUTES, DIRECTORY_LIST, TRAVERSE = 0x80, 1, 0x20
 FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD = 0x2, 0x4, 0x40
 FILE_GENERIC_READ, FILE_GENERIC_WRITE = 0x120089, 0x120116
@@ -93,6 +96,16 @@ def user_sid():
             k.LocalFree(C.cast(text, HANDLE))
     finally:
         k.CloseHandle(token)
+
+
+@lru_cache(maxsize=1)
+def _protect_dacl_api():
+    security = C.WinDLL("advapi32", use_last_error=True)
+    return (
+        _bind(security, "GetSecurityDescriptorDacl", I32, HANDLE, HANDLE, HANDLE, HANDLE),
+        _bind(security, "GetSecurityDescriptorOwner", I32, HANDLE, HANDLE, HANDLE),
+        _bind(security, "SetSecurityInfo", U32, HANDLE, I32, U32, HANDLE, HANDLE, HANDLE, HANDLE),
+    )
 
 
 class WinFS:
@@ -268,7 +281,7 @@ class WinFS:
             pass  # Validate the security descriptor API before any filesystem mutation.
 
     @contextmanager
-    def _descriptor(self, private):
+    def _descriptor(self, private, *, inheritable=True):
         if not private:
             yield None
             return
@@ -277,13 +290,29 @@ class WinFS:
             sid = self._sid()
         except (AttributeError, OSError) as exc:
             raise WinFSError(errno.EACCES, f'Windows user SID: {exc}') from exc
-        sddl = f'O:{sid}D:P(A;OICI;FA;;;{sid})'
+        sddl = f'O:{sid}D:P(A;{"OICI" if inheritable else ""};FA;;;{sid})'
         self._ok('ConvertStringSecurityDescriptorToSecurityDescriptorW',
                  self._from_sddl(sddl, 1, C.byref(descriptor), None))
         try:
             yield descriptor
         finally:
             self._free(descriptor)
+
+    def protect_directory(self, handle):
+        """Set owner and protected DACL on an already-opened local, non-reparse directory."""
+        self._assert_kind(handle, directory=True)
+        get_dacl, get_owner, set_security = _protect_dacl_api()
+        with self._descriptor(True, inheritable=False) as descriptor:
+            acl, owner, present, defaulted = HANDLE(), HANDLE(), I32(), I32()
+            if not get_dacl(descriptor, C.byref(present), C.byref(acl), C.byref(defaulted)):
+                raise C.WinError(C.get_last_error())
+            if not get_owner(descriptor, C.byref(owner), C.byref(defaulted)):
+                raise C.WinError(C.get_last_error())
+            if not present.value or not acl.value or not owner.value:
+                raise WinFSError(errno.EACCES, "missing private owner or DACL")
+            code = set_security(handle, FILE_OBJECT, PROTECTED_OWNER_DACL, owner, None, acl, None)
+            if code:
+                raise self._error("SetSecurityInfo", code)
 
     def private_sddl(self, handle):
         descriptor, text = HANDLE(), C.c_wchar_p()
@@ -342,12 +371,12 @@ class WinFS:
         C.memmove(C.addressof(data) + offset, raw, len(raw))
         return data
 
-    def rename(self, handle, parent, name):
+    def rename(self, handle, parent, name, *, replace=True):
         # SetFileInformationByHandle(FileRenameInfoEx) с RootDirectory на Windows
         # Server 2025 отвергает относительное имя (ERROR_INVALID_PARAMETER), хотя
         # тот же буфер через NtSetInformationFile работает. Держим относительный
         # handle-relative rename, а не подменяем его полным путём.
-        data = self._name_info(parent, name, 3)  # REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        data = self._name_info(parent, name, REPLACE_POSIX if replace else 0)
         ios = _IOStatus()
         self._status('FileRenameInfoEx', self._nt_set(handle, C.byref(ios), data, len(data), 65))
 
