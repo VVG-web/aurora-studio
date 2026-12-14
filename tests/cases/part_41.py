@@ -1269,6 +1269,21 @@ def test_ci_gate_takes_the_names_list_from_a_repository_secret(tmp: Path):
                 assert term not in str(exc), str(exc)
             else:
                 raise AssertionError(f"redacted scan missed the synthetic secret: {scan.__name__}")
+        source = Path.read_text
+        def deny(path, *args, **kwargs):
+            if term in path.name:
+                raise PermissionError(13, "synthetic unreadable file", str(path))
+            return source(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", deny):
+            try:
+                part_01.test_no_private_terms_in_tracked_files(tmp)
+            except AssertionError as exc:
+                import traceback
+                log = "".join(traceback.format_exception(exc))
+                assert "не удалось прочитать" in log and term not in log, log
+            else:
+                raise AssertionError("unreadable file accepted by the tree scanner")
     wf = (KIT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
     job = wf[wf.index("  secrets:"):wf.index("  floor:")]
     assert ".github/scripts/scan_pushed.py" in job and "PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}" in job \

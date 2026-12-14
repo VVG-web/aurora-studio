@@ -40,6 +40,7 @@ jobs:
     outputs:
       sha: ${{ steps.evidence.outputs.sha }}
       branch: ${{ steps.evidence.outputs.branch }}
+      publication_attempt: ${{ steps.evidence.outputs.publication_attempt }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -50,7 +51,9 @@ jobs:
         id: evidence
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/release_evidence.py
+        run: |
+          python3 .github/scripts/release_evidence.py
+          echo "publication_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
   release:
     needs: admission
     runs-on: ubuntu-latest
@@ -60,6 +63,15 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Require fresh admission for this publication attempt
+        shell: bash
+        env:
+          ADMITTED_ATTEMPT: ${{ needs.admission.outputs.publication_attempt }}
+        run: |
+          if [[ "$ADMITTED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::CI evidence must be checked again; rerun all jobs of the original release workflow"
+            exit 1
+          fi
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.admission.outputs.sha }}

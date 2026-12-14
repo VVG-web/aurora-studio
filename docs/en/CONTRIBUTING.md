@@ -361,8 +361,8 @@ own in the project's `Templates/`. The passport, the check codes and the `kb:car
   release, and the workflow fails with a clear error. You do not
   need to tag by hand; if you did and it points at the same verified commit, the Release lands on it, while a
   foreign tag is never overwritten. The workflow never overwrites an existing tag or Release.
-  To recover, rerun the original automatic attempt (`Re-run jobs`). A separate manual dispatch
-  cannot publish a release.
+  To recover, rerun all jobs of the original automatic attempt so admission is checked again.
+  A separate manual dispatch cannot publish a release.
 - **Fast release loop** is described in [RELEASE_PROCESS.md](RELEASE_PROCESS.md): `preflight` before the heavy
   jobs, native Windows and macOS shards, cancellation of superseded runs, and release from the exact tested SHA.
 - Before a release these are green: `tests/run_tests.py`, `kit_commands.py --check`, `kit_i18n.py --check`.

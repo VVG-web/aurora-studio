@@ -225,6 +225,41 @@ def test_release_admission_rejects_incomplete_or_foreign_evidence(tmp: Path):
 
 
 @test
+def test_release_rejects_evidence_from_prior_publication_attempt(tmp: Path):
+    """Re-running failed jobs does not reuse an admission from a different release attempt."""
+    if not (bash := shutil.which("bash")) or os.name == "nt":
+        return
+    wf = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    gate = wf.split("      - name: Require fresh admission", 1)[1].split("      - ", 1)[0]
+    script = "\n".join(line[10:] for line in gate.split("        run: |\n", 1)[1].splitlines())
+    for admitted, expected in (("1", 1), ("2", 0), ("", 1)):
+        p = subprocess.run([bash, "-c", script], capture_output=True, text=True,
+                           env={**os.environ, "GITHUB_RUN_ATTEMPT": "2", "ADMITTED_ATTEMPT": admitted})
+        assert p.returncode == expected, (admitted, p.stdout, p.stderr)
+
+
+@test
+def test_native_ci_rejects_missing_assigned_scenario(tmp: Path):
+    """A nonempty shard returning green for another test cannot hide an omitted required case."""
+    from harness import INVARIANTS, REGISTRY
+
+    name = "the console tree nests cron route and command"
+    i = [n for n, _ in REGISTRY if n not in INVARIANTS].index(name) % 3 + 1
+    runner = KIT / "tests" / "run_tests.py"
+    code = (
+        f"import sys, runpy; sys.path.insert(0, {str(runner.parent)!r}); "
+        f"sys.argv = [{str(runner)!r}, '--shard={i}/3']; import harness; "
+        "harness.select_tests = lambda **kw: [('unrelated passing case', lambda _: None, False)]; "
+        f"runpy.run_path({str(runner)!r}, run_name='__main__')"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8",
+                            env={**os.environ, "AURORA_CI_NATIVE": "1", "AURORA_TESTS_ISOLATED": "1"})
+    output = result.stdout + result.stderr
+    assert result.returncode != 0 and "unrelated passing case" in output and name in output, \
+        f"exit={result.returncode}\n{output}"
+
+
+@test
 def test_native_ci_rejects_missing_tools_and_history(tmp: Path):
     """A missing prerequisite cannot produce a green native shard."""
     import runpy

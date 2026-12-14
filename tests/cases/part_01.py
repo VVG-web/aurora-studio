@@ -1587,14 +1587,19 @@ def test_no_private_terms_in_tracked_files(tmp: Path):
     hits = []
     for rel in tracked:
         path = KIT / rel
-        if not path.is_file() or path.suffix not in (".md", ".py", ".txt", ".json",
-                                                     ".yaml", ".yml", ".html"):
+        if path.suffix not in (".md", ".py", ".txt", ".json", ".yaml", ".yml", ".html"):
             continue
         if rel.startswith(("tests/corpus/",   # корпус синтетический, домена в нём нет
                            "cockpit/vendor/")):  # чужой код: мы его не пишем и не правим
             continue
         location = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:12]
-        for n, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+        try:
+            if not path.is_file():
+                continue
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            raise AssertionError(f"не удалось прочитать файл проверки приватных имён: {location}") from None
+        for n, line in enumerate(lines, 1):
             if rx.search(line) and "test_structure_spots" not in line:
                 hits.append(f"{location}:{n}")
     assert not hits, ("внутренние названия попали в отслеживаемые файлы:\n    "
