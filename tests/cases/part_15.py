@@ -375,6 +375,10 @@ def test_issue_forms_ask_for_os_and_a_version_from_the_changelog(tmp: Path):
         supported = ["Windows", "macOS"]
         if name == "bug_report.yml":
             supported.append("Linux")
+            description = re.search(r"(?m)^      description: (.+)$", blocks["os"])
+            assert description and "Linux — только для ошибок инфраструктуры" in description[1] \
+                and "Report Linux issues only for infrastructure" in description[1], \
+                "форма бага должна ограничивать Linux инфраструктурой на обоих языках"
         assert os_opts == supported, f"{name}: ОС {os_opts}"
         ver_opts = re.findall(r'(?m)^        - "([^"]+)"$', blocks["version"])
         assert len(ver_opts) == mod.KEEP + 1 and ver_opts[-1] == mod.OLD, f"{name}: версии {ver_opts}"
