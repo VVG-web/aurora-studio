@@ -1822,7 +1822,9 @@ def test_qa_deadline_late_real_call_keeps_the_verdict_and_releases_only_in_final
             return 404, {}, None, 0.0
         physical.append((backend["n"], timeout))
         entered.set()
-        assert let_finish.wait(2), "тест не выпустил офлайн-транспорт"
+        # Только сам тест освобождает фиктивный транспорт, в том числе в finally.
+        # Иначе медленные повторы на Windows успевают открыть новый вызов.
+        let_finish.wait()
         answer = {"choices": [{"message": {"content": _QA_TEXT["qa"]}}]}
         return 200, answer, None, 0.01
 
