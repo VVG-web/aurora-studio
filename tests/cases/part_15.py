@@ -374,7 +374,7 @@ def test_issue_forms_ask_for_os_and_a_version_from_the_changelog(tmp: Path):
         os_opts = re.findall(r'(?m)^        - (.+)$', blocks["os"])
         supported = ["Windows", "macOS"]
         if name == "bug_report.yml":
-            supported.append("Linux — инфраструктура / infrastructure only")
+            supported.append("Linux")
         assert os_opts == supported, f"{name}: ОС {os_opts}"
         ver_opts = re.findall(r'(?m)^        - "([^"]+)"$', blocks["version"])
         assert len(ver_opts) == mod.KEEP + 1 and ver_opts[-1] == mod.OLD, f"{name}: версии {ver_opts}"

@@ -1450,7 +1450,6 @@
   "route.kb_updated_failed": "Дату обновления базы записать не удалось: {why}",
   "issue.bug_btn": "Баг",
   "issue.bug_title": "Сообщить об ошибке на GitHub: форма откроется уже с версией и разделом",
-  "issue.os_linux_infrastructure": "Linux — инфраструктура / infrastructure only",
   "diag.btn": "Лог",
   "diag.btn_long": "Выгрузить лог",
   "diag.hint": "Собрать архив диагностики для отправки разработчику",

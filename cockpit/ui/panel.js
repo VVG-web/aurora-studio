@@ -2993,8 +2993,7 @@ function issueUrl(kind){
   q.set("template", bug ? "bug_report.yml" : "feature_request.yml");
   if (bug) q.set("area", ISSUE_AREA);
   if (k.version) q.set("version", k.version);
-  if (k.os === "Windows" || k.os === "macOS") q.set("os", k.os);
-  else if (bug && k.os === "Linux") q.set("os", t("issue.os_linux_infrastructure"));
+  if (k.os === "Windows" || k.os === "macOS" || (bug && k.os === "Linux")) q.set("os", k.os);
   if (bug && k.python) q.set("python", k.python);
   q.set("extra", where);
   return repo.replace(/\/+$/, "") + "/issues/new?" + q.toString();

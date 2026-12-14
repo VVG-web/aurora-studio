@@ -60,11 +60,12 @@ def _of_kind(rows: list, kind: str) -> list:
 class _Server:
     """Настоящий HTTP-сервер на петле: очередь кодов по пути, тело и обрыв связи."""
 
-    def __init__(self):
+    def __init__(self, *, error_delay=0):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         outer = self
         self.routes: dict = {}
         self.hits: list = []
+        self.error_delay = error_delay
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -110,6 +111,8 @@ class _Server:
             code, body = route
         else:
             code, body = 200, b'{"ok": true}'
+        if code >= 500 and self.error_delay:
+            threading.Event().wait(self.error_delay)
         handler.send_response(code)
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", str(len(body)))
@@ -122,8 +125,8 @@ class _Server:
 
 
 @contextlib.contextmanager
-def _server():
-    server = _Server()
+def _server(*, error_delay=0):
+    server = _Server(error_delay=error_delay)
     try:
         yield server
     finally:
@@ -592,7 +595,9 @@ def test_s4_atl_export_survives_broken_instrumentation(tmp: Path):
 def test_s4_atl_span_summary_has_no_timing_problems(tmp: Path):
     """Сводка из выпущенных спанов проходит `timing.timing_problems` без замечаний."""
     SC, T = _mod("sources_core"), _mod("timing")
-    with _server() as server, _quiet_sleep():
+    # Windows может записать мгновенный отказ с длительностью 0; такие интервалы
+    # не входят в сводку ожиданий. Задерживаем только локальный ответ 500.
+    with _server(error_delay=0.05) as server, _quiet_sleep():
         server.routes["/ok"] = (200, b"{}")
         server.routes["/bad"] = [500, 200]
         with _run_dir(tmp / "run") as log:

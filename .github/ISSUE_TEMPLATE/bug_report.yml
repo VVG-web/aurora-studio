@@ -74,10 +74,11 @@ body:
     id: os
     attributes:
       label: Операционная система / OS
+      description: Linux — только для ошибок инфраструктуры / Report Linux issues only for infrastructure.
       options:
         - Windows
         - macOS
-        - Linux — инфраструктура / infrastructure only
+        - Linux
     validations:
       required: true
   - type: input

@@ -115,7 +115,7 @@ def test_the_feature_button_opens_the_feature_form(tmp: Path):
     for lang in ("ru", "en"):
         linux = _issue_url(tmp, "bug", {"os": "Linux"}, lang=lang)
         query = parse_qs(urlparse(linux).query)
-        assert query["os"] == ["Linux — инфраструктура / infrastructure only"], linux
+        assert query["os"] == ["Linux"], linux
         assert query["os"][0] in _form("bug_report.yml")["os"], linux
         feature = _issue_url(tmp, "feature", {"os": "Linux"}, lang=lang)
         assert "os" not in parse_qs(urlparse(feature).query), feature
