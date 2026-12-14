@@ -2994,7 +2994,7 @@ function issueUrl(kind){
   if (bug) q.set("area", ISSUE_AREA);
   if (k.version) q.set("version", k.version);
   if (k.os === "Windows" || k.os === "macOS") q.set("os", k.os);
-  else if (bug && k.os === "Linux") q.set("os", "Linux — инфраструктура / infrastructure only");
+  else if (bug && k.os === "Linux") q.set("os", t("issue.os_linux_infrastructure"));
   if (bug && k.python) q.set("python", k.python);
   q.set("extra", where);
   return repo.replace(/\/+$/, "") + "/issues/new?" + q.toString();

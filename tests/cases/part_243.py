@@ -1844,7 +1844,8 @@ def test_qa_deadline_late_real_call_keeps_the_verdict_and_releases_only_in_final
             first = run("late-first")
             saved = first.state.manifest_path.read_bytes()
             failed = _qa_record(first)
-            assert first.res["status"] == "partial" and failed["verdict"] == "failed" and failed["timed_out"], failed
+            assert first.res["status"] == "partial", (first.res["status"], first.res.get("degraded"), failed)
+            assert failed["verdict"] == "failed" and failed["timed_out"], failed
             assert failed["transport"] == {"control_returned": True, "cancel_sent": False,
                                             "request_stopped": False, "slot_released": False,
                                             "abandoned": True, "stuck_previous": False}, failed

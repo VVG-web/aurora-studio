@@ -1450,6 +1450,7 @@
   "route.kb_updated_failed": "Could not record the base update date: {why}",
   "issue.bug_btn": "Bug",
   "issue.bug_title": "Report a bug on GitHub: the form opens with the version and the section filled in",
+  "issue.os_linux_infrastructure": "Linux — инфраструктура / infrastructure only",
   "diag.btn": "Log",
   "diag.btn_long": "Export log",
   "diag.hint": "Collect a diagnostics archive to send to the developer",

@@ -46,17 +46,18 @@ def _form(name: str) -> dict:
     return fields
 
 
-def _issue_url(tmp: Path, kind: str, kit: dict, view: str = "health") -> str:
+def _issue_url(tmp: Path, kind: str, kit: dict, view: str = "health", *, lang: str = "ru") -> str:
     """Адрес обращения, собранный самой функцией панели (node или deno)."""
     ui = ui_source()
     area = re.search(r"^const ISSUE_AREA = .*$", ui, re.M).group(0)
+    catalogue = json.loads((COCKPIT / "i18n" / f"{lang}.json").read_text(encoding="utf-8"))
     js = "\n".join([
         "const UI_VERSION = '9.9.9';",
-        "const I18N = {'issue.context': 'section {section} ({view}) ui {ui} {lang} {browser}'};",
+        f"const I18N = {json.dumps(catalogue)};",
         "function t(k, v){ let s = I18N[k] || k; for (const [a,b] of Object.entries(v||{}))"
         " s = s.replaceAll('{'+a+'}', b); return s; }",
         "const $ = () => ({textContent: ' Здоровье '});",
-        f"const S = {{view: {json.dumps(view)}, lang: 'ru', state: {{kit: {json.dumps(kit)}}},"
+        f"const S = {{view: {json.dumps(view)}, lang: {json.dumps(lang)}, state: {{kit: {json.dumps(kit)}}},"
         " project: {path: '/home/me/секрет-проект', name: 'Секрет'}};",
         "globalThis.navigator = globalThis.navigator || {userAgent: 'Test/1.0'};",
         area,
@@ -111,14 +112,13 @@ def test_the_feature_button_opens_the_feature_form(tmp: Path):
     assert set(q) - {"template"} <= set(form), f"полей {set(q) - set(form)} в форме нет"
     assert "(about)" in q["extra"] and q["version"] == "1.169.0" and q["os"] in form["os"], q
     assert "python" not in q and "area" not in q, "в «Предложение» ушли поля, которых в нём нет"
-    for kind in ("bug", "feature"):
-        linux = _issue_url(tmp, kind, {"os": "Linux"})
+    for lang in ("ru", "en"):
+        linux = _issue_url(tmp, "bug", {"os": "Linux"}, lang=lang)
         query = parse_qs(urlparse(linux).query)
-        if kind == "bug":
-            assert query["os"] == ["Linux — инфраструктура / infrastructure only"], linux
-            assert query["os"][0] in _form("bug_report.yml")["os"], linux
-        else:
-            assert "os" not in query, linux
+        assert query["os"] == ["Linux — инфраструктура / infrastructure only"], linux
+        assert query["os"][0] in _form("bug_report.yml")["os"], linux
+        feature = _issue_url(tmp, "feature", {"os": "Linux"}, lang=lang)
+        assert "os" not in parse_qs(urlparse(feature).query), feature
 
 
 @test

@@ -260,6 +260,7 @@ def test_web_seed_storage_refuses_redirected_windows_project_state(tmp: Path):
 
         raise SkipTest("Windows junction fixture")
     AS = _ck().AS
+    cache = {"https://example.com/#-": "https://example.com/"}
     root, outside = tmp / "project", tmp / "outside"
     root.mkdir()
     outside.mkdir()
@@ -271,7 +272,7 @@ def test_web_seed_storage_refuses_redirected_windows_project_state(tmp: Path):
             if component.name != "cache":
                 assert AS.load_web_query_key(root, create=True) is None
             if component.name != "state":
-                assert not AS.save_web_seed_cache(root, {"https://example.test/#-": "https://example.test/"})
+                assert not AS.save_web_seed_cache(root, cache)
             assert list(outside.iterdir()) == [], "произошла запись за пределами проекта"
         finally:
             component.rmdir()
@@ -281,7 +282,7 @@ def test_web_seed_storage_refuses_redirected_windows_project_state(tmp: Path):
                    check=True, capture_output=True)
     try:
         assert AS.load_web_query_key(alias / "actual", create=True) is None
-        assert not AS.save_web_seed_cache(alias / "actual", {"https://example.test/#-": "https://example.test/"})
+        assert not AS.save_web_seed_cache(alias / "actual", cache)
         assert not (outside / "actual" / ".aurora").exists()
     finally:
         alias.rmdir()
