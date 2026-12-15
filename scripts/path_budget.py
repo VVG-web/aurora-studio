@@ -469,7 +469,7 @@ def scan(folder: str, tops: bool = False, left: list | None = None, deadline: fl
 def _scan_tree(res, folder, expected, win, anchor, tops, left, deadline, max_depth, descend):
     stack = [((), "", "", 0, expected)]
     while stack:
-        if deadline is not None and time.monotonic() > deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             res.partial = True
             return res
         parts, inner, top, depth, directory_id = stack.pop()

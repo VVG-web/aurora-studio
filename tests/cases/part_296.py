@@ -144,7 +144,9 @@ def test_full_site_keeps_the_common_ceiling_for_everything_outside_the_web_tree(
     saved = pb.SCAN_SECONDS
     pb.SCAN_SECONDS = 0.0      # срок истёк до первого файла: за пределами web не проверено ничего
     try:
-        limited = pb.assess(str(root), current="macos")
+        # На Windows два последовательных вызова часов могут попасть в один тик.
+        with patch.object(pb.time, "monotonic", return_value=10.0):
+            limited = pb.assess(str(root), current="macos")
         assert limited.partial and limited.files == 0 and not limited.full_site_admitted, limited
 
         full = pb.assess(str(root), current="macos", full_site=True)

@@ -643,7 +643,7 @@ def test_web_short_write_is_refused_as_enospc_and_keeps_the_previous_bundle(tmp)
     log = folder.parent / "update_log.md"
     prev_log = log.read_bytes()
     cursor = tmp / "p" / ".aurora/state/web_cursor.json"
-    prev_cursor = cursor.read_text() if cursor.exists() else None
+    prev_cursor = cursor.read_bytes() if cursor.exists() else None
     origin = []
     with _short_page_write(origin) as seen:
         rc, out, text = _run(tmp, cfg, routes, argv=("--apply", "--prune"))
@@ -656,10 +656,10 @@ def test_web_short_write_is_refused_as_enospc_and_keeps_the_previous_bundle(tmp)
     if prev_cursor is None:
         assert not cursor.exists()
     else:
-        assert cursor.read_text() == prev_cursor
+        assert cursor.read_bytes() == prev_cursor
     retry_rc, _, retry_text = _run(tmp, cfg, routes)
     assert retry_rc == 0, retry_text
-    assets = json.loads((folder / "_files/manifest.json").read_text())["assets"]
+    assets = json.loads((folder / "_files/manifest.json").read_text(encoding="utf-8"))["assets"]
     assert {row["url"] for row in assets.values()} == {seed + name for name in names}
     for name, row in assets.items():
         data = (folder / "_files" / name).read_bytes()
@@ -8481,6 +8481,6 @@ def test_web_symlink_and_boundaries(tmp: Path):
 
     # `--verify` не оставляет состояния в зеркале
     vcase = tmp / "verify"
-    rc, out, text = _run(vcase, _cfg(0, 0), routes, argv=("--apply", "--verify"))
+    rc, out, text = _run(vcase, _cfg(0, 0, extra="  max_disk_mb: 64\n"), routes, argv=("--apply", "--verify"))
     assert rc == 0, text
     assert not list(out.rglob("*.part")) and not list(out.rglob("*.json.tmp"))
