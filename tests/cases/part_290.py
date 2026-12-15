@@ -226,7 +226,14 @@ def test_web_report_read_failed_refuses_before_network(tmp: Path):
     before = _snapshot(project)
 
     seen: list = []
-    with patch.object(W.SiteMirror, "previous", side_effect=OSError("не прочитан")):
+    read = W._PublicationArea.read
+
+    def denied(area, path, **kwargs):
+        if Path(path).name == "update_log.md":
+            raise PermissionError(errno.EACCES, "не прочитан")
+        return read(area, path, **kwargs)
+
+    with patch.object(W._PublicationArea, "read", denied):
         rc, _, text = _run(tmp, cfg, _AskedRoutes(routes, seen))
     assert rc == 2 and "report-read-failed" in text, text
     assert not seen, f"отказ допуска тронул сеть: {seen}"
@@ -889,3 +896,88 @@ def test_web_report_repeat_on_exactly_100k_rows_adds_no_row(tmp: Path):
         "резерв заведён отдельным ключом, а не дельтой строки"
     # Граница включительная: ещё одна строка сверх принятых — уже отказ.
     assert budget.add(dict(records[0], id="f" * 64)) == "report-too-large"
+
+
+@test
+def test_web_report_prior_physical_bytes_include_diagnostics(tmp: Path):
+    """Both formats reject a one-byte overflow outside the parseable table."""
+    W = _w()
+    cfg, routes = _cfg(0, 0), {SEED: _page_links()}
+    for compact in (False, True):
+        root = tmp / str(compact)
+        argv = ("--apply", "--compact-report") if compact else ("--apply",)
+        rc, out, text = _run(root, cfg, routes, argv=argv)
+        assert rc == 0, text
+        journal = out / "update_log.md"
+        original = journal.read_bytes()
+        line = "- вложение пропущено: <https://site.example/asset>\n".encode()
+        limit = 20_000_000
+        repeats, padding = divmod(limit - len(original), len(line))
+        diagnostic = line * (repeats - 1) + line[:-2] + b"x" * padding + line[-2:]
+        exact = original.replace(b"\n| #", b"\n" + diagnostic + b"| #", 1)
+        assert len(exact) == limit
+        journal.write_bytes(exact + b"\n")
+        before = _state_bytes(root / "p")
+        asked = []
+        with patch.object(W._PublicationArea, "admit", side_effect=AssertionError("traversed")):
+            rc, _, text = _run(root, cfg, routes, argv=argv, log=asked)
+        assert rc == 2 and "report-too-large" in text, text
+        assert not asked and journal.read_bytes() == exact + b"\n"
+        assert _state_bytes(root / "p") == before
+        journal.write_bytes(exact)
+        rc, _, text = _run(root, cfg, routes, argv=argv, log=asked)
+        assert rc == 0 and asked and "report-too-large" not in text, text
+
+
+@test
+def test_web_apply_report_replacement_failure_phases(tmp: Path):
+    """Faults on either side of each rename must describe the actual installed image."""
+    W = _w()
+    physical_check = W._PublicationArea.check
+    for replacement in (1, 2):
+        for installed in (False, True):
+            root = tmp / f"{replacement}-{installed}"
+            cfg, routes = _cfg(0, 0), {SEED: _page_links()}
+            rc, out, text = _run(root, cfg, routes)
+            assert rc == 0, text
+            journal = out / "update_log.md"
+            old = journal.read_bytes()
+            project = root / "p"
+            before = _state_bytes(project)
+            images = []
+            state_at_failure = []
+            in_replace = False
+
+            def check(area, path):
+                checked = physical_check(area, path)
+                if in_replace and Path(path) == journal and len(images) == replacement:
+                    if (journal.read_bytes() == images[-1]) == installed:
+                        state_at_failure.append(_state_bytes(project))
+                        raise OSError("injected report validation fault")
+                return checked
+
+            def hook(actual, src, dst):
+                nonlocal in_replace
+                if Path(dst) != journal:
+                    return actual(src, dst)
+                images.append(Path(src).read_bytes())
+                in_replace = True
+                try:
+                    return actual(src, dst)
+                finally:
+                    in_replace = False
+
+            with patch.object(W._PublicationArea, "check", check), _on_replace(hook):
+                rc, _, text = _run(root, _PARTIAL_CFG, _PARTIAL_ROUTES)
+            assert rc == 2 and len(images) == replacement and len(state_at_failure) == 1, text
+            previous = old if replacement == 1 else images[0]
+            assert journal.read_bytes() == (images[-1] if installed else previous)
+            assert _state_bytes(project) == state_at_failure[0]
+            assert ("замена выполнена" in text) == installed, text
+            assert ("замена не выполнена" in text) != installed, text
+            if replacement == 1:
+                assert _state_bytes(project) == before
+            else:
+                assert b"**Continuation:**" in images[0] and b"**Next:**" in images[1]
+                assert _state_bytes(project)["cursor"] != before["cursor"]
+                assert _state_bytes(project)["cache"] != before["cache"]
