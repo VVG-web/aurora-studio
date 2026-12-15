@@ -18,6 +18,8 @@ import json
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from harness import KIT, SCRIPTS, make_project, test  # noqa: F401
 
@@ -102,6 +104,8 @@ def test_the_direct_local_cli_is_admitted_and_walks_the_whole_web_tree(tmp: Path
     plain = json.loads(_cli(root, "--json").stdout)
     assert plain["full_site_admitted"] is False and plain["walk_completed"] is False, plain
     assert plain["files"] == want, "на маленьком дереве ограниченный режим видит то же самое"
+    short = _cli(root, "--full", "--json")
+    assert short.returncode == 2 and not short.stdout and "--full" in short.stderr, short
 
 
 @test
@@ -155,12 +159,38 @@ def test_full_site_keeps_the_common_ceiling_for_everything_outside_the_web_tree(
 
 
 @test
+def test_full_web_walk_does_not_spend_the_outside_web_deadline(tmp: Path):
+    pb = _pb()
+    root = _web_project(tmp, pages=1)
+    (root / "AuroraKnowledgeDB" / "note.md").write_text("x", encoding="utf-8")
+    elapsed = 0.0
+    scan = pb.scan
+
+    def slow_web(folder, *args, **kwargs):
+        nonlocal elapsed
+        result = scan(folder, *args, **kwargs)
+        if Path(folder) == root / "Sources" / "Web" and kwargs["deadline"] is None:
+            elapsed += pb.SCAN_SECONDS + 1
+        return result
+
+    with patch.object(pb, "time", SimpleNamespace(monotonic=lambda: elapsed)), patch.object(pb, "scan", slow_web):
+        report = pb.assess(str(root), current="macos", full_site=True)
+    assert report.full_site_admitted and report.walk_completed and not report.partial, report
+    assert report.files == 2 and not report.incomplete, report
+
+
+@test
 def test_full_site_refuses_a_web_source_that_cannot_be_walked(tmp: Path):
     """Источник web вне проекта, отсутствующий или не папка: отказ, а не `walk_completed` при нуле файлов."""
     for i, bad in enumerate((".", "..", "Sources/Nowhere", "aurora.config.yaml", "../outside")):
         case = tmp / f"bad{i}"
         case.mkdir(parents=True)
         root = _web_project(case)
+        if bad == "../outside":
+            outside = root.parent / "outside"
+            outside.mkdir()
+            (outside / "must-not-scan.md").write_text("external", encoding="utf-8")
+            (outside / ".web-publication-pending").touch()
         cfg = root / "aurora.config.yaml"
         cfg.write_text(cfg.read_text(encoding="utf-8").replace("path: Sources/Web",
                                                                f"path: {bad}"), encoding="utf-8")
@@ -170,8 +200,359 @@ def test_full_site_refuses_a_web_source_that_cannot_be_walked(tmp: Path):
         assert data["walk_completed"] is False, (bad, data)
         assert data["partial"] is True, (bad, data)
         assert data["incomplete"], (bad, data)
+        assert data["files"] == 0, (bad, data)
+        assert not data["refused"].startswith("recovery:"), (bad, data)
         assert cp.returncode == 2, (bad, cp.stdout + cp.stderr)
         assert "Не обойдено" in _cli(root, "--full-site").stdout, bad
+        if bad == "../outside":
+            bounded = json.loads(_cli(root, "--json").stdout)
+            assert bounded["partial"] and bounded["files"] == 0, bounded
+
+
+@test
+def test_full_site_checks_case_variants_as_configured_and_scans_each_tree_once(tmp: Path):
+    pb = _pb()
+    import sources_registry as registry
+    root = _web_project(tmp, pages=1)
+    other = root / "Sources" / "web"
+    other.mkdir(exist_ok=True)
+    (other / "second.md").write_text("second", encoding="utf-8")
+    modules = registry.installed(str(root))
+    modules["web"]["mirror"]["legacy_path_key"] = "site"
+    config = {("paths", "site"): ("Sources/web", 1)}
+    with patch.object(registry, "installed", return_value=modules), \
+         patch.object(pb, "config_items", return_value=config):
+        report = pb.assess(str(root), full_site=True)
+    assert report.walk_completed and report.files == 2, report
+
+
+@test
+def test_full_site_never_certifies_a_tree_without_identity(tmp: Path):
+    pb = _pb()
+    root = _web_project(tmp)
+    web = root / "Sources" / "Web"
+    original = os.stat
+
+    def stat_without_id(path, *args, **kwargs):
+        info = original(path, *args, **kwargs)
+        if isinstance(path, (str, Path)) and Path(path) == web:
+            values = list(info)
+            values[1] = 0
+            return os.stat_result(values)
+        return info
+
+    with patch.object(os, "stat", stat_without_id):
+        report = pb.assess(str(root), full_site=True)
+    assert not report.walk_completed and report.partial and report.incomplete, report
+    assert not report.files, report
+
+
+@test
+def test_paths_keep_the_project_root_from_config_to_scan(tmp: Path):
+    pb = _pb()
+    root = _web_project(tmp)
+    original = tmp / "original"
+    foreign = tmp / "foreign"
+    (foreign / "Sources" / "Web").mkdir(parents=True)
+    (foreign / "Sources" / "Web" / "external.md").touch()
+    resources = pb.resources
+    attempts = []
+
+    def swap(*args, **kwargs):
+        rows = resources(*args, **kwargs)
+        attempts.append(True)
+        root.rename(original)
+        if os.name == "nt":
+            foreign.rename(root)
+        else:
+            root.symlink_to(foreign, target_is_directory=True)
+        return rows
+
+    for full in (True, False):
+        with patch.object(pb, "resources", swap), patch.object(pb, "scan", side_effect=AssertionError):
+            report = pb.assess(str(root), full_site=full)
+        assert report.partial and not report.files and not report.walk_completed and report.refused, report
+        if original.exists():
+            if os.name == "nt":
+                root.rename(foreign)
+            else:
+                root.unlink()
+            original.rename(root)
+    assert len(attempts) == 2
+
+
+@test
+def test_full_site_does_not_follow_replacement_during_openat(tmp: Path):
+    if sys.platform != "darwin":
+        return
+    pb = _pb()
+    root = _web_project(tmp, pages=0)
+    parent = root / "Sources" / "Web" / "A"
+    (parent / "B").mkdir(parents=True)
+    original = (parent / "B").stat()
+    moved = tmp / "moved"
+    real_open = os.open
+    opened = []
+
+    def replace(path, flags, *args, **kw):
+        if path != "B" or kw.get("dir_fd") is None or moved.exists():
+            return real_open(path, flags, *args, **kw)
+        parent.rename(moved)
+        (parent / "B").mkdir(parents=True)
+        (parent / "B" / "foreign.md").write_bytes(b"foreign")
+        fd = real_open(path, flags, *args, **kw)
+        opened.append(os.fstat(fd))
+        return fd
+
+    with patch.object(os, "open", replace):
+        report = pb.assess(str(root), full_site=True)
+    assert len(opened) == 1 and os.path.samestat(opened[0], original), opened
+    assert report.partial and report.unreadable and not report.walk_completed and report.files == 0, report
+    assert (parent / "B" / "foreign.md").read_bytes() == b"foreign"
+
+
+@test
+def test_full_site_never_certifies_changed_nested_ancestor(tmp: Path):
+    if sys.platform != "darwin":
+        return
+    pb = _pb()
+    root = _web_project(tmp, pages=0)
+    ancestor = root / "Sources" / "Web" / "P" / "A"
+    (ancestor / "B").mkdir(parents=True)
+    (ancestor / "B" / "page.md").touch()
+    away = tmp / "moved"
+    scan_dir = pb._scan_directory
+    scandir = os.scandir
+    child = (ancestor / "B").stat()
+    moved = False
+    reads = []
+
+    def observe(target):
+        if moved and os.path.samestat(os.stat(target), child):
+            reads.append(target)
+        return scandir(target)
+
+    def between(folder, parts, *args):
+        nonlocal moved
+        if parts == ("P", "A", "B"):
+            ancestor.rename(away)
+            (away / "late.md").touch()
+            away.rename(ancestor)
+            moved = True
+        return scan_dir(folder, parts, *args)
+
+    with patch.object(pb, "_scan_directory", between), patch.object(os, "scandir", observe):
+        report = pb.assess(str(root), full_site=True)
+    assert moved and (ancestor / "late.md").is_file(), report
+    assert not reads, "спуск в B после подмены A"
+    assert report.partial and not report.walk_completed and report.unreadable and report.files == 0, report
+    clean = pb.assess(str(root), full_site=True)
+    assert clean.walk_completed and clean.files == 2, clean
+
+
+@test
+def test_full_site_denies_unverifiable_lock(tmp: Path):
+    pb = _pb()
+    root = _web_project(tmp)
+    lock = root / pb.STATE_DIR / pb.LOCK_NAME
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.touch()
+    lstat = os.lstat
+    denied = str(lock.resolve())
+
+    def deny(path, *args, **kwargs):
+        if path == denied:
+            raise PermissionError("denied")
+        return lstat(path, *args, **kwargs)
+
+    with patch.object(os, "lstat", deny):
+        report = pb.assess(str(root), full_site=True)
+    assert report.partial and not report.walk_completed and not report.files, report
+    assert "busy" in report.refused and "PermissionError" in report.refused, report
+
+
+@test
+def test_full_site_detects_tree_move_between_directories(tmp: Path):
+    if sys.platform != "darwin":
+        return
+    pb = _pb()
+    root = _web_project(tmp)
+    sources = root / "Sources"
+    away = tmp / "moved"
+    scan_dir = pb._scan_directory
+    moved = []
+
+    def between(folder, parts, *args):
+        if parts and not moved:
+            sources.rename(away)
+            (away / "Web" / "new.md").touch()
+            away.rename(sources)
+            moved.append(True)
+        return scan_dir(folder, parts, *args)
+
+    with patch.object(pb, "_scan_directory", between):
+        report = pb.assess(str(root), full_site=True)
+    assert moved and report.partial and not report.walk_completed and not report.files, report
+
+
+@test
+def test_full_site_cannot_certify_incomplete_exporter_discovery(tmp: Path):
+    pb = _pb()
+    import sources_registry as registry
+    root = _web_project(tmp)
+    instances = registry.instances(str(root))
+    assert any(row["path"] == "Sources/Web" for row in instances)
+    with patch.object(registry, "instances", return_value=instances), \
+            patch.object(registry, "installed", side_effect=PermissionError("denied")):
+        limited = pb.assess(str(root))
+        report = pb.assess(str(root), full_site=True)
+    assert limited.partial and limited.unreadable and not limited.full_site_admitted, limited
+    assert limited.incomplete and "экспортёров" in limited.refused, limited
+    assert report.partial and report.unreadable and not report.walk_completed and not report.files, report
+    assert report.incomplete and "экспортёров" in report.refused, report
+    with patch.object(registry, "instances", side_effect=PermissionError("denied")):
+        report = pb.assess(str(root), full_site=True)
+    assert report.partial and not report.walk_completed and "реестр" in report.refused, report
+
+
+@test
+def test_paths_never_list_a_substitute_after_the_root_check(tmp: Path):
+    if sys.platform != "darwin":
+        return
+    pb = _pb()
+    root = _web_project(tmp)
+    original, spare = tmp / "original", tmp / "spare"
+    web = spare / "Sources" / "Web"
+    web.mkdir(parents=True)
+    (web / "foreign.md").touch()
+    foreign = web.stat()
+    check, scandir = pb._check_folder, os.scandir
+    swaps = []
+
+    def replace(path, row, *args, **kwargs):
+        if row.kind not in pb.WEB_KINDS:
+            return check(path, row, *args, **kwargs)
+        root.rename(original)
+        spare.rename(root)
+        try:
+            swaps.append(True)
+            return check(path, row, *args, **kwargs)
+        finally:
+            root.rename(spare)
+            original.rename(root)
+
+    def observe(target):
+        assert not os.path.samestat(os.stat(target), foreign), "перечислен внешний каталог"
+        return scandir(target)
+
+    for full in (True, False):
+        swaps.clear()
+        with patch.object(pb, "_check_folder", replace), patch.object(os, "scandir", observe):
+            report = pb.assess(str(root), full_site=full)
+        assert swaps and report.partial and not report.files and not report.walk_completed, report
+
+
+@test
+def test_path_scan_rejects_swapped_web_directory_before_enumeration(tmp: Path):
+    pb = _pb()
+    root = _web_project(tmp)
+    web = root / "Sources" / "Web"
+    other = tmp / "outside"
+    other.mkdir()
+    (other / "foreign.md").write_text("outside", encoding="utf-8")
+    original = pb.scan
+
+    def swap(folder, *args, **kw):
+        if Path(folder) == web.resolve() and not (tmp / "old").exists():
+            web.rename(tmp / "old")
+            if os.name == "nt":
+                other.rename(web)
+            else:
+                web.symlink_to(other, target_is_directory=True)
+        return original(folder, *args, **kw)
+
+    for full in (False, True):
+        with patch.object(pb, "scan", swap):
+            report = pb.assess(str(root), full_site=full)
+        assert report.partial and not report.files and (tmp / "old").is_dir(), report
+        if os.name == "nt":
+            web.rename(other)
+        else:
+            web.unlink()
+        (tmp / "old").rename(web)
+
+
+@test
+def test_paths_move_after_open_does_not_count_external_files(tmp: Path):
+    if os.name == "nt":
+        return  # Windows держит каталог без SHARE_DELETE.
+    pb = _pb()
+    root = _web_project(tmp)
+    web = root / "Sources" / "Web"
+    original = os.scandir
+
+    def move(fd):
+        if isinstance(fd, int) and web.exists() and os.path.samestat(os.fstat(fd), web.stat()):
+            web.rename(tmp / "external")
+        return original(fd)
+
+    with patch.object(os, "scandir", move):
+        report = pb.assess(str(root), full_site=True)
+    assert (tmp / "external").is_dir() and not report.walk_completed and not report.files, report
+
+
+@test
+def test_paths_detect_move_of_ancestor_and_return_inside_iteration(tmp: Path):
+    if sys.platform != "darwin":
+        return
+    pb = _pb()
+    root = _web_project(tmp)
+    sources = root / "Sources"
+    away = tmp / "moved"
+    listed = pb._listed
+    moves = []
+
+    def transient_move(entries, result):
+        if moves:
+            yield from listed(entries, result)
+            return
+        sources.rename(away)
+        try:
+            for entry in listed(entries, result):
+                raise AssertionError(f"прочитана запись после переноса: {entry}")
+        finally:
+            away.rename(sources)
+            moves.append(True)
+
+    with patch.object(pb, "_listed", transient_move):
+        report = pb.assess(str(root), full_site=True)
+    assert moves and sources.is_dir() and report.partial and not report.walk_completed and not report.files, report
+
+
+@test
+def test_bounded_paths_do_not_reuse_a_replaced_tree(tmp: Path):
+    pb = _pb()
+    root = _web_project(tmp, pages=1)
+    web = root / "Sources" / "Web"
+    original = pb.scan
+    resources = pb.resources
+
+    def duplicate(*args, **kw):
+        row = next(r for r in resources(*args, **kw) if r.kind in pb.WEB_KINDS)
+        return [row, row]
+
+    def swap(folder, *args, **kw):
+        result = original(folder, *args, **kw)
+        if not (tmp / "old").exists():
+            web.rename(tmp / "old")
+            web.mkdir()
+            (web / "new.md").touch()
+            (web / "extra.md").touch()
+        return result
+
+    with patch.object(pb, "resources", duplicate), patch.object(pb, "scan", swap):
+        report = pb.assess(str(root))
+    assert report.files == 3, report
 
 
 @test
@@ -239,15 +620,15 @@ def test_full_site_refuses_an_unreadable_config_and_an_incomplete_walk(tmp: Path
     """Нечитаемый конфиг и обрыв обхода: ни «всё помещается», ни «находок нет», код не 0."""
     root = _web_project(tmp)
     cfg = root / "aurora.config.yaml"
-    cfg.chmod(0)
-    try:
-        cp = _cli(root, "--full-site", "--json")
-        data = json.loads(cp.stdout)
-        assert cp.returncode == 2, cp.stdout + cp.stderr
-        assert data["unreadable"] is True and data["walk_completed"] is False, data
-        assert data["refused"] and data["findings"] == [] and data["incomplete"], data
-    finally:
-        cfg.chmod(0o644)
+    cfg.unlink()
+    cfg.mkdir()  # Не откроется как файл ни на Windows, ни на macOS, независимо от прав.
+    cp = _cli(root, "--full-site", "--json")
+    data = json.loads(cp.stdout)
+    assert cp.returncode == 2, cp.stdout + cp.stderr
+    assert data["unreadable"] is True and data["walk_completed"] is False, data
+    assert data["refused"] and data["findings"] == [] and data["incomplete"], data
+    bounded = _cli(root, "--json")
+    assert bounded.returncode == 2 and json.loads(bounded.stdout)["unreadable"], bounded
 
     pb = _pb()
     (tmp / "deep").mkdir(parents=True, exist_ok=True)
@@ -256,6 +637,25 @@ def test_full_site_refuses_an_unreadable_config_and_an_incomplete_walk(tmp: Path
     assert full.walk_completed and not full.partial, "без потолка глубины полный обход доходит до дна"
     limited = pb.assess(str(deep), current="macos")
     assert limited.partial and not limited.walk_completed, "интерактивный предел глубины обрывает обход"
+
+
+@test
+def test_full_site_interruption_is_a_refusal_not_a_clean_report(tmp: Path):
+    import contextlib
+    import io
+    pb = _pb()
+    root = _web_project(tmp)
+    out = io.StringIO()
+    with patch.object(sys, "argv", ["path_budget.py", "--full-site", "--json"]), \
+            patch.dict(os.environ), patch.object(os, "getcwd", return_value=str(root)), \
+            patch.object(pb, "_scan_directory", side_effect=KeyboardInterrupt), \
+            contextlib.redirect_stdout(out):
+        for name in PANEL_MARKS:
+            os.environ.pop(name, None)
+        rc = pb.main()
+    report = json.loads(out.getvalue())
+    assert rc == 2 and report["full_site_admitted"] and report["partial"], report
+    assert not report["walk_completed"] and "отменена" in report["refused"], report
 
 
 @test
