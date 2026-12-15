@@ -1089,25 +1089,32 @@ def test_web_report_prior_rows_count_legacy_and_diagnostics(tmp: Path):
     assert _state_bytes(tmp / "p") == before
 
 
-def _prior_saved_query_journal(text: str, query: str) -> bytes:
-    """Прежний журнал, у которого сохранённая ячейка `Query` равна `query`.
+def _prior_saved_cell_journal(text: str, index: int, value: str) -> bytes:
+    """Прежний журнал, у которого сохранённая ячейка `index` равна `value`.
 
     Строки сериализуются тем же форматом, что пишет движок (обычный или компактный),
-    поэтому фикстура неотличима от журнала предыдущего прогона.
+    поэтому фикстура неотличима от журнала предыдущего прогона. Ячейка берётся уже
+    разобранной, поэтому значение с буквальным `|` даёт ровно тот сдвиг полей, что
+    перечитывание увидит на диске.
     """
     lines = text.splitlines()
     sep = next(i for i, line in enumerate(lines) if line.startswith("|---"))
     rebuilt = []
-    for index, line in enumerate(lines):
+    for index_line, line in enumerate(lines):
         cells = ([c.strip() for c in line.strip().strip("|").split("|")]
                  if line.startswith("|") and not line.startswith("|---") else None)
-        if index <= sep or cells is None or len(cells) != 9:
+        if index_line <= sep or cells is None or len(cells) != 9:
             rebuilt.append(line)
             continue
-        cells[3] = query
+        cells[index] = value
         rebuilt.append(("| " + " | ".join(cells) + " |") if line.startswith("| ")
                        else "|" + "|".join(cells) + "|")
     return ("\n".join(rebuilt) + "\n").encode("utf-8")
+
+
+def _prior_saved_query_journal(text: str, query: str) -> bytes:
+    """Прежний журнал, у которого сохранённая ячейка `Query` равна `query`."""
+    return _prior_saved_cell_journal(text, 3, query)
 
 
 @test
@@ -1272,3 +1279,163 @@ def test_web_report_prior_read_is_bounded_without_snapshot(tmp: Path):
             assert exc.args[0] == stream.read_total
         else:
             raise AssertionError("фактическое чтение не ограничено MAX + 1")
+
+
+def _saved_row(cells: list, compact_line: bool) -> str:
+    """Строка журнала в том же формате, что пишет движок: обычный или компактный."""
+    return ("|" + "|".join(cells) + "|") if compact_line else ("| " + " | ".join(cells) + " |")
+
+
+def _prior_saved_rows_journal(text: str, extra: list) -> bytes:
+    """Прежний журнал с дописанными строками `extra` (списки ячеек, формат как у движка)."""
+    lines = text.splitlines()
+    compact = any(line.startswith("|") and not line.startswith("| ")
+                  for line in lines if line.startswith("|") and not line.startswith("|---"))
+    return ("\n".join([*lines, *[_saved_row(cells, compact) for cells in extra]]) + "\n").encode("utf-8")
+
+
+@test
+def test_web_report_prior_saved_pipe_shift_refuses_before_publication(tmp: Path):
+    """Буквальный `|` в сохранённых `URL` или `Local Path`: отказ до сети, кэша и замены.
+
+    B03-r9 (AC-3, AC-4): обычный Apply пишет ячейку с U+007C как есть, и перечитывание
+    такого журнала даёт десять полей вместо девяти. `cells[3]` перестаёт быть `Query`,
+    поэтому правило длины `Query` сдвиг не видит: отказ обязан идти по числу полей.
+    Значения подобраны так, что после сдвига ячейка `Query` остаётся короткой. Отказ —
+    до сети, кэша и курсора и до любой замены журнала, одинаково в обычном и компактном
+    Apply. Сообщение не раскрывает сохранённое значение.
+    """
+    W = _w()
+    assert len(W.SiteMirror.columns) == 9
+    cfg, routes = _cfg(1, 2), {SEED: _page_links("/a", "/b"), SEED + "a": _page_links(),
+                               SEED + "b": _page_links()}
+    for column, value in ((2, "https://site.example/a|b"), (7, "a/index.md|x")):
+        for compact in (False, True):
+            argv = ("--apply", "--compact-report") if compact else ("--apply",)
+            root = tmp / f"{column}-{compact}"
+            rc, out, text = _run(root, cfg, routes, argv=argv)
+            assert rc == 0, text
+            journal = out / "update_log.md"
+            fixture = _prior_saved_cell_journal(
+                journal.read_text(encoding="utf-8"), column, value)
+            journal.write_bytes(fixture)
+            cells = W.SiteMirror(str(out)).state_cells()
+            assert cells and all(len(row) == 10 for row in cells), cells
+            assert all(len(row[3]) <= W.REPORT_QUERY_MAX for row in cells), \
+                "сдвиг обязан оставаться невидимым для правила длины `Query`"
+            before = _state_bytes(root / "p")
+            asked: list = []
+            events, tracer = _trace_mutations()
+            with tracer:
+                rc, _, text = _run(root, cfg, _AskedRoutes(routes, asked), argv=argv)
+            assert rc == 2 and "report-row-unrepresentable" in text, (column, compact, text)
+            assert value not in text, "отказ раскрыл сохранённое значение"
+            assert not asked, f"отказ по сдвигу полей тронул сеть: {asked}"
+            assert not _journals(events), "отказ по сдвигу полей заменил журнал"
+            assert journal.read_bytes() == fixture, "отказ изменил прежний журнал"
+            assert _state_bytes(root / "p") == before, "отказ тронул кэш или курсор"
+
+
+@test
+def test_web_report_prior_shift_refuses_before_dedup_and_stale_filter(tmp: Path):
+    """Сдвиг полей отказывается до дедупликации по ID и до фильтра пропавшего файла.
+
+    B03-r9: `previous()` сворачивает строки с одним ID в одну, а `state_merge` не держит
+    строку, чей файл исчез. Если бы проверка стояла после них, испорченная строка-двойник
+    или строка с новым `Local Path` пропала бы молча, а журнал был бы перезаписан без неё.
+    Фикстуры проверяют обе развилки: число ключей слияния меньше числа физических строк, и
+    сохранённый путь указывает на отсутствующий файл. Отказ обязан прозвучать в обоих
+    случаях и в обычном, и в компактном Apply.
+    """
+    W = _w()
+    cfg, routes = _cfg(1, 2), {SEED: _page_links("/a", "/b"), SEED + "a": _page_links(),
+                               SEED + "b": _page_links()}
+    for compact in (False, True):
+        argv = ("--apply", "--compact-report") if compact else ("--apply",)
+        for kind in ("duplicate-id", "new-local-path"):
+            root = tmp / f"{compact}-{kind}"
+            rc, out, text = _run(root, cfg, routes, argv=argv)
+            assert rc == 0, text
+            journal = out / "update_log.md"
+            rows = W.SiteMirror(str(out)).state_cells()
+            assert len(rows) == 3, rows
+            if kind == "duplicate-id":
+                # Тот же ID, что у первой строки, но `URL` с буквальным `|`.
+                dup = list(rows[0])
+                dup[2] = "https://site.example/a|b"
+                extra = [dup]
+            else:
+                # Новый ID и новый `Local Path`: файла нет, слияние такую строку
+                # выбросило бы молча.
+                shifted = list(rows[0])
+                shifted[1] = "f" * 64
+                shifted[7] = "never-existed/index.md|x"
+                extra = [shifted]
+            fixture = _prior_saved_rows_journal(journal.read_text(encoding="utf-8"), extra)
+            journal.write_bytes(fixture)
+            merged = W.SiteMirror(str(out)).previous()
+            if kind == "duplicate-id":
+                assert len(merged) == len(rows), \
+                    "двойник не свёрнут дедупликацией: проверка не отличима от пословной"
+            else:
+                assert len(merged) == len(rows) + 1, merged
+                assert not (out / "never-existed" / "index.md").exists(), \
+                    "фикстура обязана целисть только фильтром пропавшего файла"
+            before = _state_bytes(root / "p")
+            asked: list = []
+            events, tracer = _trace_mutations()
+            with tracer:
+                rc, _, text = _run(root, cfg, _AskedRoutes(routes, asked), argv=argv)
+            assert rc == 2 and "report-row-unrepresentable" in text, (kind, compact, text)
+            assert "never-existed" not in text, "отказ раскрыл сохранённое значение"
+            assert not asked, f"отказ по сдвигу полей тронул сеть: {asked}"
+            assert not _journals(events), "отказ по сдвигу полей заменил журнал"
+            assert journal.read_bytes() == fixture, "отказ изменил прежний журнал"
+            assert _state_bytes(root / "p") == before, "отказ тронул кэш или курсор"
+
+
+@test
+def test_web_report_prior_saved_row_column_count_boundaries(tmp: Path):
+    """Граница числа полей не задевает штатный разбор: девять и меньше — читаются.
+
+    B03-r9: отказ по числу полей не должен задеть ни текущий формат, ни строки прежнего
+    плоского журнала. Девять полей с `Query` ровно `REPORT_QUERY_MAX` перечитываются;
+    строка в пять ячеек (`previous()` её не читает) остаётся читаемой и не считается
+    непредставимой; адрес с `%7C` сохраняется как есть. Отказная сторона границы — у
+    проверок сдвига полей и сохранённого `Query`.
+    """
+    W = _w()
+    cfg, routes = _cfg(1, 2), {SEED: _page_links("/a", "/b"), SEED + "a": _page_links(),
+                               SEED + "b": _page_links()}
+    for compact in (False, True):
+        argv = ("--apply", "--compact-report") if compact else ("--apply",)
+        for kind in ("query-max", "legacy", "percent"):
+            root = tmp / f"{compact}-{kind}"
+            rc, out, text = _run(root, cfg, routes, argv=argv)
+            assert rc == 0, text
+            journal = out / "update_log.md"
+            if kind == "query-max":
+                fixture = _prior_saved_query_journal(
+                    journal.read_text(encoding="utf-8"), "a" * W.REPORT_QUERY_MAX)
+            elif kind == "percent":
+                # Отдельная строка с `%7C` и уже существующим путём: её не перезаписывает
+                # повторный обход, и слияние обязано сохранить адрес как есть.
+                rows = W.SiteMirror(str(out)).state_cells()
+                kept = list(rows[0])
+                kept[1] = "e" * 64
+                kept[2] = SEED + "a%7Cb"
+                fixture = _prior_saved_rows_journal(
+                    journal.read_text(encoding="utf-8"), [kept])
+            else:
+                fixture = (journal.read_bytes() +
+                           b"| PRJ-A-1 | 2026-01-01 | Open | old.md | x |\n")
+            journal.write_bytes(fixture)
+            asked: list = []
+            events, tracer = _trace_mutations()
+            with tracer:
+                rc, _, text = _run(root, cfg, _AskedRoutes(routes, asked), argv=argv)
+            assert rc == 0 and "report-row-unrepresentable" not in text, (kind, compact, text)
+            assert asked, f"{kind}: предельная строка не допустила работу"
+            assert _journals(events), f"{kind}: журнал не перезаписан"
+            if kind == "percent":
+                assert "%7C" in _journal(out), "адрес с `%7C` обязан остаться как есть"
