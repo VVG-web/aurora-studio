@@ -1638,6 +1638,46 @@ def verify_disk_admission(opt, out, temp_root=None):
                           copies=[(temp_root, bound), (temp_root, bound)],
                           extra=[(temp_root, DISK_VERIFY_RESERVE_MIB)])
     return disk_admission_report(rows), rows
+
+
+class _PriorReportTooLarge(OSError):
+    pass
+
+
+class _BoundedReportMirror(SiteMirror):
+    def __init__(self, out, area):
+        super().__init__(out)
+        self.area = area
+
+    def state_cells(self):
+        # Count the entire on-disk image before parsing lines. The table parser
+        # intentionally ignores diagnostics; they still occupy physical bytes.
+        path = self.area.check(self.state_path)
+        try:
+            stream = self.area.read(path, binary=True)
+        except FileNotFoundError:
+            return []
+        with stream, io.BytesIO() as snapshot:
+            size = os.fstat(stream.fileno()).st_size
+            if size > REPORT_BYTES_MAX:
+                raise _PriorReportTooLarge(size)
+            while chunk := stream.read(min(_CHUNK, REPORT_BYTES_MAX + 1 - snapshot.tell())):
+                snapshot.write(chunk)
+                if snapshot.tell() > REPORT_BYTES_MAX:
+                    raise _PriorReportTooLarge(snapshot.tell())
+            snapshot.seek(0)
+            columns = [c.strip() for c in self.columns]
+            rows = []
+            # Keep Mirror.state_cells' legacy whitespace and UTF-8 semantics.
+            with io.TextIOWrapper(snapshot, encoding="utf-8", errors="ignore") as lines:
+                for line in lines:
+                    if line.startswith("|") and not line.startswith("|---"):
+                        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                        if cells != columns:
+                            rows.append(cells)
+            return rows
+
+
 class ReportBudget:
     """Допуск отчёта (RFC 0020 §4.2, AC-4, решение владельца 1A).
 
@@ -1671,6 +1711,7 @@ class ReportBudget:
         self._head_reserve = 0    # резерв строк вне таблицы, растущий с единицами работы
         self._reserves: dict = {}   # ключ резерва -> байты строки до резерва (None = строки не было)
         self.problem = ""
+        self.initial_stop = ""
         self.exact = 0            # точные байты худшей формы после финальной сверки
 
     # ------------------------------------------------------------- сериализация
@@ -1821,7 +1862,7 @@ class ReportBudget:
         self._reserves.clear()
         self._skip_reserve = self._head_reserve = 0
 
-    def load_previous(self, run):
+    def load_previous(self):
         """Начальный образ: строки прошлого журнала (`kept`/`stale` включительно).
 
         Непроверяемое чтение — `report-read-failed`: нулевая оценка прошлого отчёта
@@ -1843,13 +1884,18 @@ class ReportBudget:
                 head, table = self.mirror.state_parts()
             finally:
                 self.mirror.rows, self.mirror.merged = rows, merged
+        except _PriorReportTooLarge as exc:
+            self.problem = "report-too-large"
+            self.exact = exc.args[0]
+            return self.problem
         except OSError:
             self.problem = "report-read-failed"
             return self.problem
         extra = _journal_extra("report-budget", 0)
-        tails = [_journal_tail(run, "", interim=interim) for interim in (True, False)]
-        if not self.final_check(head=head, extra=extra, table=table, skip_bytes=0, tails=tails):
-            run.stop = "report-budget"
+        tails = [[_CONTINUATION_MARKER], []]
+        if not self.final_check(head=head, extra=extra, table=table,
+                                skip_bytes=self.skip_bytes, tails=tails):
+            self.initial_stop = "report-budget"
         return self.problem
 
     # ------------------------------------------------------------- образы
@@ -2562,14 +2608,27 @@ class _PublicationArea:
                 yield os.path.basename(src), os.path.basename(dst), {"src_dir_fd": src_fd, "dst_dir_fd": dst_fd}
 
     def replace(self, src, dst):
-        if self.win:
-            with _win_mutation():
-                self._win_transfer(src, dst, replace=True)
+        installed = False
+
+        def mark_installed():
+            nonlocal installed
+            installed = True
+
+        try:
+            if self.win:
+                with _win_mutation():
+                    self._win_transfer(src, dst, replace=True, on_install=mark_installed)
+                    self.check(dst)
+                return
+            with self._pair(src, dst) as (old, new, fds):
+                os.replace(old, new, **fds)
+                installed = True
                 self.check(dst)
-            return
-        with self._pair(src, dst) as (old, new, fds):
-            os.replace(old, new, **fds)
-            self.check(dst)
+        except (OSError, KeyboardInterrupt) as exc:
+            # Do not change the error type used by publication and ENOSPC handling.
+            if installed:
+                exc.replacement_installed = True
+            raise
 
     def link(self, src, dst):
         if self.win:
@@ -3215,7 +3274,7 @@ class _PublicationArea:
                 raise WinFSError(errno.ENOENT, str(exc)) from exc
             raise
 
-    def _win_transfer(self, src, dst, *, replace):
+    def _win_transfer(self, src, dst, *, replace, on_install=None):
         source, target = os.path.dirname(src), os.path.dirname(dst)
         info = _physical_lstat(self.check(src))
         with self._pair(src, dst) as (old, new, fds):
@@ -3230,6 +3289,8 @@ class _PublicationArea:
                 self._win_verify(source, src_fd)
                 self._win_verify(target, dst_fd)
                 (self.win.rename if replace else self.win.link)(handle, dst_fd, new)
+                if on_install is not None:
+                    on_install()
 
     def _win_unlink(self, path, expected, verified_ctime, *, native_id=None):
         parent, name = os.path.split(path)
@@ -4099,12 +4160,19 @@ class TreeRun:
 
     def write_artifact(self, rel, text, origin=None):
         scope = self.disk.scopes(origin) or (self.disk_limits.keys() - {None})
-        with self.stage(scope) as stage:
-            dst = stage.target(rel)
-            src = (stage.write("artifact", text.encode("utf-8")) if isinstance(text, str) else
-                   stage.write_blocks("artifact", text))
-            stage.install(src, dst)
-            self.disk.record(dst, scope)
+        installed = False
+        try:
+            with self.stage(scope) as stage:
+                dst = stage.target(rel)
+                src = (stage.write("artifact", text.encode("utf-8")) if isinstance(text, str) else
+                       stage.write_blocks("artifact", text))
+                stage.install(src, dst)
+                installed = True
+                self.disk.record(dst, scope)
+        except (OSError, KeyboardInterrupt) as exc:
+            if installed:
+                exc.replacement_installed = True
+            raise
 
     def run(self):
         out = self.mirror.out
@@ -6398,8 +6466,15 @@ def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continu
             raise _ReportRefusal(run.report.report())
     prefix = (f"{line}\n".encode("utf-8") for line in chain(head, extra))
     suffix = (f"{line}\n".encode("utf-8") for line in chain(tail, table))
-    with closing(_skip_blocks(run.skipped_assets)) as skips:
-        run.write_artifact(mirror.state_name, chain(prefix, skips, suffix))
+    try:
+        with closing(_skip_blocks(run.skipped_assets)) as skips:
+            run.write_artifact(mirror.state_name, chain(prefix, skips, suffix))
+    except (OSError, KeyboardInterrupt) as exc:
+        image = "промежуточный" if interim or continuation else "финальный"
+        status = ("замена выполнена, итог не подтверждён"
+                  if getattr(exc, "replacement_installed", False) else "замена не выполнена")
+        print(f"web_export: {image} отчёт: {status}")
+        raise
 
 
 def _finish_unknown_response(run, rc):
@@ -6870,6 +6945,18 @@ def _run_impl(a) -> int:
             print(f"web_export: lock — другой прогон держит {LOCK_FILE}")
             primary_rc = 2
             return primary_rc
+        report = None
+        if a.apply and not _VERIFY:
+            # Under the lock, but before inventory, network or ordinary writes.
+            mirror = _BoundedReportMirror(a.out, area)
+            mirror.compact = bool(getattr(a, "compact_report", False))
+            report = ReportBudget(mirror, compact=mirror.compact)
+            if report.load_previous():
+                print(f"web_export: {report.report()}")
+                primary_rc = 2
+                return primary_rc
+        else:
+            mirror = SiteMirror(a.out)
         if area:
             area.admit()
             _read_shared_manifest(area)
@@ -6897,18 +6984,10 @@ def _run_impl(a) -> int:
             # До TreeRun: `Budget` копирует `opt["run"]` в конструкторе, и правка
             # после него до счётчиков не доходила.
             _verify_limits(opt)
-        mirror = SiteMirror(a.out)
         run = TreeRun(a, opt, mirror, key, seeds, token, env, hosts, learn, area=area)
-        if a.apply and not _VERIFY:
-            # Допуск отчёта (RFC 0020 §4.2, решение владельца 1A): полный начальный образ
-            # сверяется под правом записи до обхода — до сети, стадии, отчёта, кэша и курсора.
-            # Превышение или непредставимая строка прежнего журнала прекращают работу с RC2.
-            mirror.compact = bool(getattr(a, "compact_report", False))
-            run.report = ReportBudget(mirror, compact=mirror.compact)
-            if run.report.load_previous(run):
-                print(f"web_export: {run.report.report()}")
-                primary_rc = 2
-                return primary_rc
+        if report is not None:
+            run.report = report
+            run.stop = report.initial_stop
         if area and not area.win:
             run.admit_prune()
         rc = run.run()
