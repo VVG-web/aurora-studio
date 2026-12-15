@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import errno
 import importlib
+import io
 import json
 import sys
 from itertools import chain
@@ -19,7 +20,7 @@ from unittest.mock import patch
 
 from harness import KIT, test
 
-from cases.part_288 import _cfg, _on_replace, _page_links, _run, _w
+from cases.part_288 import _cfg, _in_project, _on_replace, _page_links, _run, _w
 
 SEED = "https://site.example/"
 
@@ -1086,3 +1087,188 @@ def test_web_report_prior_rows_count_legacy_and_diagnostics(tmp: Path):
     assert "строк 5 из 4" in text, text
     assert not asked and not _journals(events), (asked, [e[0] for e in events])
     assert _state_bytes(tmp / "p") == before
+
+
+def _prior_saved_query_journal(text: str, query: str) -> bytes:
+    """Прежний журнал, у которого сохранённая ячейка `Query` равна `query`.
+
+    Строки сериализуются тем же форматом, что пишет движок (обычный или компактный),
+    поэтому фикстура неотличима от журнала предыдущего прогона.
+    """
+    lines = text.splitlines()
+    sep = next(i for i, line in enumerate(lines) if line.startswith("|---"))
+    rebuilt = []
+    for index, line in enumerate(lines):
+        cells = ([c.strip() for c in line.strip().strip("|").split("|")]
+                 if line.startswith("|") and not line.startswith("|---") else None)
+        if index <= sep or cells is None or len(cells) != 9:
+            rebuilt.append(line)
+            continue
+        cells[3] = query
+        rebuilt.append(("| " + " | ".join(cells) + " |") if line.startswith("| ")
+                       else "|" + "|".join(cells) + "|")
+    return ("\n".join(rebuilt) + "\n").encode("utf-8")
+
+
+@test
+def test_web_report_prior_saved_query_unrepresentable(tmp: Path):
+    """Сохранённый `Query` длиннее 16 знаков: отказ до сети, кэша и замены, в обеих формах.
+
+    AC-3 и B03-r8: `SiteMirror.row_cells` усекает `Query` до `REPORT_QUERY_MAX`, и
+    перечитывание прежнего журнала с более длинным значением молчаливо потеряло бы
+    различие двух страниц. Поэтому `report-row-unrepresentable` обязан прозвучать до
+    первого запроса, до записи кэша и курсора и до любой замены журнала, одинаково в
+    обычном и компактном режимах: это перечитывание прежнего образа, а не новое
+    ограничение записи. Граница проверяется на 16 (проходит) и 17 (отказ). Сообщение
+    не раскрывает сохранённое значение и не расширяет дайджест.
+    """
+    W = _w()
+    assert W.REPORT_QUERY_MAX == 16
+    cfg, routes = _cfg(0, 0), {SEED: _page_links()}
+    for compact in (False, True):
+        argv = ("--apply", "--compact-report") if compact else ("--apply",)
+        for extra in (0, 1):
+            query = "a" * (W.REPORT_QUERY_MAX + extra)
+            root = tmp / f"{compact}-{len(query)}"
+            rc, out, text = _run(root, cfg, routes, argv=argv)
+            assert rc == 0, text
+            journal = out / "update_log.md"
+            fixture = _prior_saved_query_journal(journal.read_text(encoding="utf-8"), query)
+            journal.write_bytes(fixture)
+            saved = [cells[3] for cells in W.SiteMirror(str(out)).state_cells()]
+            assert saved and all(len(value) == len(query) for value in saved), saved
+            before = _state_bytes(root / "p")
+            asked: list = []
+            events, tracer = _trace_mutations()
+            with tracer:
+                rc, _, text = _run(root, cfg, _AskedRoutes(routes, asked), argv=argv)
+            if extra:
+                assert rc == 2 and "report-row-unrepresentable" in text, text
+                assert query not in text, "отказ раскрыл сохранённое значение"
+                assert not asked, f"отказ по сохранённому полю тронул сеть: {asked}"
+                assert not _journals(events), "отказ по сохранённому полю заменил журнал"
+                assert journal.read_bytes() == fixture, "отказ изменил прежний журнал"
+                assert _state_bytes(root / "p") == before, "отказ тронул кэш или курсор"
+            else:
+                assert rc == 0 and "report-row-unrepresentable" not in text, text
+                assert asked, "сохранённый `Query` предельной длины не допустил работу"
+
+
+@test
+def test_web_report_prior_read_is_bounded_without_snapshot(tmp: Path):
+    """Прежний журнал читается потоково: пик памяти не зависит от диагностического блока.
+
+    Регрессия `web_fuses_deadline_many_policy_skips_publish_journal_with_bounded_memory`
+    (пики 321 715 и 3 822 968 Б на macOS 3.12, 344 021 и 3 827 355 Б на Windows floor):
+    второй проход перечитывал промежуточный образ целиком в снимок, и байты сохранённого
+    диагностического блока становились пиком памяти. Проверка локальная и без сервера,
+    без счётчиков и ссылок из внешней среды: большой синтетический журнал. Порог пика
+    строго 1 МиБ не меняется. Сохраняются физическая проверка размера, ограничение
+    фактически прочитанных байтов (`MAX + 1`), чтение без перехода по ссылкам,
+    разделение UTF-8 и CRLF и различие «нечитаем» / «отсутствует».
+    """
+    import tracemalloc
+
+    W = _w()
+    assert W.REPORT_BYTES_MAX == 20_000_000
+    project = tmp / "p"
+    out = project / "Sources" / "Web"
+    (project / ".aurora" / "state").mkdir(parents=True)
+    (project / ".aurora" / "cache").mkdir(parents=True)
+    out.mkdir(parents=True)
+    journal = out / "update_log.md"
+    columns = list(W.SiteMirror.columns)
+    header = ["<!-- banner -->", "**Sync Date:** 2026-01-01", "**Pages:** 1",
+              "**Attachments:** 0", "**Stop:** -", "",
+              "| " + " | ".join(columns) + " |", "|" + "---|" * len(columns)]
+    row_cells = ["1", "a" * 8, "https://site.example/", "b" * 16,
+                 "no", "0", "-", "страница/index.md", "ok"]
+    row = "| " + " | ".join(row_cells) + " |"
+    diagnostic = "- вложение пропущено: <https://site.example/asset>\n"
+    repeats = (3 * 2**20) // len(diagnostic)
+    journal.write_bytes(("\n".join(header) + "\n" + diagnostic * repeats + row + "\n").encode("utf-8"))
+    assert journal.stat().st_size > 3 * 2**20, journal.stat().st_size
+
+    def read_cells():
+        with _in_project(project):
+            area = W._PublicationArea(str(out))
+            try:
+                area.admit()
+                mirror = W._BoundedReportMirror(str(out), area)
+                tracemalloc.start()
+                tracemalloc.reset_peak()
+                before = tracemalloc.get_traced_memory()[0]
+                try:
+                    rows = mirror.state_cells()
+                finally:
+                    peak = tracemalloc.get_traced_memory()[1] - before
+                    tracemalloc.stop()
+                return rows, peak
+            finally:
+                area.close()
+
+    rows, peak = read_cells()
+    assert peak < 2**20, f"пик памяти зависит от диагностического блока: {peak}"
+    assert len(rows) == 1 and rows[0][1] == "a" * 8, rows
+    assert rows[0][7] == "страница/index.md", "UTF-8 путь испорчен потоковым чтением"
+
+    # То же содержимое с CRLF: прежнее поведение `open(..., encoding=...)` сохранено.
+    crlf = journal.read_bytes().replace(b"\n", b"\r\n")
+    journal.write_bytes(crlf)
+    crlf_rows, crlf_peak = read_cells()
+    assert crlf_rows == rows, (crlf_rows, rows)
+    assert crlf_peak < 2**20, crlf_peak
+
+    # Отсутствует -- пустой разбор; нечитаем или по ссылке -- OSError, а не пустой результат.
+    journal.unlink()
+    with _in_project(project):
+        area = W._PublicationArea(str(out))
+        try:
+            area.admit()
+            assert W._BoundedReportMirror(str(out), area).state_cells() == []
+        finally:
+            area.close()
+    outside = tmp / "вне-зеркала.md"
+    outside.write_bytes(b"| x | y | z | w | v | u | t | s | r |\n")
+    journal.symlink_to(outside)
+    with _in_project(project):
+        area = W._PublicationArea(str(out))
+        try:
+            try:
+                W._BoundedReportMirror(str(out), area).state_cells()
+            except OSError as exc:
+                assert not isinstance(exc, FileNotFoundError), exc
+            else:
+                raise AssertionError("чтение по ссылке не отклонено")
+        finally:
+            area.close()
+    journal.unlink()
+    journal.write_bytes(b"| x | y | z | w | v | u | t | s | r |\n")
+    journal.chmod(0)
+    try:
+        with _in_project(project):
+            area = W._PublicationArea(str(out))
+            try:
+                area.admit()
+                try:
+                    W._BoundedReportMirror(str(out), area).state_cells()
+                except OSError as exc:
+                    assert not isinstance(exc, FileNotFoundError), exc
+                else:
+                    raise AssertionError("нечитаемый журнал не отклонён")
+            finally:
+                area.close()
+    finally:
+        journal.chmod(0o600)
+
+    # Ограничение по фактически прочитанному, а не по заявленному размеру.
+    with patch.object(W, "REPORT_BYTES_MAX", 1000):
+        stream = W._BoundedPriorStream(io.BytesIO(b"y" * 1500))
+        try:
+            while stream.read(64 * 1024):
+                pass
+        except W._PriorReportTooLarge as exc:
+            assert 1000 < stream.read_total <= 1001, stream.read_total
+            assert exc.args[0] == stream.read_total
+        else:
+            raise AssertionError("фактическое чтение не ограничено MAX + 1")
