@@ -1861,6 +1861,9 @@ class ReportBudget:
             return self.problem
         if self.problem == "report-read-failed":
             return self.problem
+        if self.exact:
+            return (f"{self.problem}: строк {len(self.rows)} из {self.rows_max}, "
+                    f"байт {self.exact} из {self.bytes_max}")
         cont, nxt = self.forms()
         return (f"{self.problem}: строк {len(self.rows)} из {self.rows_max}, "
                 f"байт {max(cont, nxt)} из {self.bytes_max} "
@@ -6292,12 +6295,9 @@ def _skip_blocks(members):
     for member in members:
         with gzip.GzipFile(fileobj=io.BytesIO(member), mode="rb") as stream:
             yield from iter(lambda: stream.read(_CHUNK), b"")
-def _journal_parts(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False,
-                   interim=False):
-    extra = []
-    if attachments:
-        extra.append(f"**Attachments:** {attachments}")
-    extra.append(f"**Stop:** {stop or '-'}")
+
+
+def _journal_tail(run, next_seed, *, continuation=False, interim=False):
     tail = []
     if continuation:
         tail.extend((_CONTINUATION_MARKER,
@@ -6311,22 +6311,21 @@ def _journal_parts(mirror, run, stop="", next_seed="", attachments=0, *, continu
         tail.append(_CONTINUATION_MARKER)
     elif next_seed:
         tail.append(f"**Next:** {next_seed}")
-    head, table = mirror.state_parts()
-    return head, extra, table, tail
+    return tail
 
 
 def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False,
                    interim=False):
-    head, extra, table, tail = _journal_parts(mirror, run, stop, next_seed, attachments,
-                                              continuation=continuation, interim=interim)
+    head, table = mirror.state_parts()
+    extra = [f"**Attachments:** {attachments}"] if attachments else []
+    extra.append(f"**Stop:** {stop or '-'}")
+    tail = _journal_tail(run, next_seed, continuation=continuation, interim=interim)
     if run.report is not None:
-        # Точная сверка обеих устанавливаемых форм до мутации (RFC 0020 §4.2): резерв
-        # консервативен, поэтому финальная сверка обязана сравнить фактические байты
-        # с порогом. В журнал входит расжатое содержимое пропущенных вложений.
-        # Кроме фактического окончания сверяются оба канонических образа: прерванный
-        # сетью прогон устанавливает `Continuation`, а не тот хвост, что пишется сейчас.
+        # До первой замены проверяем и промежуточный, и будущий финальный образ.
+        # Хвост `Next` проверяется, но не записывается до подтверждения курсора.
+        # При сетевом отказе устанавливается только фактический образ со счётчиками.
         run.report.clear_reserves()
-        tails = [tail, run.report.continuation_tail(), run.report.next_tail()]
+        tails = [tail, _journal_tail(run, next_seed)] if interim else [tail]
         if run.report.final_check(head=head, extra=extra, table=table,
                                   skip_bytes=run.report.skip_bytes, tails=tails):
             raise _ReportRefusal(run.report.report())
@@ -6917,7 +6916,8 @@ def _run_impl(a) -> int:
             # не вызывает финальной замены; отказ финального образа не откатывает
             # подтверждённый курсор. Каждый из этих сбоев — RC2, а не молчаливый RC0.
             try:
-                _write_journal(mirror, run, run.stop, "", run.files_total, interim=True)
+                _write_journal(mirror, run, run.stop, next_seed if final_report else "",
+                               run.files_total, interim=True)
             except _DiskLimit as exc:
                 if not run.stop:
                     run.stop = exc.reason
@@ -6948,10 +6948,17 @@ def _run_impl(a) -> int:
                 primary_rc = 2
                 return primary_rc
             try:
-                save_cursor(cursor_idx, area=area)
+                cursor_saved = save_cursor(cursor_idx, area=area)
             except OSError:
-                pass    # подтверждение ниже решает по факту чтения, а не по исключению
-            if not _cursor_confirmed(cursor_idx):
+                cursor_saved = False   # подтверждение ниже решает по факту чтения
+            # ADR-070 п. 11: для `Next` нужны обе записи: успех самой записи и строгое
+            # подтверждение перечитанным целым числом. Провал записи (`False` либо
+            # `OSError`) не подтверждён никогда, даже когда старый индекс файла
+            # совпадает с ожидаемым: молчаливый провал записи не двигает курсор, и
+            # NEXT, обещанный таким «подтверждением», вёл бы продолжение не туда.
+            # ADR-073 п. 3: первая причина Stop сохраняется, новая его не подменяет.
+            cursor_ok = cursor_saved and _cursor_confirmed(cursor_idx)
+            if not cursor_ok:
                 if not run.stop:
                     run.stop = "cursor-unconfirmed"
                     print(f"\n⏹ Stop: {run.stop}")
@@ -8633,10 +8640,17 @@ def _cursor_confirmed(idx) -> bool:
             data = json.load(f)
     except (OSError, ValueError):
         return False
-    try:
-        return int(data.get("next_seed")) == int(idx)
-    except (AttributeError, TypeError, ValueError):
+    if not isinstance(data, dict):
         return False
+    # Строгое подтверждение: ровно записанное ЦЕЛОЕ число. Строка, float и bool
+    # молча приводились бы `int(...)` и подтверждали позицию, которой в состоянии
+    # нет; `interrupted` означает прерванный курсор, а не подтверждённое продолжение.
+    value = data.get("next_seed")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    if data.get("interrupted") is True:
+        return False
+    return value == int(idx)
 
 
 def save_cursor(idx, *, interrupted=False, area=None):

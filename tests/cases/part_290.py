@@ -425,6 +425,58 @@ _PARTIAL_ROUTES = {"https://site.example/": _page_links("/a", "/self"),
 
 
 @test
+def test_web_report_final_image_byte_boundaries(tmp: Path):
+    """Оба формата: больший образ ровно 20 МБ допускается, +1 Б не меняет журнал и state."""
+    W = _w()
+    state_parts = W.SiteMirror.state_parts
+    for compact in (False, True):
+        argv = ("--apply", "--compact-report") if compact else ("--apply",)
+        for long_next in (False, True):
+            # В одном случае больше Continuation, в другом — настоящий Next.
+            next_url = SEED + ("a" * 80 if long_next else "a")
+            cfg = _PARTIAL_CFG.replace(SEED + "a\n", next_url + "\n")
+            routes = {**_PARTIAL_ROUTES, next_url: _PARTIAL_ROUTES[SEED + "a"]}
+            root = tmp / f"{compact}-{long_next}"
+            events, tracer = _trace_mutations()
+            with tracer:
+                rc, _, text = _run(root / "baseline", cfg, routes, argv=argv)
+            assert rc == 0, text
+            interim, final = [data for name, data in events if name == "update_log.md"]
+            assert b"**Continuation:**" in interim and b"**Next:**" not in interim
+            assert f"**Next:** {next_url}\n".encode() in final
+            assert (len(final) > len(interim)) == long_next and len(final) != len(interim)
+            state_names = {p.name for p in _state_paths(root / "baseline" / "p").values()}
+
+            for over in (0, 1):
+                padding = 20_000_000 + over - max(len(interim), len(final))
+                sizes = []
+                state_writes = []
+
+                def padded_parts(mirror):
+                    head, table = state_parts(mirror)
+                    return [*head, "x" * (padding - 1)], table
+
+                def replace(actual, src, dst):
+                    name = Path(dst).name
+                    if name == "update_log.md":
+                        sizes.append(Path(src).stat().st_size)
+                    elif name in state_names:
+                        state_writes.append(name)
+                    return actual(src, dst)
+
+                with patch.object(W.SiteMirror, "state_parts", padded_parts), _on_replace(replace):
+                    rc, _, text = _run(root / str(over), cfg, routes, argv=argv)
+                if over:
+                    assert rc == 2 and "report-too-large" in text, text
+                    assert "байт 20000001 из 20000000" in text, text
+                    assert not sizes and not state_writes, (sizes, state_writes)
+                else:
+                    assert rc == 0, text
+                    assert sizes == [len(interim) + padding, len(final) + padding], sizes
+                    assert max(sizes) == 20_000_000 and set(state_writes) == state_names
+
+
+@test
 def test_web_apply_publishes_interim_then_state_then_final_report(tmp: Path):
     """Успешный Apply: ровно две замены, состояние между ними, `Next` после подтверждения."""
     events, tracer = _trace_mutations()
@@ -446,7 +498,11 @@ def test_web_apply_publishes_interim_then_state_then_final_report(tmp: Path):
     assert expected <= between, names
     assert len(names) - 1 - names[::-1].index(Path(paths["cursor"]).name) == last - 1, names
     cursor = json.loads(paths["cursor"].read_text(encoding="utf-8"))
+    # Ровно подтверждённый целый курсор: успешный Apply обязан записать именно его,
+    # иначе `Next` обещал бы продолжение с позиции, которой нет в состоянии.
+    assert isinstance(cursor["next_seed"], int) and not isinstance(cursor["next_seed"], bool)
     assert cursor["next_seed"] >= 1, cursor
+    assert "interrupted" not in cursor, cursor
     # ADR-070 п. 11: позиция повтора называется только после подтверждения курсора.
     assert "курсор сохранён" in text, _tail(final)
     assert f"**Next:** https://site.example/a" in final, _tail(final)
@@ -543,6 +599,165 @@ def test_web_apply_cursor_unconfirmed_leaves_interim_without_next(tmp: Path):
     assert "курсор сохранён" not in text, \
         f"неподтверждённый курсор назван сохранённым:\n{text}"
     assert not cursor_path.exists(), "курсор заявлен подтверждённым без записи"
+
+
+@test
+def test_web_apply_cursor_write_failed_with_matching_stale_index(tmp: Path):
+    """Провал записи при совпадении старого индекса: Next запрещён, первый Stop цел, RC2.
+
+    ADR-070 п. 11: для `Next` обязательны и успех записи, и строгое подтверждение.
+    Провал `save_cursor` (`False`) не подтверждает фиксацию никогда, даже когда файл
+    остался нетронутым и его индекс совпал бы с ожидаемым: молчаливая замена не
+    двигает курсор, и `Next` вёл бы продолжение от неподтверждённой позиции. Фикстура
+    реальная: штатный прогон оставляет курсор на цели, затем запись подменяется так,
+    чтобы она падала, не трогая файл.
+    """
+    W = _w()
+    rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc in (0, 1), text
+    project = tmp / "p"
+    cursor_path = _state_paths(project)["cursor"]
+    expected = json.loads(cursor_path.read_text(encoding="utf-8"))["next_seed"]
+    journal_before = (_out / "update_log.md").read_bytes()
+    state_before = _state_bytes(project)
+    events, tracer = _trace_mutations()
+    with patch.object(W, "save_cursor", return_value=False), tracer:
+        rc, out2, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc == 2, text
+    journals = _journals(events)
+    assert len(journals) == 1, [e[0] for e in events]
+    assert "**Continuation:**" in journals[0] and "**Next:**" not in journals[0], _tail(journals[0])
+    # Установлен промежуточный образ без `Next`; прежний полный образ перезаписан.
+    assert (out2 / "update_log.md").read_text(encoding="utf-8") == journals[0]
+    assert journal_before != journals[0].encode("utf-8")
+    # Первый Stop сообщается один раз и не подменяется отказом подтверждения.
+    assert "Stop: source-pages" in text and "Stop: cursor-unconfirmed" not in text, text
+    assert "курсор не подтверждён" in text, text
+    assert "курсор сохранён" not in text, text
+    # Курсорные байты целы: совпадение индекса ничего не подтверждает. Кэш и seeds
+    # фиксируются до курсора штатным порядком ADR-070 п. 11 и не обязаны быть
+    # побайтово прежними: повторный обход записывает те же страницы.
+    assert _state_bytes(project)["cursor"] == state_before["cursor"], \
+        "провальная запись изменила байты курсора"
+    assert json.loads(cursor_path.read_text(encoding="utf-8"))["next_seed"] == expected
+
+
+@test
+def test_web_apply_cursor_oserror_with_matching_stale_index(tmp: Path):
+    """`OSError` записи при совпадении старого индекса: тот же отказ, первый Stop цел, RC2.
+
+    Тот же контракт, что и для `False`, но на исключении: провал записи не подтверждён
+    даже тогда, когда файл нетронут и подтверждённое чтение совпало бы по индексу.
+    """
+    W = _w()
+    rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc in (0, 1), text
+    project = tmp / "p"
+    cursor_path = _state_paths(project)["cursor"]
+    expected = json.loads(cursor_path.read_text(encoding="utf-8"))["next_seed"]
+    state_before = _state_bytes(project)
+    events, tracer = _trace_mutations()
+    with patch.object(W, "save_cursor", side_effect=OSError(errno.EIO, "injected")), tracer:
+        rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc == 2, text
+    journals = _journals(events)
+    assert len(journals) == 1, [e[0] for e in events]
+    assert "**Continuation:**" in journals[0] and "**Next:**" not in journals[0], _tail(journals[0])
+    assert "Stop: source-pages" in text and "Stop: cursor-unconfirmed" not in text, text
+    assert "курсор не подтверждён" in text, text
+    assert "курсор сохранён" not in text, text
+    assert _state_bytes(project)["cursor"] == state_before["cursor"], \
+        "исключение записи изменило байты курсора"
+    assert json.loads(cursor_path.read_text(encoding="utf-8"))["next_seed"] == expected
+
+
+@test
+def test_web_apply_cursor_corrupt_read_refuses_next(tmp: Path):
+    """Повреждённое чтение подтверждения: нецелое значение Next не подтверждает, RC2.
+
+    ADR-070 п. 11: `Next` обещает продолжение от перечитанного целого числа. Строка,
+    float, `bool` и метка `interrupted` подтверждением не являются. Фикстура реальная:
+    запись курсора проходит как штатная (возвращает успех), но файл остаётся
+    повреждённым, поэтому подтверждение обязано отказать, даже когда запись
+    прошла успешно.
+    """
+    W = _w()
+    rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc in (0, 1), text
+    project = tmp / "p"
+    cursor_path = _state_paths(project)["cursor"]
+    cursor_path.unlink()
+    events, tracer = _trace_mutations()
+    with tracer:
+        rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc in (0, 1), text
+    # Штатный прогон подтвердил курсор записанным целым; теперь подменяем файл
+    # непредставимыми для подтверждения значениями и оставляем его повреждённым
+    # через штатную запись (no-op), чтобы до подтверждённого чтения дошёл именно
+    # повреждённый образ.
+    expected = json.loads(cursor_path.read_text(encoding="utf-8"))["next_seed"]
+    good = cursor_path.read_bytes()
+    cases = (json.dumps({"next_seed": str(expected)}),
+             json.dumps({"next_seed": float(expected)}),
+             json.dumps({"next_seed": True}),
+             json.dumps({"next_seed": expected, "interrupted": True}))
+    for data in cases:
+        cursor_path.write_text(data, encoding="utf-8")
+        events, tracer = _trace_mutations()
+        with patch.object(W, "save_cursor", return_value=True), tracer:
+            rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+        assert rc == 2, (data, text)
+        journals = _journals(events)
+        assert len(journals) == 1, (data, [e[0] for e in events])
+        assert "**Continuation:**" in journals[0] and "**Next:**" not in journals[0], \
+            (data, _tail(journals[0]))
+        assert "курсор не подтверждён" in text, (data, text)
+        assert "курсор сохранён" not in text, (data, text)
+        # Первый Stop сохраняется: подтверждение курсора его не подменяет.
+        assert "Stop: source-pages" in text and "Stop: cursor-unconfirmed" not in text, \
+            (data, text)
+        assert cursor_path.read_text(encoding="utf-8") == data, \
+            f"подтверждение повреждённого чтения изменило курсор: {data}"
+        cursor_path.write_bytes(good)
+
+
+def _assert_non_object_cursor_refuses_next(tmp: Path, payload: str):
+    W = _w()
+    cursor_path = _state_paths(tmp / "p")["cursor"]
+    confirm = W._cursor_confirmed
+
+    def replace_before_confirmation(idx):
+        saved = json.loads(cursor_path.read_text(encoding="utf-8"))
+        assert type(saved["next_seed"]) is int and saved["next_seed"] == idx
+        assert saved.get("interrupted") is not True
+        cursor_path.write_text(payload, encoding="utf-8")
+        return confirm(idx)
+
+    events, tracer = _trace_mutations()
+    with patch.object(W, "_cursor_confirmed", side_effect=replace_before_confirmation), tracer:
+        rc, out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+
+    assert rc == 2, text
+    assert cursor_path.read_text(encoding="utf-8") == payload
+    journals = _journals(events)
+    assert len(journals) == 1, [e[0] for e in events]
+    assert (out / "update_log.md").read_text(encoding="utf-8") == journals[0]
+    assert "**Continuation:**" in journals[0] and "**Next:**" not in journals[0]
+    assert [line.split("Stop: ", 1)[1] for line in text.splitlines() if "Stop: " in line] == [
+        "source-pages"
+    ], text
+    assert "курсор не подтверждён" in text and "курсор сохранён" not in text, text
+    assert "Traceback" not in text, text
+
+
+@test
+def test_web_apply_cursor_confirmation_rejects_array(tmp: Path):
+    _assert_non_object_cursor_refuses_next(tmp, "[]")
+
+
+@test
+def test_web_apply_cursor_confirmation_rejects_null(tmp: Path):
+    _assert_non_object_cursor_refuses_next(tmp, "null")
 
 
 @test
