@@ -345,7 +345,7 @@ def _deny_read(path):
     if os.name == "nt":
         # chmod на Windows меняет только атрибут «только чтение».
         sid = "*S-1-1-0"
-        subprocess.run(["icacls", str(path), "/deny", sid + ":(RD)"], check=True)
+        subprocess.run(["icacls", str(path), "/deny", sid + ":(R)"], check=True)
         try:
             yield
         finally:
@@ -585,8 +585,6 @@ def test_unreadable_config_or_folder_is_never_reported_as_a_clean_walk(tmp: Path
     `interactive_paths_complete` ложным, и панель обязана сказать «проверено
     частично» или «не проверено». Проверка меняет права доступа в тестовом проекте.
     """
-    import os
-
     pb = _pb()
     root = make_project(tmp)
     cfg = root / "aurora.config.yaml"
@@ -594,17 +592,17 @@ def test_unreadable_config_or_folder_is_never_reported_as_a_clean_walk(tmp: Path
     locked.mkdir(parents=True)
     (locked / "лист.md").write_text("x", encoding="utf-8")
 
-    clean = pb.assess(str(root), current="macos").api()
+    clean = pb.assess(str(root)).api()
     assert clean["interactive_paths_complete"] is True, clean
 
     with _deny_read(locked):
-        api = pb.assess(str(root), current="macos").api()
+        api = pb.assess(str(root)).api()
         assert api["unreadable"] is True, api
         assert api["interactive_paths_complete"] is False, \
             "нечитаемый каталог не должен выглядеть полным обходом"
 
     with _deny_read(cfg):
-        rep = pb.assess(str(root), current="macos")
+        rep = pb.assess(str(root))
         api = rep.api()
         assert api["unreadable"] is True, api
         assert api["interactive_paths_complete"] is False, \

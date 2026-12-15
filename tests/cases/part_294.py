@@ -198,15 +198,24 @@ def test_web_disk_admission_recheck_detects_changed_binding(tmp: Path):
 @test
 def test_web_disk_verify_admission_bounds_both_copies(tmp: Path):
     """`--verify`: temp обеих копий учитывается до `TemporaryDirectory`, отдельно от цели."""
+    from contextlib import chdir
+
+    # На Windows checkout и TEMP часто на разных томах. Служебные папки
+    # относятся к тестовому проекту, а не к checkout с исходниками.
+    with chdir(tmp):
+        _verify_copy_volumes(tmp)
+
+
+def _verify_copy_volumes(tmp):
     W = _w()
     opt = {"run": {"max_disk_mb": 1024}}
     assert W.verify_copy_bound(opt) == 1024 * MIB
     assert W.verify_copy_bound({"run": {"max_disk_mb": 0}}) is None
     assert W.verify_copy_bound({}) is None
 
-    refused, rows = W.verify_disk_admission(opt, tmp)
+    refused, rows = W.verify_disk_admission(opt, tmp, temp_root=tmp)
     assert refused == "", refused
-    # Цель и temp на одном томе (так бывает в каждом локальном прогоне): это ОДИН том,
+    # Здесь цель и temp намеренно на одном томе:
     # поэтому обе границы копии и запас считаются против одного измеренного остатка.
     assert len(rows) == 1, rows
     assert rows[0]["threshold"] == 2 * 1024 * MIB + 128 * MIB + 256 * MIB, rows[0]
@@ -296,7 +305,9 @@ def test_web_verify_admission_runs_before_temp_and_keeps_out(tmp: Path):
     W = _w()
     core = importlib.import_module("sources_core")
     seed = "https://site.example/"
-    cfg = _cfg(0, 0)
+    # Проверяется порядок при достаточном месте. Две копии с лимитом по
+    # умолчанию потребовали бы более 32 ГиБ даже для одной страницы.
+    cfg = _cfg(0, 0, extra="  max_disk_mb: 64\n")
     routes = {seed: _page_links()}
     events: list = []
     admitted: list = []
