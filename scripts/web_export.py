@@ -1644,6 +1644,10 @@ class _PriorReportTooLarge(OSError):
     pass
 
 
+class _PriorReportRowsExceeded(OSError):
+    pass
+
+
 class _BoundedReportMirror(SiteMirror):
     def __init__(self, out, area):
         super().__init__(out)
@@ -1674,6 +1678,15 @@ class _BoundedReportMirror(SiteMirror):
                     if line.startswith("|") and not line.startswith("|---"):
                         cells = [c.strip() for c in line.strip().strip("|").split("|")]
                         if cells != columns:
+                            # Физическая строка журнала считается до дедупликации по ID и
+                            # до разбора остального файла: `previous()` сворачивает строки
+                            # с одним ID в одну, а пишется журнал по физическим строкам
+                            # слияния. 100 001 физическая строка — отказ до того, как
+                            # строка добавлена: иначе допуск пропустил бы журнал, который
+                            # нечем записать. Байты диагностических блоков учитываются
+                            # отдельно: они не строки таблицы.
+                            if len(rows) + 1 > REPORT_ROWS_MAX:
+                                raise _PriorReportRowsExceeded(len(rows) + 1)
                             rows.append(cells)
             return rows
 
@@ -1713,6 +1726,7 @@ class ReportBudget:
         self.problem = ""
         self.initial_stop = ""
         self.exact = 0            # точные байты худшей формы после финальной сверки
+        self.prior_rows = 0       # физических строк прежнего журнала при отказе по строкам
 
     # ------------------------------------------------------------- сериализация
     @staticmethod
@@ -1888,6 +1902,10 @@ class ReportBudget:
             self.problem = "report-too-large"
             self.exact = exc.args[0]
             return self.problem
+        except _PriorReportRowsExceeded as exc:
+            self.problem = "report-too-large"
+            self.prior_rows = exc.args[0]
+            return self.problem
         except OSError:
             self.problem = "report-read-failed"
             return self.problem
@@ -1967,11 +1985,16 @@ class ReportBudget:
             return self.problem
         if self.problem == "report-read-failed":
             return self.problem
+        # Отказ по физическим строкам прежнего журнала называет их число, а не число
+        # строк после дедупликации: именно физические строки превысили порог.
+        rows = max(len(self.rows), self.prior_rows)
         if self.exact:
-            return (f"{self.problem}: строк {len(self.rows)} из {self.rows_max}, "
+            return (f"{self.problem}: строк {rows} из {self.rows_max}, "
                     f"байт {self.exact} из {self.bytes_max}")
+        if self.prior_rows:
+            return f"{self.problem}: строк {rows} из {self.rows_max}"
         cont, nxt = self.forms()
-        return (f"{self.problem}: строк {len(self.rows)} из {self.rows_max}, "
+        return (f"{self.problem}: строк {rows} из {self.rows_max}, "
                 f"байт {max(cont, nxt)} из {self.bytes_max} "
                 f"(образы: Continuation {cont}, Next {nxt})")
 

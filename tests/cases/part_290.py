@@ -982,3 +982,107 @@ def test_web_apply_report_replacement_failure_phases(tmp: Path):
                 assert b"**Continuation:**" in images[0] and b"**Next:**" in images[1]
                 assert _state_bytes(project)["cursor"] != before["cursor"]
                 assert _state_bytes(project)["cache"] != before["cache"]
+
+
+def _prior_rows_journal(text: str, physical: int) -> bytes:
+    """Прежний журнал ровно с `physical` физическими строками под одним ID.
+
+    Шапка и отбивка берутся из фактического журнала прогона, а не сочиняются: строка
+    сериализуется тем же форматом, что пишет движок. Данные строки укорочены по
+    образцу (короткий допустимый ID, адрес и путь), иначе 100 000 строк перешагнули
+    бы байтовый порог и отказ пошёл бы не по строкам. Все `physical` строк таблицы --
+    чистые повторы одного и того же ID, без legacy-строк: `previous()` сворачивает их
+    в одну запись, поэтому пропуск отказа доказывал бы учёт после дедупликации.
+    """
+    lines = text.splitlines()
+    sep = next(i for i, line in enumerate(lines) if line.startswith("|---"))
+    sample = lines[sep + 1]
+    cells = [c.strip() for c in sample.strip().strip("|").split("|")]
+    assert len(cells) == 9, cells
+    cells[1], cells[2], cells[6] = "a" * 8, "u", "p"
+    if sample.startswith("| "):
+        row = "| " + " | ".join(cells) + " |"
+    else:
+        row = "|" + "|".join(cells) + "|"
+    assert [c.strip() for c in row.strip().strip("|").split("|")] == cells
+    return ("\n".join([*lines[:sep + 1], *([row] * physical)]) + "\n").encode("utf-8")
+
+
+@test
+def test_web_report_prior_physical_rows_count_before_dedup(tmp: Path):
+    """Физические строки прежнего журнала считаются до дедупликации и до разбора хвоста.
+
+    AC-4 и B03-r7: 100 000 физических строк проходят, 100 001 -- отказ `report-too-large`
+    до сети, кэша, курсора и любой замены. Повтор одного и того же ID не спасает:
+    дедупликация `previous()` не меняет того, что журнал пишется физическими строками.
+    Фикстура заведомо ниже 20 МиБ, поэтому отказ идёт именно по строкам, а не байтам.
+    Проверяются обе устанавливаемые формы.
+    """
+    W = _w()
+    assert W.REPORT_ROWS_MAX == 100_000
+    cfg, routes = _cfg(0, 0), {SEED: _page_links()}
+    for compact in (False, True):
+        argv = ("--apply", "--compact-report") if compact else ("--apply",)
+        for physical in (W.REPORT_ROWS_MAX, W.REPORT_ROWS_MAX + 1):
+            root = tmp / f"{compact}-{physical}"
+            rc, out, text = _run(root, cfg, routes, argv=argv)
+            assert rc == 0, text
+            journal = out / "update_log.md"
+            fixture = _prior_rows_journal(journal.read_text(encoding="utf-8"), physical)
+            assert len(fixture) < 20_000_000, "фикстура обязана отказывать по строкам, а не байтам"
+            journal.write_bytes(fixture)
+            # Дедупликация действительно сворачивает фикстуру в одну строку: иначе
+            # проверка не отличала бы физический счёт от счёта после дедупликации.
+            assert len(W.SiteMirror(str(out)).previous()) == 1
+            before = _state_bytes(root / "p")
+            asked: list = []
+            events, tracer = _trace_mutations()
+            with tracer:
+                rc, _, text = _run(root, cfg, _AskedRoutes(routes, asked), argv=argv)
+            if physical > W.REPORT_ROWS_MAX:
+                assert rc == 2 and "report-too-large" in text, text
+                assert f"строк {physical} из {W.REPORT_ROWS_MAX}" in text, text
+                assert not asked, f"отказ по строкам тронул сеть: {asked}"
+                assert not _journals(events), "отказ по строкам выполнил замену журнала"
+                assert journal.read_bytes() == fixture, "отказ по строкам изменил журнал"
+                assert _state_bytes(root / "p") == before, "отказ по строкам тронул кэш или курсор"
+            else:
+                assert rc == 0 and "report-too-large" not in text, text
+                assert asked, "ровно предельное число строк не допустило работу"
+
+
+@test
+def test_web_report_prior_rows_count_legacy_and_diagnostics(tmp: Path):
+    """Граница строк сохраняет прежний разбор: legacy-строки считаются, блок -- нет.
+
+    Отдельно от точной границы `N`/`N+1`: пять ячеек прежнего плоского журнала остаются
+    физическими строками таблицы и входят в счёт, а строка диагностического блока
+    строкой таблицы не является. Порог занижается до числа строк фикстуры: отказ обязан
+    назвать ровно их число, без диагностической строки и без учёта дедупликации ID.
+    """
+    W = _w()
+    cfg, routes = _cfg(0, 0), {SEED: _page_links()}
+    rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    journal = out / "update_log.md"
+    base = _prior_rows_journal(journal.read_text(encoding="utf-8"), 2).decode("utf-8")
+    lines = base.splitlines()
+    sep = next(i for i, line in enumerate(lines) if line.startswith("|---"))
+    legacy = "| PRJ-A-1 | 2026-01-01 | Open | old.md | x |"
+    diagnostic = "- вложение пропущено: <https://site.example/asset>"
+    # 2 строки с одним ID + 3 legacy-строки = 5 физических строк таблицы; диагностическая
+    # строка вне таблицы в счёт не входит.
+    fixture = "\n".join([*lines[:sep + 1], diagnostic, *lines[sep + 1:],
+                         legacy, legacy, legacy]) + "\n"
+    journal.write_bytes(fixture.encode("utf-8"))
+    assert len(W.SiteMirror(str(out)).state_cells()) == 5
+    assert len(W.SiteMirror(str(out)).previous()) == 1, "legacy не должен попадать в слияние"
+    before = _state_bytes(tmp / "p")
+    asked: list = []
+    events, tracer = _trace_mutations()
+    with patch.object(W, "REPORT_ROWS_MAX", 4), tracer:
+        rc, _, text = _run(tmp, cfg, _AskedRoutes(routes, asked))
+    assert rc == 2 and "report-too-large" in text, text
+    assert "строк 5 из 4" in text, text
+    assert not asked and not _journals(events), (asked, [e[0] for e in events])
+    assert _state_bytes(tmp / "p") == before
