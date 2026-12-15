@@ -345,7 +345,9 @@ def _deny_read(path):
     if os.name == "nt":
         # chmod на Windows меняет только атрибут «только чтение».
         sid = "*S-1-1-0"
-        subprocess.run(["icacls", str(path), "/deny", sid + ":(R)"], check=True)
+        # Запрещаем чтение данных и атрибутов, но не READ_CONTROL:
+        # иначе icacls не сможет прочитать DACL для снятия запрета.
+        subprocess.run(["icacls", str(path), "/deny", sid + ":(RD,REA,RA)"], check=True)
         try:
             yield
         finally:

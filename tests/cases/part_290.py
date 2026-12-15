@@ -940,7 +940,8 @@ def test_web_apply_report_replacement_failure_phases(tmp: Path):
             cfg, routes = _cfg(0, 0), {SEED: _page_links()}
             rc, out, text = _run(root, cfg, routes)
             assert rc == 0, text
-            journal = out / "update_log.md"
+            # Windows TEMP can use an 8.3 alias while the publication area uses the long name.
+            journal = (out / "update_log.md").resolve(strict=True)
             old = journal.read_bytes()
             project = root / "p"
             before = _state_bytes(project)
@@ -950,7 +951,7 @@ def test_web_apply_report_replacement_failure_phases(tmp: Path):
 
             def check(area, path):
                 checked = physical_check(area, path)
-                if in_replace and Path(path) == journal and len(images) == replacement:
+                if in_replace and len(images) == replacement and Path(path).samefile(journal):
                     if (journal.read_bytes() == images[-1]) == installed:
                         state_at_failure.append(_state_bytes(project))
                         raise OSError("injected report validation fault")
@@ -958,7 +959,7 @@ def test_web_apply_report_replacement_failure_phases(tmp: Path):
 
             def hook(actual, src, dst):
                 nonlocal in_replace
-                if Path(dst) != journal:
+                if Path(dst).name != journal.name or not Path(dst).samefile(journal):
                     return actual(src, dst)
                 images.append(Path(src).read_bytes())
                 in_replace = True
