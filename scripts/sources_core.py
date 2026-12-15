@@ -25,11 +25,12 @@ import filecmp
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
 
-from aurora_common import (WEB_PRUNE_QUARANTINE, allow_cleartext, cleartext_secret_problem,
+from aurora_common import (WEB_PRUNE_QUARANTINE, WEB_PUBLICATION_PENDING, allow_cleartext, cleartext_secret_problem,
                            head_scalar, real_inside, root_link_escapes, EgressRefused, is_loopback_host, safe_urlopen, same_origin,
                            split_frontmatter, url_origin, yaml_scalar, yaml_word)
 import unicodedata
@@ -48,6 +49,10 @@ KB_ROOT = "AuroraKnowledgeDB"
 SERVICE_RE = re.compile(
     r"(sync_state|update_log|sync_paths|sync_report|_prompt|_template|_example|"
     r"-rules|_rules|SYNC_|FINAL_SYNC|README)", re.I)
+
+# Каталог вложений web-зеркала. В `web_export` он зовётся `ASSET_DIR`; здесь своё
+# имя, потому что sources_core не зависит от web_export: одно и то же значение.
+ASSET_DIR_NAME = "_files"
 
 
 # ------------------------------------------------------------------ конфиг
@@ -1026,6 +1031,9 @@ class SiteMirror(Mirror):
         self.rows: list = []          # словари: id, url, query, trusted, depth, parent, rel, status
         self.merged: dict = {}        # id/path -> строка после слияния с прошлым журналом
         self._tree = None
+        self._scan_root_id = self._scan_assets_id = None
+        self._scan_ancestors = []
+        self._scan_leaves = {}
 
     # ---------------------------------------------------------------- дерево
     def page_dirs(self) -> list:
@@ -1041,57 +1049,487 @@ class SiteMirror(Mirror):
                 out.append("" if rel == "." else rel)
         return sorted(out)
 
-    def load_tree(self) -> dict:
-        """{id: запись страницы} из шапок `index.md`. Повреждённая шапка — запись без id.
+    def _matches_entry(self, folder, entry, canonical):
+        """Не склеивать отдельные имена по регистру: решение принимает сам том."""
+        if entry.name == canonical:
+            return True
+        if (entry.name.isascii() and entry.name.lower() != canonical
+                and getattr(entry, "short", "").lower() != canonical):
+            return False
+        return self._same_entry(folder, entry.name, canonical)
+
+    @staticmethod
+    def _win_scan_path(folder):
+        path = os.path.normpath(folder)
+        if path.startswith("\\\\?\\"):
+            return path
+        if path.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + path[2:]
+        return "\\\\?\\" + path
+
+    @staticmethod
+    def _leaf_stat(folder, parent, name):
+        if os.name == "nt":
+            # WinFS держит всю цепочку каталогов без SHARE_DELETE.
+            return os.lstat(os.path.join(SiteMirror._win_scan_path(folder), name))
+        return os.lstat(name, dir_fd=parent)
+
+    @staticmethod
+    def _darwin_link_id(parent, name):
+        """Имя записи APFS, а не общий для всех её жёстких ссылок inode."""
+        import ctypes as C
+        import struct
+
+        # sys/attr.h: ATTR_BIT_MAP_COUNT=5, ATTR_CMNEXT_LINKID=0x10.
+        attrs = struct.pack("=HHIIIII", 5, 0, 0, 0, 0, 0, 0x10)
+        result = C.create_string_buffer(12)
+        get = C.CDLL(None, use_errno=True).getattrlistat
+        # FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED. Возвращает длину и uint64_t.
+        if get(parent, os.fsencode(name), attrs, result, C.c_size_t(len(result)), C.c_ulong(0x21)):
+            err = C.get_errno()
+            raise OSError(err, os.strerror(err), name)
+        size, link_id = struct.unpack("=IQ", result.raw)
+        if size != len(result) or not link_id:
+            raise OSError(f"не подтверждён идентификатор имени {name}")
+        return link_id
+
+    def _same_entry(self, folder, name, canonical):
+        with self._diagnostic_directory(folder) as parent:
+            listed = self._leaf_stat(folder, parent, name)
+            try:
+                other = self._leaf_stat(folder, parent, canonical)
+            except FileNotFoundError:
+                return False
+            if not os.path.samestat(listed, other):
+                return False
+            if sys.platform == "darwin" and other.st_nlink > 1 and not stat.S_ISDIR(other.st_mode):
+                return self._darwin_link_id(parent, name) == self._darwin_link_id(parent, canonical)
+            return True
+
+    def _check_page_barrier(self, folder, parent):
+        try:
+            self._leaf_stat(folder, parent, WEB_PUBLICATION_PENDING)
+        except FileNotFoundError:
+            return
+        raise OSError("незавершённая публикация")
+
+    def _directory_identity(self, handle, expected, *, root=False):
+        if os.name == "nt":
+            actual = self._diag_win.identity(handle)
+            match = expected is None or self._diag_win.stat_identity_matches(handle, actual, expected)
+        else:
+            info = os.fstat(handle)
+            actual = info.st_dev, info.st_ino
+            match = expected is None or expected == actual
+        if not match:
+            raise OSError("изменился каталог зеркала")
+        if root:
+            self._scan_root_id = actual
+
+    def _listed_directory(self, folder, entry):
+        if os.name == "nt":
+            info = os.lstat(os.path.join(self._win_scan_path(folder), entry.name))
+            if not entry.file_id or entry.file_id != (info.st_ino & 0xffffffffffffffff):
+                raise OSError(f"заменена запись каталога {entry.name}")
+        else:
+            info = entry.stat(follow_symlinks=False)
+            if entry.inode() != info.st_ino:
+                raise OSError(f"заменена запись каталога {entry.name}")
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError(f"изменился каталог {entry.name}")
+        return info.st_dev, info.st_ino
+
+    @contextlib.contextmanager
+    def _diagnostic_directory(self, folder):
+        """Проверяем каждый компонент при входе, не только при перечислении родителя."""
+        root = os.path.abspath(self.out)
+        rel = os.path.relpath(folder, root)
+        parts = [] if rel == "." else rel.split(os.sep)
+        if parts and parts[0] == "..":
+            raise OSError(f"каталог вне зеркала: {folder}")
+        def expected(depth):
+            if depth < len(self._scan_ancestors):
+                return self._scan_ancestors[depth]
+            if depth == len(self._scan_ancestors) and parts[depth] == ASSET_DIR_NAME:
+                return self._scan_assets_id
+            raise OSError("нет подтверждённого родительского каталога")
+
+        if os.name == "nt":
+            # WinFS открывает саму reparse-точку и отказывает, если это не обычный
+            # каталог. До конца перечисления все предки открыты без SHARE_DELETE.
+            if not hasattr(self, "_diag_win"):
+                from web_winfs import WinFS
+                self._diag_win = WinFS()
+            with contextlib.ExitStack() as held:
+                drive, tail = os.path.splitdrive(self._win_scan_path(root))
+                cur = drive + os.sep
+                handle = held.enter_context(self._diag_win.directory(cur))
+                for component in tail.split(os.sep):
+                    if component:
+                        cur = os.path.join(cur, component)
+                        handle = held.enter_context(self._diag_win.directory(cur))
+                self._directory_identity(handle, self._scan_root_id, root=True)
+                for depth, name in enumerate(parts):
+                    cur = os.path.join(cur, name)
+                    handle = held.enter_context(self._diag_win.directory(cur))
+                    self._directory_identity(handle, expected(depth))
+                yield handle
+            return
+
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.open(root, flags)
+        try:
+            self._directory_identity(fd, self._scan_root_id, root=True)
+            for depth, name in enumerate(parts):
+                parent = fd
+                fd = os.open(name, flags, dir_fd=parent)
+                os.close(parent)
+                self._directory_identity(fd, expected(depth))
+            yield fd
+        finally:
+            os.close(fd)
+
+    class _WinEntry:
+        __slots__ = ("name", "short", "file_id", "attributes", "changed")
+
+        def __init__(self, name, short, file_id, attributes, changed):
+            self.changed = changed
+            self.name, self.short, self.file_id, self.attributes = name, short, file_id, attributes
+
+        def is_dir(self, *, follow_symlinks):
+            return bool(self.attributes & stat.FILE_ATTRIBUTE_DIRECTORY)
+
+        def is_file(self, *, follow_symlinks):
+            return not self.is_dir(follow_symlinks=False)
+
+    @classmethod
+    def _win_records(cls, data):
+        """FILE_ID_BOTH_DIR_INFO: ID и оба имени взяты из одной записи NTFS."""
+        import struct
+
+        pos = 0
+        while True:
+            if pos + 104 > len(data):
+                raise OSError("оборванная запись каталога Windows")
+            step, attrs, size, short_size, file_id = struct.unpack_from("<I52xII4xB27xQ", data, pos)
+            end = pos + 104 + size
+            if (not size or size % 2 or end > len(data) or short_size > 24 or short_size % 2
+                    or step and (step % 8 or pos + step < end)):
+                raise OSError("повреждённая запись каталога Windows")
+            name = data[pos + 104:end].decode("utf-16-le", "surrogatepass")
+            if name not in (".", ".."):
+                short = data[pos + 70:pos + 70 + short_size].decode("utf-16-le", "surrogatepass")
+                changed, = struct.unpack_from("<q", data, pos + 32)
+                yield cls._WinEntry(name, short, file_id, attrs, changed)
+            if not step:
+                return
+            pos += step
+
+    def _win_entries(self, handle):
+        import ctypes as C
+
+        data = C.create_string_buffer(65536)
+        kind = 11  # FileIdBothDirectoryRestartInfo
+        while self._diag_win._query(handle, kind, data, len(data)):
+            yield from self._win_records(data)
+            kind = 10  # FileIdBothDirectoryInfo
+        code = self._diag_win._last_error()
+        if code != 18:  # ERROR_NO_MORE_FILES
+            raise self._diag_win._error("FileIdBothDirectoryInfo", code)
+
+    @contextlib.contextmanager
+    def _scan_directory(self, folder):
+        with self._diagnostic_directory(folder) as handle:
+            # На Windows DirEntry.inode() сам повторяет поиск по имени. Сверяем
+            # версию открытого родителя до и после получения всех дочерних ID.
+            def version():
+                if os.name == "nt":
+                    return self._diag_win.change_time(handle)
+                return os.fstat(handle).st_ctime_ns
+
+            before = version()
+            if os.name == "nt":
+                yield self._win_entries(handle)
+            else:
+                with os.scandir(handle) as entries:
+                    yield entries
+            if version() != before:
+                raise OSError(f"каталог изменён во время перечисления: {folder}")
+
+    @staticmethod
+    def _leaf_version(info):
+        return info.st_ino, info.st_ctime_ns
+
+    @contextlib.contextmanager
+    def _diagnostic_file(self, rel):
+        """Открываем только лист относительно защищённого каталога, без повторного разрешения пути."""
+        folder, name = os.path.split(os.path.join(os.path.abspath(self.out), rel))
+        _, listed = self._scan_leaves.get(name, (None, None))
+        if not listed or not listed[0]:
+            raise OSError(f"нет подтверждённой записи: {rel}")
+        with self._diagnostic_directory(folder) as parent:
+            if os.name == "nt":
+                from web_winfs import FILE_GENERIC_READ
+                handle = self._diag_win.open_at(parent, name, FILE_GENERIC_READ)
+                try:
+                    _, file_id = self._diag_win.identity(handle, directory=False)
+                    if (file_id & 0xffffffffffffffff, self._diag_win.change_time(handle)) != listed:
+                        raise OSError(f"заменён файл: {rel}")
+                    fd = self._diag_win.adopt(handle, os.O_RDONLY)
+                except BaseException:
+                    self._diag_win.close(handle)
+                    raise
+            else:
+                before = self._leaf_stat(folder, parent, name)
+                if not stat.S_ISREG(before.st_mode):
+                    raise OSError(f"не обычный файл: {rel}")
+                if self._leaf_version(before) != listed:
+                    raise OSError(f"заменён файл: {rel}")
+                # Darwin не имеет O_REGULAR. На APFS открываем уже проверенный
+                # объект по ID тома и файла, а не имя возможной подмены. Если
+                # файловая система не разрешает такой доступ, обход неполный.
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+                if sys.platform == "darwin":
+                    fd = os.open(f"/.vol/{before.st_dev}/{before.st_ino}", flags)
+                else:
+                    fd = os.open(name, flags, dir_fd=parent)
+            try:
+                info = os.fstat(fd)
+                if sys.platform == "darwin":
+                    named = self._leaf_stat(folder, parent, name)
+                    if not os.path.samestat(before, info) or not os.path.samestat(info, named):
+                        raise OSError(f"заменён файл: {rel}")
+                if not stat.S_ISREG(info.st_mode) or (os.name != "nt" and self._leaf_version(info) != listed):
+                    raise OSError(f"не обычный файл: {rel}")
+                if name == "index.md":
+                    self._check_page_barrier(folder, parent)
+                yield fd
+                current = ((listed[0], self._diag_win.fd_change_time(fd)) if os.name == "nt"
+                           else self._leaf_version(os.fstat(fd)))
+                if current != listed:
+                    raise OSError(f"файл изменился во время чтения: {rel}")
+                if name == "index.md":
+                    self._check_page_barrier(folder, parent)
+            finally:
+                os.close(fd)
+
+    def _scan_entries(self, folder, *, check_barrier=False):
+        leaf = "index.md" if check_barrier else "manifest.json"
+        self._scan_leaves.pop(leaf, None)
+        marker_alias = None
+        page = False
+        with self._scan_directory(folder) as entries:
+            for entry in entries:
+                if check_barrier:
+                    if entry.name == WEB_PUBLICATION_PENDING:
+                        # web_recovery_path: точное имя блокирует и каталог без страницы.
+                        raise OSError(f"незавершённая публикация: {entry.name}")
+                    if self._matches_entry(folder, entry, WEB_PUBLICATION_PENDING):
+                        marker_alias = entry.name
+                linked = (entry.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                          if os.name == "nt" else entry.is_symlink())
+                if self._matches_entry(folder, entry, leaf):
+                    if entry.name == leaf or leaf not in self._scan_leaves:
+                        if os.name == "nt":
+                            version = entry.file_id, entry.changed
+                            regular = not (entry.attributes & (stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_DEVICE))
+                        else:
+                            info = entry.stat(follow_symlinks=False)
+                            regular = stat.S_ISREG(info.st_mode)
+                            version = self._leaf_version(info)
+                            if version[0] != entry.inode():
+                                raise OSError(f"заменён файл: {entry.name}")
+                        self._scan_leaves[leaf] = entry.name, version
+                        page = check_barrier and not linked and regular
+                elif linked:
+                    continue
+                yield entry
+            # web_page_blocked проверяет наличие по физическому имени,
+            # но только у страницы. Порядок записей каталога произволен.
+            if marker_alias and page:
+                raise OSError(f"незавершённая публикация: {marker_alias}")
+
+    def _canonical_name(self, folder, names, canonical):
+        """Выбор имени сделан при перечислении. Исчезновение не отменяет обязательное чтение."""
+        observed = self._scan_leaves.get(canonical)
+        if observed:
+            name, _ = observed
+            if name not in names:
+                raise OSError(f"потеряна запись {name}")
+            if name != canonical:
+                names[names.index(name)] = canonical
+        else:
+            # На чувствительном томе отдельное имя в другом регистре — обычный файл.
+            for name in names:
+                if name.lower() == canonical:
+                    with self._diagnostic_directory(folder) as parent:
+                        self._leaf_stat(folder, parent, name)
+
+    def iter_scan_folders(self, *, recovery_only=False):
+        """Диагностика: каталог, файлы и наличие настоящего `_files` либо ошибка.
+
+        Сортируем имена одного каталога. Ошибку отдаём на её месте, до следующей
+        папки: на недоступном дереве не собирается список всех отказов.
+        """
+        root = os.path.abspath(self.out)
+        # Один кадр на предка. Полный путь собираем лишь при входе в каталог,
+        # а не для всех ещё не посещённых соседей широкой ветки.
+        stack = [("", [("", None)])]
+        while stack:
+            parent, pending = stack[-1]
+            name, identity = pending.pop()
+            depth = parent.count("/") + 1 if parent else 0
+            del self._scan_ancestors[depth:]
+            if identity is not None:
+                self._scan_ancestors.append(identity)
+            self._scan_assets_id = None
+            if not pending:
+                stack.pop()
+            rel = f"{parent}/{name}" if parent else name
+            names, children = [], []
+            assets = False
+            try:
+                folder = os.path.join(root, rel) if rel else root
+                for entry in self._scan_entries(folder, check_barrier=True):
+                    name = entry.name
+                    if recovery_only:
+                        # Как в web_recovery_path: никакой классификации
+                        # страниц и вложений. Даже index.md может стать
+                        # каталогом после основного прохода.
+                        if (not name.startswith(".") and name != ASSET_DIR_NAME
+                                and entry.is_dir(follow_symlinks=False)):
+                            children.append((name, self._listed_directory(folder, entry)))
+                    elif self._scan_leaves.get("index.md", (None,))[0] == name:
+                        names.append(name)
+                    elif name.startswith("."):
+                        continue
+                    elif entry.is_dir(follow_symlinks=False):
+                        if self._matches_entry(folder, entry, ASSET_DIR_NAME):
+                            assets = True
+                            self._scan_assets_id = self._listed_directory(folder, entry)
+                        else:
+                            children.append((name, self._listed_directory(folder, entry)))
+                    elif entry.is_file(follow_symlinks=False):
+                        names.append(name)
+                if names:
+                    self._canonical_name(folder, names, "index.md")
+            except OSError as exc:
+                yield rel, (), False, exc
+                continue
+            names.sort()
+            yield rel, names, assets, None
+            if children:
+                children.sort(reverse=True)
+                stack.append((rel, children))
+
+    def page_record(self, page_dir, *, diagnostic=False):
+        """Запись одной страницы из шапки `index.md`; `None`, если файл вне зеркала.
+
+        Одна запись, а не всё дерево: потоковому обходу (`diagnose_tree`) незачем
+        держать в памяти записи всех страниц сразу. `load_tree` собирает из них
+        словарь, поэтому форма записи здесь одна, а не две параллельных копии.
+        Повреждённая шапка — запись без id.
 
         Чужой файл вне зеркала и ссылку наружу не читаем: граница — `real_inside`.
         `status: incomplete` остаётся в дереве: журнал и merge её видят, база — нет
         (проверку статуса делают `build_plan`/`kb_trust`/`sync_audit`).
         """
         from aurora_common import file_head, head_scalar, head_trust, real_inside, web_page_blocked
-        tree = {}
-        for rel in self.page_dirs():
-            page_dir = rel
-            full = real_inside(self.out, (page_dir + "/index.md") if page_dir else "index.md")
+        # При диагностике граница — каталог с удерживаемым дескриптором.
+        rel = (page_dir + "/index.md") if page_dir else "index.md"
+        if diagnostic:
+            blocked = False
+            # Общий head_text превращает ошибку чтения в пустую шапку.
+            # Для диагностики сохраняем его окно и хвост, но передаём OSError
+            # вызывающему коду. Дескриптор остаётся у _diagnostic_file.
+            from aurora_common import file_head_text
+            with self._diagnostic_file(rel) as fd, \
+                    open(fd, encoding="utf-8", errors="ignore", closefd=False) as stream:
+                text = stream.read(4000)
+                if text.startswith("---"):
+                    end = text.find("\n---", 3)
+                    if end == -1:
+                        text += stream.read(262144 - 4000)
+                        end = text.find("\n---", 3)
+                    if end != -1 and len(text) - end < 600:
+                        text += stream.read(600)
+                head, state = file_head_text(text)
+        else:
+            full = real_inside(self.out, "./" + rel if os.sep == "/" and rel.startswith("\\") else rel)
             if not full:
-                continue
+                return None
             blocked = web_page_blocked(full)
             head, state = (None, "blocked") if blocked else file_head(full)
             if not blocked and web_page_blocked(full):
                 head, state, blocked = None, "blocked", True
-            head = head or ""
-            pid = head_scalar(head, "id") or ""
-            url = (head_scalar(head, "url") or "").split(" ")[0]
-            rec = {
-                "id": pid,
-                "rel": (page_dir + "/index.md") if page_dir else "index.md",
-                "dir": page_dir,
-                "url": url,
-                "query": (head_scalar(head, "query_sha256") or
-                          head_scalar(head, "requested_query_sha256") or
-                          head_scalar(head, "seed_query_sha256") or ""),
-                "trusted": not blocked and state == "ok" and head_trust(head) is True,
-                "depth": (head_scalar(head, "depth") or ""),
-                "parent": head_scalar(head, "parent_id") or "",
-                "status": ("incomplete" if blocked else head_scalar(head, "status"))
-                or ("complete" if state == "ok" else "incomplete"),
-                "title": head_scalar(head, "title") or "",
-                "seed": (head_scalar(head, "seed") or "").split(" ")[0],
-                "source_kind": head_scalar(head, "source_kind") or "",
-            }
-            tree[pid or f"path:{rec['rel']}"] = rec
+        head = head or ""
+        pid = head_scalar(head, "id") or ""
+        url = (head_scalar(head, "url") or "").split(" ")[0]
+        return {
+            "id": pid,
+            "rel": (page_dir + "/index.md") if page_dir else "index.md",
+            "dir": page_dir,
+            "url": url,
+            "query": (head_scalar(head, "query_sha256") or
+                      head_scalar(head, "requested_query_sha256") or
+                      head_scalar(head, "seed_query_sha256") or ""),
+            "trusted": not blocked and state == "ok" and head_trust(head) is True,
+            "depth": (head_scalar(head, "depth") or ""),
+            "parent": head_scalar(head, "parent_id") or "",
+            "status": ("incomplete" if blocked else head_scalar(head, "status"))
+            or ("complete" if state == "ok" else "incomplete"),
+            "title": head_scalar(head, "title") or "",
+            "seed": (head_scalar(head, "seed") or "").split(" ")[0],
+            "source_kind": head_scalar(head, "source_kind") or "",
+        }
+
+    def load_tree(self) -> dict:
+        """{id: запись страницы} из шапок `index.md`.
+
+        Собирается по одной записи на страницу (`page_record`). Вызывающему, кому
+        нужен обход без словаря всех страниц, дешевле идти по `page_dirs()`.
+        """
+        tree = {}
+        for page_dir in self.page_dirs():
+            rec = self.page_record(page_dir)
+            if rec is None:
+                continue
+            tree[rec["id"] or f"path:{rec['rel']}"] = rec
         self._tree = tree
         return tree
 
     # ------------------------------------------------------------- состояние
+    def row_cells(self, rec) -> list:
+        """Восемь ячеек строки журнала после номера: тот же состав и порядок."""
+        query = (rec.get("query") or "-")[:16]
+        return [str(rec.get("id", "")), str(rec.get("url", "")), query,
+                "yes" if rec.get("trusted") else "no", str(rec.get("depth", "")),
+                str(rec.get("parent") or "-"), str(rec.get("rel", "")),
+                str(rec.get("status", ""))]
+
+    def merge_cells(self) -> list:
+        """Ячейки без номера, в том порядке, что пишет `state_rows`.
+
+        Допуск отчёта (RFC 0020 §4.2) обязан считать ровно те строки, что потом пишутся,
+        поэтому порядок и содержимое задаёт один источник, а не два параллельных.
+        """
+        return [self.row_cells(rec) for rec in
+                sorted(self.rows, key=lambda r: r.get("rel", ""))]
+
     def state_rows(self) -> list:
-        rows = []
-        for rec in sorted(self.rows, key=lambda r: r.get("rel", "")):
-            query = (rec.get("query") or "-")[:16]
-            rows.append(f"| {len(rows) + 1} | {rec.get('id', '')} | {rec.get('url', '')} | {query} | "
-                        f"{'yes' if rec.get('trusted') else 'no'} | {rec.get('depth', '')} | "
-                        f"{rec.get('parent') or '-'} | {rec.get('rel', '')} | {rec.get('status', '')} |")
-        return rows
+        return [self.data_row([str(n), *cells])
+                for n, cells in enumerate(self.merge_cells(), start=1)]
+
+    def data_row(self, cells) -> str:
+        """Строка данных журнала.
+
+        Штатный вид — ячейки через ` | `. Компактный (RFC 0020 §4.2, `--compact-report`)
+        меняет только внешнюю отбивку разделителей: `|`. Состав и порядок ячеек те же,
+        усечения и подстановок нет: отказ вместо усечения решает `ReportBudget`.
+        """
+        if getattr(self, "compact", False):
+            return "|" + "|".join(cells) + "|"
+        return "| " + " | ".join(cells) + " |"
 
     def previous(self) -> dict:
         """{id или путь: строка прошлого журнала} — чтобы слияние не теряло kept/stale."""
@@ -1106,18 +1544,31 @@ class SiteMirror(Mirror):
                          "rel": cells[7], "status": cells[8]}
         return prev
 
-    def state_parts(self):
+    def state_merge(self) -> list:
+        """Слить прогон с прошлым журналом: строки, которые попадут в отчёт.
+
+        Запись, чей файл исчез, в журнале не держим. Порядок и содержимое задаёт
+        `state_rows`; разделение слияния и сериализации нужно допуску отчёта
+        (RFC 0020 §4.2): он считает те же строки, что потом пишутся.
+        """
         merged = self.previous()
         for rec in self.rows:
             key = rec.get("id") or f"path:{rec.get('rel', '')}"
             merged[key] = dict(rec)
-        # запись, чей файл исчез, в журнале не держим
         self.merged = {k: v for k, v in merged.items()
                        if os.path.isfile(os.path.join(self.out, v.get("rel", "")))}
         self.rows = list(self.merged.values())
+        return self.rows
+
+    def state_head(self, count) -> list:
+        """Шапка журнала: тот же текст, что считает допуск отчёта (RFC 0020 §4.2)."""
+        return [f"<!-- {self.banner} -->", f"**Sync Date:** {TODAY}",
+                f"**{self.count_label}:** {count}"]
+
+    def state_parts(self):
+        self.state_merge()
         rows = self.state_rows()
-        head = [f"<!-- {self.banner} -->", f"**Sync Date:** {TODAY}",
-                f"**{self.count_label}:** {len(rows)}"]
+        head = self.state_head(len(rows))
         table = ["", "| " + " | ".join(self.columns) + " |", "|" + "---|" * len(self.columns), *rows]
         return head, table
 
@@ -1353,12 +1804,23 @@ def cited_by_cards(mirror_dir: str, rels) -> set:
 
 # ---------------------------------------------------------- гейт детерминизма
 
-def verify(run, skip=()) -> int:
+def verify(run, skip=(), admit=None) -> int:
     """Выгрузить дважды во временные папки и сверить побайтово. → код возврата.
 
     Смысл гейта: пока markdown писала модель, один и тот же текст выгружался
     по-разному и git показывал правку там, где её нет. Проверяем это машинно.
+
+    `admit(temp_root) -> причина` — допуск по месту до создания temp (RFC 0020 §4.3):
+    корень temp известен заранее (`tempfile.gettempdir()`), поэтому томы и границы
+    сверяются до первой записи, а не после того, как каталог уже создан. Пустая
+    причина или `None` — допуск пройден; иначе temp не создаётся и возвращается 2.
     """
+    temp_root = os.path.abspath(tempfile.gettempdir())
+    if admit is not None:
+        refused = admit(temp_root)
+        if refused:
+            print(f"❌ Допуск по месту не пройден: {refused}")
+            return 2
     with tempfile.TemporaryDirectory() as td:
         one, two = os.path.join(td, "a"), os.path.join(td, "b")
         run(one)

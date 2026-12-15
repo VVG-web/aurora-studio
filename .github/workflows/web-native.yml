@@ -1,0 +1,90 @@
+name: Web native checks
+on:
+  push:
+    branches: [ci/aurora-web-native-0020]
+permissions:
+  contents: read
+concurrency:
+  group: web-native-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, windows-latest]
+        check: [compatibility, diagnostics, plan]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 135
+    env:
+      PYTHONUTF8: '1'
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Install pinned dependencies
+        run: python -m pip install -q -r requirements.txt -c .github/requirements-ci.txt
+      - name: Check reports, cursor, disk admission and absolute limits
+        if: matrix.check == 'compatibility'
+        run: |
+          set -euo pipefail
+          failed=0
+          for test in part_290 part_293 part_294 part_295 part_292; do
+            python -B tests/run_tests.py --only="$test" --no-invariants || failed=1
+          done
+          PYTHONPATH=tests/perf python -B - <<'PY'
+          import json
+          from web_100k import _g20_defects, gate_artifact_safe, oracle_g20
+          measured = oracle_g20()
+          if not gate_artifact_safe(measured)[0]:
+              raise SystemExit('Unexpected report fields')
+          print(json.dumps(measured, allow_nan=False))
+          if errors := _g20_defects(measured):
+              raise SystemExit(', '.join(sorted(set(errors))))
+          PY
+          exit "$failed"
+      - name: Check paths, diagnostics and consumers
+        if: matrix.check == 'diagnostics'
+        run: |
+          set -euo pipefail
+          failed=0
+          for test in part_296 web_diagnose_tree part_95 part_99 web_foreign_and_read_paths; do
+            python -B tests/run_tests.py --only="$test" --no-invariants || failed=1
+          done
+          exit "$failed"
+      - name: Check diagnostic output and memory on disposable synthetic trees
+        if: matrix.check == 'diagnostics'
+        run: |
+          set -euo pipefail
+          python -B tests/perf/diagnose_scale.py . --pages 1000
+          python -B tests/perf/diagnose_scale.py . --pages 100000
+      - name: Measure full-byte plan checks in separate processes
+        if: matrix.check == 'plan'
+        run: |
+          set -euo pipefail
+          python -B tests/run_tests.py --only=part_291 --no-invariants
+          python -B tests/perf/build_plan_timing.py --self-test
+          PYTHONPATH=tests/perf python -B - <<'PY'
+          import json, os, tempfile
+          from pathlib import Path
+          from build_plan_timing import SAFE_FIELDS, measure_case
+          from web_100k import gate_artifact_safe
+          for profile in ('1k', '10k', '100k'):
+              with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as scratch:
+                  case = measure_case(Path(scratch), profile, repeat=3)
+                  result = {'cases': [case]}
+                  if not gate_artifact_safe(result, SAFE_FIELDS)[0]:
+                      raise SystemExit('Unexpected measurement fields')
+                  print(json.dumps(result, allow_nan=False), flush=True)
+                  if not all(case[k] for k in ('volume_compliant', 'content_checked', 'wall_ok', 'rss_ok')):
+                      raise SystemExit(f'Failed plan oracle: {profile}')
+          PY

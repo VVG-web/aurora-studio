@@ -50,6 +50,7 @@ from card_types import run_script, try_write_card
 from sources_core import (ASSET_DIR_RE, SERVICE_RE, cited_by_cards,  # noqa: E402
                           is_promoted_document, nfc)
 
+from aurora_common import file_head_text, head_text
 from aurora_common import (WEB_RECOVERY_REQUIRED, file_hash, project_web_recovery, utc_today,
                            web_page_blocked, web_recovery_path)  # noqa: E402
 TODAY = date.fromisoformat(utc_today())   # дата в UTC, как у всех записей
@@ -373,11 +374,16 @@ ODD_WHY = {"dup": "поле записано дважды", "break": "в зна�
 MIRROR_FIELDS = ("source_kind", "trusted", "page_id", "key")
 
 
-def audit_heads(src: dict, out: list, stats: dict) -> int:
-    """Предупреждение о подозрительных шапках; каждая такая — проблема зеркала."""
-    if not os.path.isdir(src["path"]):
-        return 0
-    bad = odd_head_files(src["path"])
+def audit_heads(src: dict, out: list, stats: dict, bad: list | None = None) -> int:
+    """Предупреждение о подозрительных шапках; каждая такая — проблема зеркала.
+
+    `bad` — находки уже сделанного обхода: web-дерево читается один раз, и аудит не
+    перечитывает шапки второй раз (AC-3). Без `bad` дерево обходится и читается здесь.
+    """
+    if bad is None:
+        if not os.path.isdir(src["path"]):
+            return 0
+        bad = odd_head_files(src["path"])
     if not bad:
         return 0
     out.append(f"- ⚠️ **ШАПКА С ПОВТОРОМ ПОЛЯ ИЛИ ПОДЛОГОМ: {len(bad)}** — доверие такого источника "
@@ -492,15 +498,29 @@ SITE_HEAD_BYTES = 4096          # шапка страницы сайта чит�
 
 
 def _site_text(root: str, rel: str) -> str:
-    """Первые 4 КБ файла зеркала через `real_inside`; ссылка и выход за корень — пусто (AC-18)."""
+    """Текст файла зеркала от начала до конца шапки через `real_inside`;
+    ссылка и выход за корень — пусто (AC-18).
+
+    Одно чтение на файл: из этого же текста разбираются и поля страницы, и шапка на
+    предмет подлога (`file_head_text`), поэтому обход web-дерева читает файл один раз.
+    """
     full = real_inside(root, rel)
     if not full or os.path.islink(full):
         return ""
-    try:
-        with open(full, "rb") as f:
-            return f.read(SITE_HEAD_BYTES).decode("utf-8", "ignore")
-    except OSError:
-        return ""
+    return head_text(full, tail=600)
+def _site_head_codes(head: str, state: str) -> list:
+    """Коды подозрительной шапки по уже прочитанному тексту (AC-3: без второго разбора).
+
+    Правила те же, что у `odd_head_files`: незакрытая шапка без полей зеркала — обычный
+    документ, а не подделка.
+    """
+    if state == "open" and not any(k in MIRROR_FIELDS for k, _v in head_pairs(head)):
+        return []
+    return ([state] if state in ("open", "split", "quote") else []) + head_odd(head)
+def _head_says_incomplete(head: str) -> bool:
+    """`status: incomplete` в уже прочитанной шапке: страница не завершена, шапка не приговор."""
+    return any(k == "status" and v.strip().strip('"').strip("'").lower() == "incomplete"
+               for k, v in head_pairs(head))
 
 
 def _site_fields(root: str, rel: str) -> dict:
@@ -547,12 +567,16 @@ def parse_site_state(root: str, state_name: str):
 
 
 def _site_inventory(root: str, state_name: str):
-    """(страницы, незавершённые папки, файлы) дерева `site`.
+    """(страницы, незавершённые папки, файлы, подозрительные шапки, поля корневых `.md`) дерева `site`.
 
     Страница — `<папка>/index.md` вне `_files/`. `status: incomplete` не читается вовсе:
     такая страница и её вложения не участвуют ни в одной находке.
+
+    Дерево обходится один раз и каждый файл читается один раз (AC-3): тот же прочитанный
+    текст идёт и в поля страницы, и в проверку шапки на подлог. На 100k страниц второй
+    обход со вторым чтением стоил бы удвоения времени аудита.
     """
-    pages, incomplete, files = {}, set(), []
+    pages, incomplete, files, bad, root_fields = {}, set(), [], [], {}
     for dirpath, dirs, names in os.walk(root, followlinks=False):
         dirs[:] = sorted(d for d in dirs if not d.startswith(".")
                          and not os.path.islink(os.path.join(dirpath, d)))
@@ -561,22 +585,32 @@ def _site_inventory(root: str, state_name: str):
             rel = nfc(os.path.relpath(os.path.abspath(full), os.path.abspath(root)).replace("\\", "/"))
             if f.startswith(".") or rel == nfc(state_name) or SERVICE_RE.search(f):
                 continue
-            files.append((rel, os.path.islink(full)))
-    for rel, link in files:
-        if link or "_files/" in rel or not rel.endswith("/" + SITE_PAGE):
-            continue
-        folder = rel[:-len("/" + SITE_PAGE)]
-        if web_page_blocked(os.path.join(root, rel)):
-            incomplete.add(folder)
-            continue
-        fm = _site_fields(root, rel)
-        if (fm.get("status") or "").strip().lower() == "incomplete" or web_page_blocked(os.path.join(root, rel)):
-            incomplete.add(folder)
-            continue
-        pages[rel] = {"rel": rel, "id": (fm.get("id") or "").strip(),
-                      "parent": (fm.get("parent_id") or "").strip(),
-                      "kind": (fm.get("source_kind") or "").strip()}
-    return pages, incomplete, files
+            link = os.path.islink(full)
+            files.append((rel, link))
+            if link or not rel.endswith(".md"):
+                continue
+            is_page = rel.endswith("/" + SITE_PAGE) and "_files/" not in rel
+            if is_page and web_page_blocked(full):
+                incomplete.add(rel[:-len("/" + SITE_PAGE)])
+                continue
+            text = _site_text(root, rel)
+            head, state = file_head_text(text)
+            fm = frontmatter(text) if text.startswith("---") else {}
+            if state != "none" and not _head_says_incomplete(head or ""):
+                codes = _site_head_codes(head or "", state)
+                if codes:
+                    bad.append((rel, codes))
+            if "/" not in rel:
+                root_fields[rel] = fm
+            if not is_page:
+                continue
+            if (fm.get("status") or "").strip().lower() == "incomplete":
+                incomplete.add(rel[:-len("/" + SITE_PAGE)])
+                continue
+            pages[rel] = {"rel": rel, "id": (fm.get("id") or "").strip(),
+                          "parent": (fm.get("parent_id") or "").strip(),
+                          "kind": (fm.get("source_kind") or "").strip()}
+    return pages, incomplete, files, sorted(bad), root_fields
 
 
 def _site_manifest(root: str, owner: str):
@@ -599,7 +633,7 @@ def _site_manifest(root: str, owner: str):
             "assets": {nfc(str(name).replace("\\", "/")) for name in assets}}
 
 
-def _site_foreign(root: str, pages: dict, incomplete: set, files: list) -> tuple:
+def _site_foreign(root: str, pages: dict, incomplete: set, files: list, root_fields: dict) -> tuple:
     """(посторонние файлы, строки старого плоского формата). Вложения — по манифестам.
 
     Корневой `_files` (shared) и поднятые документы сиротами не считаются; файл в `_files`,
@@ -643,7 +677,7 @@ def _site_foreign(root: str, pages: dict, incomplete: set, files: list) -> tuple
         if rel.endswith("/" + SITE_PAGE):
             continue                    # страница (в том числе без id) — дело ORPHAN/COLLISION
         if rel.endswith(".md") and "/" not in rel:
-            fm = _site_fields(root, rel)
+            fm = root_fields.get(rel) or {}
             kind = (fm.get("source_kind") or "").strip().split()[0] if fm.get("source_kind") else ""
             if kind == "web-document":
                 continue                # поднятый документ в корне зеркала
@@ -721,7 +755,7 @@ def audit_site(src: dict, stale_days: int, out: list, stats: dict) -> int:
         return 0
     rows_all, state_date, bad, legacy_rows = parse_site_state(root, state_name)
     rows = [r for r in rows_all if r["status"] != "incomplete"]
-    pages, incomplete, files = _site_inventory(root, state_name)
+    pages, incomplete, files, odd_heads, root_fields = _site_inventory(root, state_name)
     if incomplete and web_recovery_path(root):
         return _audit_recovery(src, out, stats)
     # Журнал сказал `incomplete` — страница и её папка не читаются, даже если шапка на
@@ -734,13 +768,16 @@ def audit_site(src: dict, stale_days: int, out: list, stats: dict) -> int:
             if not (r["path"].endswith("/" + SITE_PAGE)
                     and r["path"][:-len("/" + SITE_PAGE)] in incomplete)]
     out.append(f"## {src['id']} ({root})\n")
-    foreign, legacy_files = _site_foreign(root, pages, incomplete, files)
+    # Шапки на подлог проверены тем же обходом, что собрал страницы: второй проход по
+    # дереву и второе чтение каждой шапки здесь удвоили бы время аудита (AC-3).
+    head_problems = audit_heads(src, out, stats, bad=odd_heads)
+    foreign, legacy_files = _site_foreign(root, pages, incomplete, files, root_fields)
     if legacy_rows or legacy_files:
         out.append(f"- **старый плоский layout**: строк журнала {legacy_rows}, файлов {len(legacy_files)} — "
                    "дерево `site` не читается до `sync:web --migrate-layout`; файлы не тронуты.\n")
         stats[src["id"]] = {"kind": "site", "path": root, "old_flat": True,
                             "pages": len(pages), "files": len(files)}
-        return 1 + bad
+        return 1 + bad + head_problems
     if not rows_all:
         if not files:
             out.append("- зеркало пустое, синк ещё не запускался — проверять нечего\n")
@@ -748,8 +785,8 @@ def audit_site(src: dict, stale_days: int, out: list, stats: dict) -> int:
         out.append(f"- **нет {state_name}** или он не разбирается: страниц на диске {len(pages)}, "
                    "журнал синка неизвестен → аудит невозможен, зафиксируйте состояние синком.\n")
         stats[src["id"]] = {"kind": "site", "path": root, "no_state": True,
-                            "pages": len(pages), "files": len(files)}
-        return 1
+                            "pages": len(pages), "files": len(files), "dup_head": head_problems}
+        return 1 + head_problems
 
     by_path, by_id, collisions = {}, {}, []
     for row in rows:
@@ -827,10 +864,10 @@ def audit_site(src: dict, stale_days: int, out: list, stats: dict) -> int:
                         "orphan": len(orphans), "moved": len(moved), "case": len(recase),
                         "collision": len(collisions), "foreign": len(foreign),
                         "parent": len(parent_problems), "pages": len(pages),
-                        "state_date": state_date, "age_days": age}
+                        "state_date": state_date, "age_days": age, "dup_head": head_problems}
 
     problems = (len(missing) + len(orphans) + len(collisions) + len(moved) + len(recase)
-                + len(foreign) + len(parent_problems) + bad)
+                + len(foreign) + len(parent_problems) + bad + head_problems)
     if age is not None and age > stale_days:
         out.append(f"⚠️ STALE: журнал синка старше {stale_days} дней — "
                    f"запустите `{src['command'] or 'синк'}`.\n")
@@ -1054,7 +1091,9 @@ def main() -> int:
             problems += 1
             continue
         problems += auditor(src, a.stale_days, out, stats)
-        if stats.get(src["id"], {}).get("status") != "recovery-required":
+        if src["kind"] != "site" and stats.get(src["id"], {}).get("status") != "recovery-required":
+            # Дерево `site` уже проверил свои шапки одним обходом (`audit_site`), остальные
+            # зеркала проверяются здесь: у них своего обхода с чтением шапок нет.
             problems += audit_heads(src, out, stats)
 
     if a.json:

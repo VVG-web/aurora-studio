@@ -1,0 +1,801 @@
+"""Проверки движка Aurora, часть 290: допуск отчёта web-зеркала (RFC 0020 §4.2, AC-4).
+
+Здесь порог `100 000` строк и `20 000 000` байт UTF-8 на каждый из двух устанавливаемых
+образов, компактная отбивка разделителей, обратная читаемость обеих форм обоими
+читателями и три отказа: `report-too-large`, `report-read-failed`,
+`report-row-unrepresentable`. Отказ обязан случиться до сети, стадии и записи: прежние
+байты журнала, кэш и курсор не меняются. Остановка `report-budget` — не отказ: журнал
+пишется, но цикл seed не завершён и `--prune` запрещён. Сеть подменяется, как в части 288.
+"""
+from __future__ import annotations
+
+import errno
+import importlib
+import json
+import sys
+from itertools import chain
+from pathlib import Path
+from unittest.mock import patch
+
+from harness import KIT, test
+
+from cases.part_288 import _cfg, _on_replace, _page_links, _run, _w
+
+SEED = "https://site.example/"
+
+
+class _AskedRoutes(dict):
+    """Маршруты, помнящие всё, о чём спрашивали: и `routes[url]`, и `routes.get(url)`.
+
+    `_run` читает маршруты через `.get`, поэтому `dict.__getitem__` здесь недостаточен:
+    попадание адреса в `asked` обязано означать фактическое обращение к сети.
+    """
+
+    def __init__(self, routes, asked: list):
+        super().__init__(routes)
+        self.asked = asked
+
+    def __getitem__(self, key):
+        self.asked.append(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        if key in self:
+            self.asked.append(key)
+        return super().get(key, default)
+
+
+def _snapshot(project: Path) -> dict:
+    return {p.relative_to(project): p.read_bytes()
+            for p in project.rglob("*") if p.is_file()}
+
+
+def _journal(out: Path) -> str:
+    return (out / "update_log.md").read_text(encoding="utf-8")
+
+
+def _data_rows(text: str) -> list:
+    """Строки данных журнала: без рамки таблицы, шапки колонок и разделителя."""
+    return [line for line in text.splitlines()
+            if line.startswith("|") and not line.startswith("|---")
+            and "Local Path" not in line]
+
+
+@test
+def test_web_report_compact_flag_only_normal_apply(tmp: Path):
+    """`--compact-report` только для обычного Apply: с prune, migrate, rollback, `--verify` — RC2."""
+    W = _w()
+    assert W.REPORT_ROWS_MAX == 100_000 and W.REPORT_BYTES_MAX == 20_000_000
+    cfg = _cfg(0, 0)
+    for extra in (["--prune"], ["--verify"], ["--migrate-layout"], ["--rollback"]):
+        rc, _, text = _run(tmp, cfg, {SEED: _page_links()},
+                           argv=("--apply", *extra, "--compact-report"))
+        assert rc == 2 and "--compact-report только для обычного Apply" in text, (extra, text)
+    # Dry-run журнал не пишет: компактная отбивка в нём не имеет действия.
+    rc, _, text = _run(tmp, cfg, {SEED: _page_links()}, argv=("--compact-report",))
+    assert rc == 2 and "--compact-report только для обычного Apply" in text, text
+
+
+@test
+def test_web_report_compact_writes_compact_rows(tmp: Path):
+    """Компактный режим меняет только отбивку: девять ячеек те же, экономия ровно 18 Б/строку."""
+    cfg, routes = _cfg(0, 0), {SEED: _page_links()}
+    rc, plain_out, text = _run(tmp / "plain", cfg, routes)
+    assert rc == 0, text
+    plain = _data_rows(_journal(plain_out))
+    assert plain and all(line.startswith("| ") and line.endswith(" |") for line in plain), plain
+
+    rc, tight_out, text = _run(tmp / "tight", cfg, routes, argv=("--apply", "--compact-report"))
+    assert rc == 0, text
+    tight = _data_rows(_journal(tight_out))
+    assert len(tight) == len(plain)
+    assert all(line.startswith("|") and not line.startswith("| ") for line in tight), tight
+    for wide, thin in zip(plain, tight):
+        assert [c.strip() for c in wide.strip("|").split("|")] == \
+               [c for c in thin.strip("|").split("|")], (wide, thin)
+        assert len(wide) - len(thin) == 18, (wide, thin)      # AC-4: padding 18 → 0 на строку
+
+
+@test
+def test_web_report_both_forms_roundtrip_both_readers(tmp: Path):
+    """`report_row_roundtrips`: оба читателя возвращают прежние значения в обеих формах."""
+    audit = importlib.import_module("sync_audit")
+    W = _w()
+    cfg = _cfg(1, 2)
+    routes = {SEED: _page_links("/a", "/b"), SEED + "a": _page_links(),
+              SEED + "b": _page_links()}
+    projections = []
+    for name, argv in (("plain", ("--apply",)), ("tight", ("--apply", "--compact-report"))):
+        rc, out, text = _run(tmp / name, cfg, routes, argv=argv)
+        assert rc == 0, (argv, text)
+        mirror = W.SiteMirror(str(out))
+        previous = mirror.previous()
+        assert len(previous) == 3, (argv, previous)
+        for cells in mirror.state_cells():
+            assert len(cells) == 9, cells                    # `Mirror.state_cells` — 9 ячеек
+        rows, date, bad, legacy = audit.parse_site_state(str(out), "update_log.md")
+        assert not bad and not legacy and date, (rows, date, bad, legacy)
+        assert all(r["status"] in ("new", "updated", "unchanged", "kept", "stale", "complete")
+                   for r in rows), rows
+        projections.append(sorted((r["id"], r["url"], r["path"]) for r in rows))
+    assert projections[0] == projections[1], "компактная форма изменила разбор аудитом"
+
+
+@test
+def test_web_report_thresholds_are_inclusive_by_one(tmp: Path):
+    """Ровно `100 000` строк и ровно `20 000 000` Б помещаются, каждый случай на единицу больше — отказ.
+
+    AC-4 требует проверить границы независимо: включительно и на единицу больше, по числу
+    строк и по байтам отдельно. Порог включительный: `>` , а не `>=`.
+    """
+    W = _w()
+    assert W.REPORT_ROWS_MAX == 100_000 and W.REPORT_BYTES_MAX == 20_000_000
+
+    def rec(n):
+        return {"id": str(n), "url": "u", "query": "-", "trusted": False, "depth": 0,
+                "parent": "-", "rel": f"p{n}", "status": "new"}
+
+    budget = W.ReportBudget(W.SiteMirror(str(tmp / "нет")))
+    for n in range(W.REPORT_ROWS_MAX):
+        assert budget.add(rec(n)) == "", n
+    assert budget.check() == "", "100 000 строк обязаны поместиться"
+    assert budget.add(rec(W.REPORT_ROWS_MAX)) == "report-too-large", "100 001 строка пропущена"
+
+    # Байтовая граница считается отдельно от строк: ровно порог включительно, на байт
+    # больше — отказ. Наполнитель одна строка, поэтому `exact` ей и равен.
+    assert W.ReportBudget.line_bytes("x" * (W.REPORT_BYTES_MAX - 1)) == W.REPORT_BYTES_MAX
+    fits = W.ReportBudget(W.SiteMirror(str(tmp / "нет")))
+    assert fits.final_check(head=[], extra=[], table=[], skip_bytes=0,
+                            tails=[["x" * (W.REPORT_BYTES_MAX - 1)]]) == "", fits.exact
+    assert fits.exact == W.REPORT_BYTES_MAX, fits.exact
+    over = W.ReportBudget(W.SiteMirror(str(tmp / "нет")))
+    assert over.final_check(head=[], extra=[], table=[], skip_bytes=0,
+                            tails=[["x" * W.REPORT_BYTES_MAX]]) == "report-too-large"
+    assert over.exact == W.REPORT_BYTES_MAX + 1, over.exact
+
+
+@test
+def test_web_report_final_check_equals_written_bytes(tmp: Path):
+    """Точная сверка обязана сойтись с фактом: байты каждого записанного журнала равны посчитанным.
+
+    Допуск обязан считать ровно то, что пишется. Если `final_check` разойдётся с
+    итоговой сериализацией, отказ или пропуск будут вынесены по чужим байтам.
+    Успешный Apply устанавливает отчёт дважды (ADR-070 п. 11), поэтому сверок ровно
+    две, и каждая обязана сойтись с байтами того образа, который она допустила.
+    """
+    W = _w()
+    cfg, routes = _cfg(1, 2), {SEED: _page_links("/a", "/b"), SEED + "a": _page_links(),
+                               SEED + "b": _page_links()}
+    seen: list = []
+    placed: list = []
+    real = W.ReportBudget.final_check
+
+    def spy(self, *, head, extra, table, skip_bytes, tails):
+        reason = real(self, head=head, extra=extra, table=table,
+                      skip_bytes=skip_bytes, tails=tails)
+        # Байты фактического образа по расчёту допуска: та же свёрка, что у записи.
+        actual = (sum(self.line_bytes(line) for line in chain(head, extra, table, tails[0]))
+                  + int(skip_bytes))
+        seen.append((reason, self.exact, actual))
+        return reason
+
+    def replace(actual, src, dst):
+        if Path(dst).name == "update_log.md":
+            placed.append(Path(src).read_bytes())
+        return actual(src, dst)
+
+    with patch.object(W.ReportBudget, "final_check", spy), _on_replace(replace):
+        rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 0, (rc, text)
+    assert len(seen) == len(placed) == 2, (rc, text, seen, len(placed))
+    for reason, worst, actual in seen:
+        assert reason == "" and actual > 0, (reason, actual)
+        # Худший устанавливаемый образ не меньше фактического: допуск считает оба.
+        assert worst >= actual, (worst, actual)
+    # Каждый допуск сверялся с байтами именно того образа, что был установлен.
+    assert [len(b) for b in placed] == [s[2] for s in seen], (placed, seen)
+    assert len(placed[-1]) == (out / "update_log.md").stat().st_size
+
+
+@test
+def test_web_report_initial_too_large_refuses_before_mutation(tmp: Path):
+    """Начальный образ выше порога: `report-too-large` / RC2 до сети, журнал, кэш и курсор целы."""
+    W = _w()
+    cfg, routes = _cfg(0, 0), {SEED: _page_links()}
+    rc, _, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    project = tmp / "p"
+    before = _snapshot(project)
+
+    seen: list = []
+    with patch.object(W, "REPORT_BYTES_MAX", 200):
+        rc, _, text = _run(tmp, cfg, _AskedRoutes(routes, seen))
+    assert rc == 2 and "report-too-large" in text, text
+    assert not seen, f"отказ допуска тронул сеть: {seen}"
+    assert before == _snapshot(project), "отказ допуска изменил журнал, кэш или курсор"
+
+
+@test
+def test_web_report_read_failed_refuses_before_network(tmp: Path):
+    """Непроверяемое чтение прежнего журнала: `report-read-failed` / RC2, а не нулевая оценка."""
+    W = _w()
+    cfg, routes = _cfg(0, 0), {SEED: _page_links()}
+    rc, _, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    project = tmp / "p"
+    before = _snapshot(project)
+
+    seen: list = []
+    with patch.object(W.SiteMirror, "previous", side_effect=OSError("не прочитан")):
+        rc, _, text = _run(tmp, cfg, _AskedRoutes(routes, seen))
+    assert rc == 2 and "report-read-failed" in text, text
+    assert not seen, f"отказ допуска тронул сеть: {seen}"
+    assert before == _snapshot(project), "отказ допуска изменил журнал, кэш или курсор"
+
+
+@test
+def test_web_report_row_unrepresentable_refuses_before_publication(tmp: Path):
+    """Компактный образ с буквальным U+007C непредставим: `report-row-unrepresentable` / RC2.
+
+    Отказ берётся из резерва единицы работы: адрес известен до сети и до стадии, поэтому
+    недопущенная страница не скачивается и не публикуется, а `%7C` остаётся представимым.
+
+    Граница режима задана RFC 0020 §4.2 и ADR-073 п. 3: непредставимой строка признаётся
+    для компактного режима, а «поведение обычного режима не переписывается». Отказ в
+    обычном Apply был бы новым ограничением сверх утверждённого контракта: зеркало с
+    таким адресом синхронизировалось и раньше. Поэтому обычный прогон обязан пройти.
+    """
+    cfg = _cfg(1, 2)
+    seen: list = []
+    routes = _AskedRoutes({SEED: _page_links("/a|b"), SEED + "a|b": _page_links()}, seen)
+    rc, out, text = _run(tmp / "compact", cfg, routes, argv=("--apply", "--compact-report"))
+    assert rc == 2 and "report-row-unrepresentable" in text, text
+    assert SEED + "a|b" not in seen, f"недопущенная страница ушла в сеть: {seen}"
+    assert not (out / "update_log.md").exists(), "журнал записан вопреки отказу"
+
+    # Обычный режим: то же зеркало выгружается, отдельного отказа нет (RFC §4.2).
+    seen_plain: list = []
+    plain = _AskedRoutes({SEED: _page_links("/a|b"), SEED + "a|b": _page_links()}, seen_plain)
+    rc, out, text = _run(tmp / "plain", cfg, plain, argv=("--apply",))
+    assert rc == 0, text
+    assert "report-row-unrepresentable" not in text, text
+    assert len(_data_rows(_journal(out))) == 2, _journal(out)
+
+    # Контроль представимости: `%7C` в URL сохраняет прежнее значение.
+    rc, out, text = _run(tmp / "pct", cfg, {SEED: _page_links("/a%7Cb"),
+                                            SEED + "a%7Cb": _page_links()})
+    assert rc == 0 and "report-row-unrepresentable" not in text, text
+    assert len(_data_rows(_journal(out))) == 2, _journal(out)
+    assert "%7C" in _journal(out), "адрес с `%7C` обязан остаться в журнале как есть"
+
+
+@test
+def test_web_report_budget_stops_run_and_forbids_prune(tmp: Path):
+    """Перерасход резерва: `report-budget` первой причиной, журнал пишется, `--prune` запрещён."""
+    W = _w()
+    cfg = _cfg(1, 2)
+    routes = {SEED: _page_links("/a", "/b"), SEED + "a": _page_links(),
+              SEED + "b": _page_links()}
+    rc, out, text = _run(tmp / "wide", cfg, routes, argv=("--apply", "--prune"))
+    assert "цикл seed завершён" in text, text
+
+    # Резерв одной единицы заведомо больше порога: новая работа не допускается, а
+    # фактический итог (пустой журнал) в порог помещается — остановка не является отказом.
+    with patch.object(W, "REPORT_BYTES_MAX", W.REPORT_SKIP_MAX):
+        rc, out, text = _run(tmp / "narrow", cfg, routes, argv=("--apply", "--prune"))
+    # §6: настроенный Stop даёт RC0 только после подтверждённого завершения либо
+    # восстановления с уборкой без отдельного сбоя. Здесь журнал установлен, staging убран,
+    # отдельного сбоя нет, поэтому RC0 и есть смысл результата для панели и `kit:doctor`;
+    # RC2 был бы отказом и отменил бы установленный комплект.
+    assert rc == 0, (rc, text)
+    assert "Stop: report-budget" in text, text
+    assert "--prune не выполняется" in text, text
+    assert "report-too-large" not in text, text
+    assert "цикл seed завершён" not in text, text
+    assert (out / "update_log.md").is_file(), "остановка не отказ: журнал обязан остаться"
+
+
+@test
+def test_web_report_reserve_is_delta_of_existing_row(tmp: Path):
+    """Резерв уже принятой страницы — дельта её ID, а не соседняя строка.
+
+    Повтор допускаемого G-20 резервировал адрес, чья строка уже в допуске. Резерв
+    был заведён по собственному ключу `reserve:<URL>`, не совпадающему с идентичностью
+    принятой строки, поэтому строка не замещалась, а добавлялась: 100 001 строка при
+    полном принятом исходнике и `report-too-large` до первой страницы. Проверка требует,
+    чтобы повторный резерв не увеличивал число строк, а `release` не снимал принятую.
+    """
+    W = _w()
+    mirror = W.SiteMirror(str(tmp / "нет"))
+    url = "https://site.example/p000"
+    rec = {"id": W.page_id(url), "url": url, "query": "-", "trusted": False,
+           "depth": 1, "parent": "-", "rel": "p000/index.md", "status": "new"}
+    budget = W.ReportBudget(mirror)
+
+    # Ключ резерва обязан совпадать с идентичностью строки: иначе дельти не выходит.
+    assert budget.reserve_key(url) == budget.row_key(rec), \
+        "резерв заведён не по идентичности строки журнала"
+
+    assert budget.add(rec) == "", budget.report()
+    rows_after_add = len(budget.rows)
+    assert budget.reserve(url=url) == "", budget.report()
+    assert len(budget.rows) == rows_after_add, \
+        f"резерв добавил строку сверх принятой: {len(budget.rows)} против {rows_after_add}"
+
+    # Принятая строка не должна исчезнуть при закрытии резерва: она вошла в журнал.
+    budget.release(url)
+    assert len(budget.rows) == rows_after_add, \
+        "release снял принятую строку журнала"
+    assert budget.row_key(rec) in budget.rows, "принятая строка потеряна"
+
+    # Незакрытый резерв (страница не дошла до `add`) снимается и `release`, и `clear`.
+    other = "https://site.example/p001"
+    assert budget.reserve(url=other) == ""
+    assert len(budget.rows) == rows_after_add + 1
+    budget.clear_reserves()
+    assert len(budget.rows) == rows_after_add, "clear_reserves не снял незакрытый резерв"
+    assert budget.row_key(rec) in budget.rows
+
+
+@test
+def test_web_report_row_reserve_covers_first_and_last_page_rows(tmp: Path):
+    """Резерв строки не зависит от позиции: покрывает и первую, и последнюю страницу.
+
+    AC-4 требует проверить «отдельно строки первой/последней страницы». Номер строки пишется
+    порядковым счётчиком (`state_rows`: `enumerate(..., 1)`), поэтому на первой странице он
+    `1` (один разряд), а на последней при `REPORT_ROWS_MAX` — `100 000` (шесть разрядов):
+    та же строка стоит разных байтов в зависимости от того, какой она по счёту. Допуск обязан
+    резервировать самый широкий номер, иначе расчёт расходится с фактом ровно на поздних
+    страницах — там, где отчёт ближе всего к порогу. `row_bytes` резервирует `9 * digits`, и
+    проверка закрепляет это равенство для обоих устанавливаемых образов.
+    """
+    W = _w()
+    mirror = W.SiteMirror(str(tmp / "нет"))
+    rec = {"id": "7", "url": "https://site.example/x", "query": "-", "trusted": False,
+           "depth": 0, "parent": "-", "rel": "p7", "status": "new"}
+    assert W.REPORT_DIGITS == len(str(W.REPORT_ROWS_MAX)), "резерв обязан брать ширину предельного номера"
+    for compact in (False, True):
+        mirror.compact = compact
+        budget = W.ReportBudget(mirror, compact=compact)
+        cells = mirror.row_cells(rec)
+        reserved = budget.row_bytes(cells)
+        first = budget.line_bytes(mirror.data_row(["1", *cells]))
+        last = budget.line_bytes(mirror.data_row([str(W.REPORT_ROWS_MAX), *cells]))
+        label = "компактная" if compact else "обычная"
+        assert last == reserved, f"{label}: резерв {reserved} Б не покрывает последнюю строку {last} Б"
+        assert first < reserved, f"{label}: первая строка {first} Б обязана быть уже резерва {reserved} Б"
+        # Между крайними ширинами резерв тоже покрывает строку: разрядов не больше предельных.
+        for n in (9, 10, 999, 1000, 99_999):
+            mid = budget.line_bytes(mirror.data_row([str(n), *cells]))
+            assert mid <= reserved, f"{label}: номер {n} даёт {mid} Б против резерва {reserved} Б"
+
+
+# --------------------------------------------------------------------------- B03
+# Порядок публикации отчёта и состояния (ADR-070 п. 11, ADR-073 п. 2, 3 и 10).
+# Итоговые байты финального журнала не отличают правильный порядок от единственной
+# замены над неподтверждённым курсором, поэтому здесь трассируются сами мутации.
+
+def _state_paths(project: Path) -> dict:
+    """Локальное состояние Apply: кэш страниц, seeds и курсор продолжения.
+
+    Пути берутся из движка, а не переписываются литералами: переезд файла обязан
+    уронить проверку, а не оставить её смотреть в несуществующий путь.
+    """
+    W = _w()
+    return {"cache": project / W.PAGE_CACHE, "seeds": project / W.SEEDS_CACHE,
+            "cursor": project / W.STATE_DIR / "web_cursor.json"}
+
+
+def _state_bytes(project: Path) -> dict:
+    return {key: (path.read_bytes() if path.exists() else None)
+            for key, path in _state_paths(project).items()}
+
+
+def _trace_mutations() -> tuple:
+    """Мутации в фактическом порядке: `(имя файла, байты)`; байты — только у журнала."""
+    events: list = []
+
+    def hook(actual, src, dst):
+        name = Path(dst).name
+        events.append((name, Path(src).read_bytes() if name == "update_log.md" else None))
+        return actual(src, dst)
+
+    return events, _on_replace(hook)
+
+
+def _journals(events: list) -> list:
+    return [data.decode("utf-8") for name, data in events if name == "update_log.md"]
+
+
+def _tail(text: str) -> list:
+    return [line for line in text.splitlines() if line.startswith("**")]
+
+
+# Незавершённый цикл seed: `Stop: source-pages` и ненулевой `Next`. Один seed с
+# `max_pages: 1` не добирает второй адрес списка, поэтому продолжение обязано быть.
+_PARTIAL_CFG = ("web:\n  schema: 2\n  pages:\n"
+                "    - url: https://site.example/\n      trusted: true\n      depth: 1\n"
+                "      width: 3\n      max_pages: 1\n"
+                "    - url: https://site.example/a\n      trusted: true\n      depth: 0\n"
+                "      width: 0\n      max_pages: 1\n")
+_PARTIAL_ROUTES = {"https://site.example/": _page_links("/a", "/self"),
+                   "https://site.example/self": _page_links("/", "/self"),
+                   "https://site.example/a": _page_links("/b", "/"),
+                   "https://site.example/b": _page_links("/a", "/")}
+
+
+@test
+def test_web_apply_publishes_interim_then_state_then_final_report(tmp: Path):
+    """Успешный Apply: ровно две замены, состояние между ними, `Next` после подтверждения."""
+    events, tracer = _trace_mutations()
+    with tracer:
+        rc, out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc in (0, 1), text
+    names = [name for name, _ in events]
+    journals = _journals(events)
+    assert len(journals) == 2, f"успех обязан дать ровно две замены: {names}"
+    interim, final = journals
+    assert "**Continuation:**" in interim and "**Next:**" not in interim, _tail(interim)
+    assert "**Next:**" in final and "**Continuation:**" not in final, _tail(final)
+    first, last = names.index("update_log.md"), len(names) - 1 - names[::-1].index("update_log.md")
+    between = set(names[first + 1:last])
+    # Имена берутся из движка: часть тестов part_288 переопределяет пути состояния,
+    # поэтому литерал «web_seeds.json» проверял бы совпадение строк, а не порядок записей.
+    paths = _state_paths(tmp / "p")
+    expected = {Path(path).name for path in paths.values()}
+    assert expected <= between, names
+    assert len(names) - 1 - names[::-1].index(Path(paths["cursor"]).name) == last - 1, names
+    cursor = json.loads(paths["cursor"].read_text(encoding="utf-8"))
+    # Ровно подтверждённый целый курсор: успешный Apply обязан записать именно его,
+    # иначе `Next` обещал бы продолжение с позиции, которой нет в состоянии.
+    assert isinstance(cursor["next_seed"], int) and not isinstance(cursor["next_seed"], bool)
+    assert cursor["next_seed"] >= 1, cursor
+    assert "interrupted" not in cursor, cursor
+    # ADR-070 п. 11: позиция повтора называется только после подтверждения курсора.
+    assert "курсор сохранён" in text, _tail(final)
+    assert f"**Next:** https://site.example/a" in final, _tail(final)
+    assert final == (out / "update_log.md").read_text(encoding="utf-8")
+    # Первый Stop сообщается один раз и не подменяется: счётчики и Stop совпадают.
+    assert [line for line in _tail(interim) if line.startswith("**Stop:**")] == \
+        [line for line in _tail(final) if line.startswith("**Stop:**")], (_tail(interim), _tail(final))
+
+
+@test
+def test_web_apply_refusal_by_rows_and_bytes_keeps_journal_and_state(tmp: Path):
+    """Отказ по числу строк и по байтам: до мутаций, прежние журнал, кэш и курсор целы, RC2.
+
+    ADR-073 п. 2: решение об отказе выносит точная сверка до записи. Границы проверяются
+    независимо: по числу строк и по байтам. Байтовый порог берётся от фактического
+    прежнего образа плюс один байт, чтобы начальный образ проходил, а новый — нет.
+    """
+    W = _w()
+    cfg, routes = _cfg(1, 2), {SEED: _page_links("/a", "/b"), SEED + "a": _page_links(),
+                               SEED + "b": _page_links()}
+    rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    project = tmp / "p"
+    journal_before = (out / "update_log.md").read_bytes()
+    state_before = _state_bytes(project)
+    cases = (("REPORT_ROWS_MAX", 2), ("REPORT_BYTES_MAX", len(journal_before) + 1))
+    for attr, limit in cases:
+        events, tracer = _trace_mutations()
+        with patch.object(W, attr, limit), tracer:
+            rc, _out, text = _run(tmp, cfg, routes)
+        assert rc == 2, (attr, limit, text)
+        assert "report-too-large" in text, (attr, limit, text)
+        assert not _journals(events), (attr, [e[0] for e in events])
+        assert (out / "update_log.md").read_bytes() == journal_before, attr
+        assert _state_bytes(project) == state_before, attr
+
+
+@test
+def test_web_apply_cache_refusal_leaves_interim_without_next(tmp: Path):
+    """Отказ итогового кэша: промежуточный образ без `Next`, курсор не записан, RC2.
+
+    ADR-070 п. 11: при отказе итогового кэша запись курсора не вызывается, его прежние
+    байты сохраняются, финальная замена не запускается. Сбой не обязан выглядеть
+    завершённой синхронизацией.
+    """
+    W = _w()
+    cfg, routes = _cfg(1, 2), {SEED: _page_links("/a", "/b"), SEED + "a": _page_links(),
+                               SEED + "b": _page_links()}
+    rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    project = tmp / "p"
+    state_before = _state_bytes(project)
+    events, tracer = _trace_mutations()
+    with patch.object(W, "save_cache", side_effect=OSError(errno.ENOSPC, "injected")), tracer:
+        rc, _out, text = _run(tmp, cfg, routes)
+    assert rc == 2, text
+    journals = _journals(events)
+    assert len(journals) == 1, [e[0] for e in events]
+    assert "**Continuation:**" in journals[0] and "**Next:**" not in journals[0], _tail(journals[0])
+    assert "курсор не записан" in text, text
+    state_after = _state_bytes(project)
+    assert state_after["cursor"] == state_before["cursor"], "отказ кэша сдвинул курсор"
+    assert state_after["cache"] == state_before["cache"], "отказ кэша изменил кэш"
+
+
+@test
+def test_web_apply_cursor_unconfirmed_leaves_interim_without_next(tmp: Path):
+    """Неподтверждённый курсор: финальная замена не запускается, `Next` не появляется, RC2.
+
+    ADR-070 п. 11: поглощённая ошибка и значение по умолчанию при чтении фиксацию не
+    подтверждают. Вне карантина `save_cursor` возвращается `False`, а не бросает, поэтому
+    проверка строится на неотрицательном чтении, а не на исключении. Курсор удаляется
+    заранее: иначе прежняя запись индекса 0 совпала бы с ожидаемой и подтвердила бы
+    несуществующую фиксацию. Прогон взят с настроенным Stop и ненулевым продолжением:
+    именно он раньше всех печатал «курсор сохранён» до всякого подтверждения.
+    """
+    W = _w()
+    rc, out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc in (0, 1), text
+    cursor_path = _state_paths(tmp / "p")["cursor"]
+    assert cursor_path.is_file(), "штатный прогон обязан оставить курсор"
+    cursor_path.unlink()
+    events, tracer = _trace_mutations()
+    with patch.object(W, "save_cursor", return_value=False), tracer:
+        rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc == 2, text
+    journals = _journals(events)
+    assert len(journals) == 1, [e[0] for e in events]
+    assert "**Continuation:**" in journals[0] and "**Next:**" not in journals[0], _tail(journals[0])
+    assert "курсор не подтверждён" in text, text
+    # ADR-070 п. 11: первая причина Stop сообщается один раз и не подменяется сбоем
+    # подтверждения курсора. ADR-073 п. 3 задаёт то же для `report-budget`.
+    assert "Stop: source-pages" in text and "Stop: cursor-unconfirmed" not in text, text
+    assert "курсор сохранён" not in text, \
+        f"неподтверждённый курсор назван сохранённым:\n{text}"
+    assert not cursor_path.exists(), "курсор заявлен подтверждённым без записи"
+
+
+@test
+def test_web_apply_cursor_write_failed_with_matching_stale_index(tmp: Path):
+    """Провал записи при совпадении старого индекса: Next запрещён, первый Stop цел, RC2.
+
+    ADR-070 п. 11: для `Next` обязательны и успех записи, и строгое подтверждение.
+    Провал `save_cursor` (`False`) не подтверждает фиксацию никогда, даже когда файл
+    остался нетронутым и его индекс совпал бы с ожидаемым: молчаливая замена не
+    двигает курсор, и `Next` вёл бы продолжение от неподтверждённой позиции. Фикстура
+    реальная: штатный прогон оставляет курсор на цели, затем запись подменяется так,
+    чтобы она падала, не трогая файл.
+    """
+    W = _w()
+    rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc in (0, 1), text
+    project = tmp / "p"
+    cursor_path = _state_paths(project)["cursor"]
+    expected = json.loads(cursor_path.read_text(encoding="utf-8"))["next_seed"]
+    journal_before = (_out / "update_log.md").read_bytes()
+    state_before = _state_bytes(project)
+    events, tracer = _trace_mutations()
+    with patch.object(W, "save_cursor", return_value=False), tracer:
+        rc, out2, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc == 2, text
+    journals = _journals(events)
+    assert len(journals) == 1, [e[0] for e in events]
+    assert "**Continuation:**" in journals[0] and "**Next:**" not in journals[0], _tail(journals[0])
+    # Установлен промежуточный образ без `Next`; прежний полный образ перезаписан.
+    assert (out2 / "update_log.md").read_text(encoding="utf-8") == journals[0]
+    assert journal_before != journals[0].encode("utf-8")
+    # Первый Stop сообщается один раз и не подменяется отказом подтверждения.
+    assert "Stop: source-pages" in text and "Stop: cursor-unconfirmed" not in text, text
+    assert "курсор не подтверждён" in text, text
+    assert "курсор сохранён" not in text, text
+    # Курсорные байты целы: совпадение индекса ничего не подтверждает. Кэш и seeds
+    # фиксируются до курсора штатным порядком ADR-070 п. 11 и не обязаны быть
+    # побайтово прежними: повторный обход записывает те же страницы.
+    assert _state_bytes(project)["cursor"] == state_before["cursor"], \
+        "провальная запись изменила байты курсора"
+    assert json.loads(cursor_path.read_text(encoding="utf-8"))["next_seed"] == expected
+
+
+@test
+def test_web_apply_cursor_oserror_with_matching_stale_index(tmp: Path):
+    """`OSError` записи при совпадении старого индекса: тот же отказ, первый Stop цел, RC2.
+
+    Тот же контракт, что и для `False`, но на исключении: провал записи не подтверждён
+    даже тогда, когда файл нетронут и подтверждённое чтение совпало бы по индексу.
+    """
+    W = _w()
+    rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc in (0, 1), text
+    project = tmp / "p"
+    cursor_path = _state_paths(project)["cursor"]
+    expected = json.loads(cursor_path.read_text(encoding="utf-8"))["next_seed"]
+    state_before = _state_bytes(project)
+    events, tracer = _trace_mutations()
+    with patch.object(W, "save_cursor", side_effect=OSError(errno.EIO, "injected")), tracer:
+        rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc == 2, text
+    journals = _journals(events)
+    assert len(journals) == 1, [e[0] for e in events]
+    assert "**Continuation:**" in journals[0] and "**Next:**" not in journals[0], _tail(journals[0])
+    assert "Stop: source-pages" in text and "Stop: cursor-unconfirmed" not in text, text
+    assert "курсор не подтверждён" in text, text
+    assert "курсор сохранён" not in text, text
+    assert _state_bytes(project)["cursor"] == state_before["cursor"], \
+        "исключение записи изменило байты курсора"
+    assert json.loads(cursor_path.read_text(encoding="utf-8"))["next_seed"] == expected
+
+
+@test
+def test_web_apply_cursor_corrupt_read_refuses_next(tmp: Path):
+    """Повреждённое чтение подтверждения: нецелое значение Next не подтверждает, RC2.
+
+    ADR-070 п. 11: `Next` обещает продолжение от перечитанного целого числа. Строка,
+    float, `bool` и метка `interrupted` подтверждением не являются. Фикстура реальная:
+    запись курсора проходит как штатная (возвращает успех), но файл остаётся
+    повреждённым, поэтому подтверждение обязано отказать, даже когда запись
+    прошла успешно.
+    """
+    W = _w()
+    rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc in (0, 1), text
+    project = tmp / "p"
+    cursor_path = _state_paths(project)["cursor"]
+    cursor_path.unlink()
+    events, tracer = _trace_mutations()
+    with tracer:
+        rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc in (0, 1), text
+    # Штатный прогон подтвердил курсор записанным целым; теперь подменяем файл
+    # непредставимыми для подтверждения значениями и оставляем его повреждённым
+    # через штатную запись (no-op), чтобы до подтверждённого чтения дошёл именно
+    # повреждённый образ.
+    expected = json.loads(cursor_path.read_text(encoding="utf-8"))["next_seed"]
+    good = cursor_path.read_bytes()
+    cases = (json.dumps({"next_seed": str(expected)}),
+             json.dumps({"next_seed": float(expected)}),
+             json.dumps({"next_seed": True}),
+             json.dumps({"next_seed": expected, "interrupted": True}))
+    for data in cases:
+        cursor_path.write_text(data, encoding="utf-8")
+        events, tracer = _trace_mutations()
+        with patch.object(W, "save_cursor", return_value=True), tracer:
+            rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+        assert rc == 2, (data, text)
+        journals = _journals(events)
+        assert len(journals) == 1, (data, [e[0] for e in events])
+        assert "**Continuation:**" in journals[0] and "**Next:**" not in journals[0], \
+            (data, _tail(journals[0]))
+        assert "курсор не подтверждён" in text, (data, text)
+        assert "курсор сохранён" not in text, (data, text)
+        # Первый Stop сохраняется: подтверждение курсора его не подменяет.
+        assert "Stop: source-pages" in text and "Stop: cursor-unconfirmed" not in text, \
+            (data, text)
+        assert cursor_path.read_text(encoding="utf-8") == data, \
+            f"подтверждение повреждённого чтения изменило курсор: {data}"
+        cursor_path.write_bytes(good)
+
+
+def _assert_non_object_cursor_refuses_next(tmp: Path, payload: str):
+    W = _w()
+    cursor_path = _state_paths(tmp / "p")["cursor"]
+    confirm = W._cursor_confirmed
+
+    def replace_before_confirmation(idx):
+        saved = json.loads(cursor_path.read_text(encoding="utf-8"))
+        assert type(saved["next_seed"]) is int and saved["next_seed"] == idx
+        assert saved.get("interrupted") is not True
+        cursor_path.write_text(payload, encoding="utf-8")
+        return confirm(idx)
+
+    events, tracer = _trace_mutations()
+    with patch.object(W, "_cursor_confirmed", side_effect=replace_before_confirmation), tracer:
+        rc, out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+
+    assert rc == 2, text
+    assert cursor_path.read_text(encoding="utf-8") == payload
+    journals = _journals(events)
+    assert len(journals) == 1, [e[0] for e in events]
+    assert (out / "update_log.md").read_text(encoding="utf-8") == journals[0]
+    assert "**Continuation:**" in journals[0] and "**Next:**" not in journals[0]
+    assert [line.split("Stop: ", 1)[1] for line in text.splitlines() if "Stop: " in line] == [
+        "source-pages"
+    ], text
+    assert "курсор не подтверждён" in text and "курсор сохранён" not in text, text
+    assert "Traceback" not in text, text
+
+
+@test
+def test_web_apply_cursor_confirmation_rejects_array(tmp: Path):
+    _assert_non_object_cursor_refuses_next(tmp, "[]")
+
+
+@test
+def test_web_apply_cursor_confirmation_rejects_null(tmp: Path):
+    _assert_non_object_cursor_refuses_next(tmp, "null")
+
+
+@test
+def test_web_apply_final_report_refusal_keeps_interim_and_cursor(tmp: Path):
+    """Отказ финального отчёта: промежуточный образ цел, подтверждённый курсор не откатывается, RC2.
+
+    ADR-070 п. 11: отказ финального отчёта после подтверждения курсора оставляет
+    промежуточный образ побайтово прежним; курсор и зафиксированный комплект не
+    откатываются.
+    """
+    W = _w()
+    rc, out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc in (0, 1), text
+    project = tmp / "p"
+    state_before = _state_bytes(project)
+    seen: list = []
+
+    def hook(actual, src, dst):
+        if Path(dst).name == "update_log.md":
+            seen.append(Path(src).read_bytes())
+            if len(seen) == 2:
+                raise W._DiskLimit()
+        return actual(src, dst)
+
+    with _on_replace(hook):
+        rc, _out, text = _run(tmp, _PARTIAL_CFG, _PARTIAL_ROUTES)
+    assert rc == 2, text
+    assert len(seen) == 2, "финальная замена не была попытана"
+    interim = (out / "update_log.md").read_bytes()
+    assert interim == seen[0], "отказ финального отчёта изменил установленный образ"
+    assert "**Continuation:**" in interim.decode("utf-8")
+    assert "**Next:**" not in interim.decode("utf-8"), _tail(interim.decode("utf-8"))
+    assert _state_bytes(project)["cursor"] == state_before["cursor"], \
+        "подтверждённый курсор откатан при отказе финального отчёта"
+    assert "не откатывается" in text, text
+
+
+@test
+def test_web_apply_report_budget_leaves_interim_without_next(tmp: Path):
+    """`report-budget`: одна замена, `Continuation` без `Next`, состояние зафиксировано, RC0.
+
+    ADR-073 п. 3: при `report-budget` продолжение не подтверждается, `Next` не
+    ставится — остаётся метка неподтверждённого продолжения. Финальной замены нет
+    вовсе: промежуточный образ и есть итог такого прогона. Остановка — не отказ,
+    поэтому RC0 и зафиксированный курсор сохраняются.
+    """
+    W = _w()
+    cfg, routes = _cfg(1, 2), {SEED: _page_links("/a", "/b"), SEED + "a": _page_links(),
+                               SEED + "b": _page_links()}
+    events, tracer = _trace_mutations()
+    with patch.object(W, "REPORT_BYTES_MAX", W.REPORT_SKIP_MAX), tracer:
+        rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    assert "Stop: report-budget" in text, text
+    journals = _journals(events)
+    assert len(journals) == 1, [e[0] for e in events]
+    assert "**Continuation:**" in journals[0] and "**Next:**" not in journals[0], _tail(journals[0])
+    assert journals[0] == (out / "update_log.md").read_text(encoding="utf-8")
+    assert _state_paths(tmp / "p")["cursor"].is_file(), "остановка не отказ: курсор обязан остаться"
+
+
+@test
+def test_web_report_repeat_on_exactly_100k_rows_adds_no_row(tmp: Path):
+    """Повтор допускаемого G-20 ровно на 100 000 строках: ни лишней строки, ни `reserve:<URL>`.
+
+    AC-4 и B03: резерв обязан быть дельтой уже принятой строки. На границе в 100 000
+    строк лишний ключ резерва дал бы 100 001 строку и `report-too-large` до первой
+    страницы. Байтовый порог поднимается, чтобы проверка проверяла границу строк, а не
+    переполнение по байтам: на 100 000 строках G-20 байтовый лимит наступил бы раньше.
+    """
+    if str(KIT / "tests" / "perf") not in sys.path:
+        sys.path.insert(0, str(KIT / "tests" / "perf"))
+    import web_100k as G
+    W = _w()
+    mirror = W.SiteMirror(str(tmp / "нет"))
+    budget = W.ReportBudget(mirror, bytes_max=10 ** 9)
+    records = list(G.g20_records())
+    assert len(records) == W.REPORT_ROWS_MAX, "геометрия G-20 обязана давать ровно 100 000 строк"
+    for rec in records:
+        assert budget.add(rec) == "", budget.report()
+    assert len(budget.rows) == W.REPORT_ROWS_MAX and budget.check() == "", budget.report()
+    # Резерв по адресам, уже принятым как строка: строка замещается, а не добавляется,
+    # и принятая строка не теряется. Сплошной повтор по всем 100 000 адресам ничего
+    # нового про идентичность не говорит, поэтому берутся крайние и равномерная выборка.
+    rows_before = len(budget.rows)
+    for rec in (records[0], records[-1], *(records[i] for i in range(0, len(records), 10_000))):
+        assert budget.reserve(url=rec["url"]) == "", budget.report()
+        assert len(budget.rows) == rows_before, "повтор добавил строку сверх принятых"
+        assert budget.row_key(rec) in budget.rows, "принятая строка потеряна при резерве"
+    assert not [k for k in budget.rows if str(k).startswith("reserve:")], \
+        "резерв заведён отдельным ключом, а не дельтой строки"
+    # Граница включительная: ещё одна строка сверх принятых — уже отказ.
+    assert budget.add(dict(records[0], id="f" * 64)) == "report-too-large"

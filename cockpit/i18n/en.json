@@ -851,6 +851,7 @@
   "pathlen.advice_dir": "Shorten the folder path in the config or move the project closer to the disk root.",
   "pathlen.advice_name": "Shorten the name.",
   "pathlen.partial": "Checked partially: the walk hit the file ceiling.",
+  "pathlen.unverified": "Paths not checked: the walk did not complete — no findings does not mean all clear.",
   "proj.roots_note": "The sync's root pages · a page is pulled with its whole subtree, so there are usually several of them",
   "proj.root_trust_hint": "Checked — the whole section is trusted at once, above tasks: reference sections such as the logical model or data formats. Unchecked — trust follows the rules: a reference branch, a linked Jira task or the user story the page implements",
   "proj.f_jira_url": "Jira: the address",
@@ -1811,5 +1812,12 @@
   "runtime.gate_close_hint": "Hide this screen and go to Install. The red Python bar stays until the cause is fixed.",
   "runtime.open_install_hint": "Open Install, where the Python interpreter is chosen, Pydantic AI is installed and the environment is checked.",
   "runtime.gate_reload_hint": "Restart the panel under the saved Python when the panel process still runs on the previous interpreter. Save unsaved changes beforehand.",
-  "runtime.check_again_hint": "Re-check the saved Python configuration. If it is valid, the panel restarts."
+  "runtime.check_again_hint": "Re-check the saved Python configuration. If it is valid, the panel restarts.",
+  "proj.web_prev": "← previous",
+  "proj.web_next": "next →",
+  "proj.web_jump": "go to row",
+  "proj.web_shown": "Showing {shown} of {n} rows. The rest are saved even when not shown: the list keeps them all, the screen shows a window.",
+  "proj.web_search_ph": "search all rows: URL, domain, hash",
+  "proj.web_found": "Found {found} of {n}: showing {shown}. Hidden rows are saved too.",
+  "proj.web_none_found": "None of the {n} rows match: search covers every row, not only the visible ones."
 }

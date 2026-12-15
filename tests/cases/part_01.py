@@ -1737,6 +1737,10 @@ def test_only_neutral_hosts_in_tracked_files(tmp: Path):
              "purl.org", "schemas.microsoft.com",   # OPC/Office XML namespaces: стандартные пространства имён, не контур заказчика
              "www.omg.org",   # пространства имён стандартов BPMN и DMN: по ним узнаётся схема (1.187.5)
              "www.w3.org"}   # пространство имён SVG в фикстурах чтения svg-вложений (1.187.5)
+    allow = allow | {"test"}   # `.test` — зарезервированный TLD (RFC 6761), не резолвится ни в какой контур;
+    # фикстуры web-зеркала держат `https://a.test` потому, что геометрия G-20 из RFC 0020 §5
+    # считает байты строки от длины этого адреса (URL корня 19 Б) — замена на example.com
+    # сдвинула бы измеренные числа AC-4, а не сделала бы пример безопаснее.
     def ok(host: str) -> bool:
         h = host.lower().rstrip(".")
         if h in allow or any(h.endswith("." + a) for a in allow):

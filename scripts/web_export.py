@@ -68,6 +68,7 @@ from aurora_common import (WEB_PRUNE_QUARANTINE, WEB_PUBLICATION_PENDING, WEB_RE
                            real_inside, registrable_domain,
                            same_origin, url_origin, utc_today, web_page_blocked,
                            web_recovery_path)
+import tempfile
 from sources_core import (SiteMirror, block, config_text, loss_summary, lose_path,
                           path_overflow, path_probe, read_env, is_promoted_document,
                           origin_text, remember_hosts, trusted_hosts, verify)
@@ -195,6 +196,41 @@ _TRACER = None
 _VERIFY = False
 _RUN_STATS: dict = {"calls_total": 0, "bytes_total": 0, "pages": 0, "attachments": 0}
 
+
+
+# Абсолюты прогона (RFC 0020 §4.3): ноль в настроенном пределе снимает только настройку,
+# а не границу прогона. Источник ограничивает независимо своим остатком; абсолют — потолок
+# всего прогона и не расширяется настройкой.
+ABS_PAGES = 200_000            # страниц на один прогон
+ABS_NETWORK_MB = 10_240        # сетевых МиБ на один прогон (тела, вложения, robots, повторы)
+ABS_MINUTES = 360              # минут на один прогон
+ABS_REQUESTS = 1_000_000       # запросов на прогон: прежний hard cap 0019, настройка его не снимает
+# Допуск отчёта (RFC 0020 §4.2, AC-4, решение владельца 1A): 20 000 000 байт UTF-8 и
+# 100 000 строк данных — строгий предел допуска компактной записи независимо от геометрии.
+# Считаются оба устанавливаемых образа: с `Continuation` и с подтверждённым `Next`.
+REPORT_ROWS_MAX = 100_000
+REPORT_BYTES_MAX = 20_000_000
+# Порог допуска по диску (RFC 0020 §4.3): обычный прогон требует только этот запас.
+DISK_ADMIT_RESERVE_MIB = 256
+# Не покрытый вкладышами Dᵢ запас для `--verify`: staging, параллельно занятые temp,
+# округление блоков и метаданные (RFC 0020 §4.3, Uᵥ).
+DISK_VERIFY_RESERVE_MIB = 128
+# Разрядность, которой резервируются счётчики и номер строки: верхняя граница разряда
+# допустимого отчёта (RFC 0020 §4.2: «разрядность номеров и счётчиков»). В резерве номер
+# и счётчики считаются максимально широкими, фактический итог проверяется перед мутацией.
+REPORT_DIGITS = len(str(REPORT_ROWS_MAX))
+# Верхняя граница ячеек, неизвестных до конца единицы работы. Номер резервируется
+# максимально широким, `Next` — длиной предельного адреса, статус — длиной самого
+# длинного исхода вместе с причиной Stop. Резерв обязателен (RFC 0020 §4.2): он
+# покрывает все обязательные исходы единицы, а фактические значения сверяются перед
+# мутацией, поэтому завышение безопасно, а занижение — отказ.
+REPORT_STATUS_MAX = 64          # статус плюс « · причина Stop»
+REPORT_NEXT_MAX = 2048          # **Next:** — предельная длина seed-адреса
+# `Local Path` — путь внутри зеркала: (глубина + 1) папок по `path_budget.SITE_SLUG`
+# плюс `index.md`. Глубина ограничена геометрией `path_budget`, а не числом страниц.
+REPORT_LOCAL_MAX = 64 * (80 + 1) + len("index.md")
+REPORT_SKIP_MAX = 3 * 1024 * 1024   # блок пропущенных вложений одной страницы
+REPORT_HEAD_MAX = 4096              # **Stop:** с причиной и **Attachments:**
 
 def _new_tracer():
     try:
@@ -1061,6 +1097,16 @@ class Budget:
         self.stop = self.first_stop
         raise Stop(self.stop)
 
+    @staticmethod
+    def _bound(configured, absolute):
+        """Меньшая положительная граница: настроенная и абсолютная (RFC 0020 §4.3).
+
+        Ноль снимает только свою границу: `0` у прогона не отменяет независимого предела
+        источника, а абсолют не расширяется настройкой.
+        """
+        bounds = [b for b in (configured, absolute) if b and b > 0]
+        return min(bounds) if bounds else 0
+
     def page(self, source: bool = True):
         self.pages += 1
         self.src_pages += 1
@@ -1070,6 +1116,8 @@ class Budget:
         lim = self.run.get("max_pages", 0)
         if lim and self.pages > lim:
             self._hit("run-pages")
+        if self.pages > ABS_PAGES:
+            self._hit("abs-pages")
 
     def asset(self, source: bool = True):
         self.assets += 1
@@ -1084,14 +1132,17 @@ class Budget:
             raise _AssetCountStop(self.first_stop)
 
     def request_check(self):
-        lim = self.run.get("max_requests", 0)
+        configured = self.run.get("max_requests", 0)
+        lim = self._bound(configured, ABS_REQUESTS)
         if lim and self.requests >= lim:
-            self._hit("run-requests")
+            self._hit("run-requests" if configured and configured <= ABS_REQUESTS else "abs-requests")
 
     def deadlines(self):
-        return [(start + limits["max_minutes"] * 60, reason) for start, limits, reason in
-                ((self.src_t0, self.source, "source-time"), (self.t0, self.run, "run-time"))
-                if limits.get("max_minutes")]
+        reasons = [(start + limits["max_minutes"] * 60, reason) for start, limits, reason in
+                   ((self.src_t0, self.source, "source-time"), (self.t0, self.run, "run-time"))
+                   if limits.get("max_minutes")]
+        reasons.append((self.t0 + ABS_MINUTES * 60, "abs-time"))
+        return reasons
 
     def time_check(self):
         if self.stop:
@@ -1104,6 +1155,7 @@ class Budget:
         caps = [(limits["max_total_mb"] * 1024**2 - used, reason) for limits, used, reason in
                 ((self.source, self.src_bytes, "source-bytes"), (self.run, self.bytes, "run-bytes"))
                 if limits.get("max_total_mb")]
+        caps.append((ABS_NETWORK_MB * 1024**2 - self.bytes, "abs-bytes"))
         return min(caps, key=lambda item: item[0], default=(float("inf"), ""))
 
     def new_source(self, limits: dict):
@@ -1121,6 +1173,8 @@ class _UnknownResponse(Exception):
 
 
 _UNKNOWN_RESPONSE = "ошибка сетевого ответа: расход байтов неизвестен"
+# Ровно эта строка заменяет `**Next:**` в неподтверждённом образе (ADR-070 п. 11).
+_CONTINUATION_MARKER = "**Continuation:** не подтверждено этим отчётом"
 # The accepted QA-02 report form is enabled for this integration. Without it,
 # unknown response consumption must leave the previous report untouched.
 _NETWORK_CONTINUATION_REPORT = True
@@ -1341,6 +1395,480 @@ class _AssetStageIO(Exception):
 class _DiskLimit(Stop):
     def __init__(self):
         super().__init__("disk-budget")
+class _ReportRefusal(Stop):
+    """Отчёт не проходит допуск (RFC 0020 §4.2): прежний журнал и курсор неизменны, RC2."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+class _DiskVolumeUnverified(OSError):
+    """Том или его привязка не подтверждены: допуска нет, а не нулевой оценки."""
+
+    def __init__(self, code="disk-volume-unverified"):
+        super().__init__(code)
+        self.code = code
+def volume_available(path):
+    """Свободные байты тома `path`; None — остаток невозможно измерить.
+
+    `f_bavail` (не `f_bfree`): это то, чем реально может воспользоваться обычный
+    пользователь, а не всё, что осталось включая резерв root.
+
+    Пробел платформы: `os.statvfs` есть только на POSIX. На нативной Windows остаток
+    надо брать из `GetDiskFreeSpaceExW` удерживаемого каталога, а цепь тома — из
+    reparse-данных junction; на macOS это не проверяется и синтетикой не подменяется
+    (RFC 0020 AC-7, ревью 0cf002fe B04).
+    """
+    try:
+        usage = os.statvfs(path)
+    except OSError:
+        return None
+    block = usage.f_frsize or usage.f_bsize
+    if not block:
+        return None
+    return int(usage.f_bavail) * int(block)
+def volume_bind(path):
+    """Физическая привязка тома: `(st_dev, st_ino)` ближайшего существующего предка.
+
+    Цель ещё может не существовать: проверяется ближайший существующий предок и
+    названный хвост отсутствующих компонентов. Пробных объектов нет, ссылки и
+    junction не раскрываются: `os.stat` идёт с `follow_symlinks=False` там, где объект
+    уже есть, а имя тома как доказательство не используется.
+    """
+    target = os.path.abspath(path)
+    tail = []
+    here = target
+    while not os.path.lexists(here):
+        parent = os.path.dirname(here)
+        if parent == here:
+            raise _DiskVolumeUnverified()
+        tail.append(os.path.basename(here))
+        here = parent
+    if os.path.islink(here) and here == target:
+        raise _DiskVolumeUnverified()
+    try:
+        info = os.lstat(here)
+    except OSError:
+        raise _DiskVolumeUnverified() from None
+    # `dev` — номер тома, а не путь: два пути на одном томе делят одно свободное место,
+    # и их вклады обязаны складываться, а не считаться независимыми томами.
+    return {"path": here, "bind": (info.st_dev, info.st_ino), "dev": info.st_dev,
+            "missing_tail": list(reversed(tail))}
+def disk_admission(targets, *, reserve_mib=DISK_ADMIT_RESERVE_MIB, copies=(), extra=()):
+    """Допуск по свободному месту для каждого задействованного тома (RFC 0020 §4.3).
+
+    `targets` — пути, на которых прогон пишет; `copies` — `(путь, верхняя граница байтов
+    физически занятого места копии на её пике)` для `--verify`; `extra` — `(путь, байты)`
+    не покрытого `copies` запаса `Uᵥ` (staging, параллельно занятые temp, округление
+    блоков, метаданные): добавляется к порогу того тома, куда указывает путь.
+
+    Порог тома: `256 МиБ + Σ Dᵢ + Uᵥ`. На одном томе вклады двух копий складываются,
+    запас считается один раз. Возвращает список записей по томам: порог, измеренный
+    остаток, исход (`ok`, `disk-low`, `disk-volume-unverified`, `disk-space-unverified`).
+    Сетевые байты за дисковые не подставляются: для копии без доказанной границы допуска нет.
+    """
+    volumes: dict = {}
+
+    def entry(path):
+        key = os.path.normcase(os.path.abspath(path))
+        if key in volumes:
+            return volumes[key]
+        row = {"path": path, "verified": False, "available": None, "copies": 0, "extra": 0}
+        try:
+            bind = volume_bind(path)
+            row["verified"] = True
+            row["bind"] = bind["bind"]
+            row["dev"] = bind["dev"]
+            row["anchor"] = bind["path"]
+            row["missing_tail"] = bind["missing_tail"]
+            row["available"] = volume_available(bind["path"])
+        except _DiskVolumeUnverified:
+            pass
+        volumes[key] = row
+        return row
+
+    for path in targets:
+        entry(path)
+    for path, bound in copies:
+        row = entry(path)
+        if not isinstance(bound, int) or bound < 0:
+            row["copies_unbounded"] = True
+        row["copies"] += max(0, bound if isinstance(bound, int) else 0)
+    for path, mib in extra:
+        entry(path)["extra"] += max(0, int(mib)) * 1024**2
+    reserve = reserve_mib * 1024**2
+    # Группировка по фактическому тому, а не по строке пути: цель, кэш, temp и state
+    # почти всегда лежат на одном томе и делят один остаток. Без привязки к устройству
+    # один и тот же остаток засчитывается несколько раз как независимые тома (B04).
+    merged: dict = {}
+    rows: list = []
+    for row in volumes.values():
+        key = row.get("dev") if row.get("dev") is not None else ("path:" + str(row["path"]))
+        keep = merged.get(key)
+        if keep is not None:
+            keep["copies"] += row["copies"]
+            keep["extra"] += row["extra"]
+            if row.get("copies_unbounded"):
+                keep["copies_unbounded"] = True
+            continue
+        merged[key] = row
+        rows.append(row)
+    for row in rows:
+        row["reserve"] = reserve + row["extra"]
+        row["threshold"] = row["reserve"] + row["copies"]
+        if not row["verified"]:
+            row["result"] = "disk-volume-unverified"
+        elif row["available"] is None or row.get("copies_unbounded"):
+            row["result"] = "disk-space-unverified"
+        elif row["available"] < row["threshold"]:
+            row["result"] = "disk-low"
+        else:
+            row["result"] = "ok"
+    return rows
+def disk_admission_report(rows) -> str:
+    """Сообщение допуска: порог и измеренный остаток при нехватке, отдельная причина при
+    неизвестном. Чужой том не раскрывается: названа только причина и числа."""
+    parts = []
+    for row in rows:
+        if row["result"] == "ok":
+            continue
+        if row["result"] == "disk-low":
+            parts.append(f"{row['result']}: свободно {row['available']} Б, требуется не меньше "
+                         f"{row['threshold']} Б (запас {row['reserve']} Б)")
+        else:
+            parts.append(f"{row['result']}: том или остаток не подтверждены — допуска нет")
+    return "; ".join(parts)
+def disk_admission_bindings(rows) -> dict:
+    """Физические привязки допуска: `{нормализованный путь: (привязка тома, привязка цели)}.
+
+    Повторная проверка под владением сравнивает именно их: изменившаяся цель допуск
+    не наследует.
+    """
+    out = {}
+    for row in rows:
+        target = os.path.normcase(os.path.abspath(row["path"]))
+        goal = volume_bind(row["path"]) if row["verified"] else None
+        out[target] = (row.get("bind"), None if goal is None else goal["bind"])
+    return out
+def disk_admission_recheck(rows, bind=None) -> str:
+    """Расхождение физической привязки после допуска (RFC 0020 §4.3): пустая строка — совпало.
+
+    Сверяется якорь допуска — ближайший существовавший на момент допуска каталог. Цель после
+    допуска вправе появиться: это не расхождение. Расхождение — когда сам якорь перестал быть
+    тем же объектом (перемонтирован, заменён ссылкой или исчез): изменившаяся цель допуск
+    не наследует.
+
+    `bind` — способ получить привязку по пути (по умолчанию `volume_bind`); параметр нужен
+    проверкам, которые моделируют смонтированный иначе том без перемонтирования настоящего.
+    """
+    probe = bind or volume_bind
+    for row in rows:
+        try:
+            goal = probe(row.get("anchor") or row["path"])
+        except _DiskVolumeUnverified:
+            return "disk-volume-unverified"
+        if goal["bind"] != row.get("bind"):
+            return "disk-volume-unverified"
+    return ""
+def verify_copy_bound(opt):
+    """Консервативная граница `Dᵢ` физически занятого места одной копии `--verify` на пике.
+
+    Выведена из применимого `max_disk_mb` прогона: учёт диска (`DiskBudget.record`) покрывает
+    установленные байты зеркала и артефактов, включая отчёт. `0` снимает run-квоту диска —
+    доказуемой конечной границы нет, а не нулевая оценка (RFC 0020 §4.3).
+    """
+    cap = ((opt or {}).get("run") or {}).get("max_disk_mb")
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+        return None
+    return cap * 1024**2
+def verify_disk_admission(opt, out, temp_root=None):
+    """Допуск `--verify`: физические места обеих копий и их temp проверяются до
+    `TemporaryDirectory`, отдельно от штатной цели (RFC 0020 §4.3).
+
+    Обе копии удерживаются до сравнения и лежат в одном temp: на temp-томе их вклады
+    складываются, `Uᵥ` считается один раз. Штатная цель проверяется отдельно и только на
+    запас: `verify` пишет в temp, а не в неё. При общем томе вклады те же и запас один раз.
+
+    `temp_root` — корень temp, который будет использован (CLI передаёт его заранее, чтобы
+    допуск случился до создания каталога). Без него берётся `tempfile.gettempdir()`.
+    """
+    temp_root = os.path.abspath(temp_root or tempfile.gettempdir())
+    bound = verify_copy_bound(opt)
+    rows = disk_admission([out, STATE_DIR, CACHE_DIR, os.path.dirname(LOCK_FILE), temp_root],
+                          copies=[(temp_root, bound), (temp_root, bound)],
+                          extra=[(temp_root, DISK_VERIFY_RESERVE_MIB)])
+    return disk_admission_report(rows), rows
+class ReportBudget:
+    """Допуск отчёта (RFC 0020 §4.2, AC-4, решение владельца 1A).
+
+    Единственный источник правды для отчёта: те же строки, что считает допуск, пишет
+    `_write_journal`. Считает оба устанавливаемых образа: с `Continuation` и с
+    подтверждённым `Next`. Порог строгий и не зависит от геометрии: до 100 000 строк
+    данных и до 20 000 000 байт UTF-8 включительно в каждом образе, с учётом шапки,
+    LF, счётчиков, диагностических блоков и сохранённых `kept`/`stale`.
+
+    Дельты считаются по идентичности строки: сериализованный размер хранится на строку,
+    весь отчёт на страницу не сериализуется. Усечения и подстановки значения нет:
+    вместо них отказ. Резерв одной единицы работы берётся до её допуска верхней
+    границей, фактические значения сверяются перед мутацией.
+    """
+
+    def __init__(self, mirror, *, compact=False, rows_max=None, bytes_max=None, digits=None):
+        # Пороги читаются в момент вызова, а не в момент определения класса: тест сверяет
+        # отказ на малых границах, не переписывая класс и не подменяя сам допуск.
+        self.mirror = mirror
+        self.compact = compact
+        self.rows_max = REPORT_ROWS_MAX if rows_max is None else rows_max
+        self.bytes_max = REPORT_BYTES_MAX if bytes_max is None else bytes_max
+        self.digits = REPORT_DIGITS if digits is None else digits
+        self.columns = mirror.columns
+        self.rows: dict = {}      # идентичность строки -> байты сериализованной строки
+        self.row_total = 0        # байты всех строк данных: свёрка допуска за O(1)
+        self.head: list = []      # строки шапки (без счётчика страниц)
+        self.extra: list = []     # **Attachments**, **Stop**
+        self.skip_bytes = 0       # блоки пропущенных вложений
+        self._skip_reserve = 0    # резерв байтов пропущенных вложений незакрытых единиц
+        self._head_reserve = 0    # резерв строк вне таблицы, растущий с единицами работы
+        self._reserves: dict = {}   # ключ резерва -> байты строки до резерва (None = строки не было)
+        self.problem = ""
+        self.exact = 0            # точные байты худшей формы после финальной сверки
+
+    # ------------------------------------------------------------- сериализация
+    @staticmethod
+    def line_bytes(text) -> int:
+        """Байты строки вместе с LF: отчёт собирается построчно."""
+        return len(str(text).encode("utf-8")) + 1
+
+    def data_row(self, cells) -> str:
+        """Строка данных: сериализация зеркала, а не своя копия (см. `SiteMirror.data_row`)."""
+        return self.mirror.data_row(cells)
+
+    @staticmethod
+    def row_key(rec) -> str:
+        """Идентичность строки: та же, что у слияния журнала."""
+        return str(rec.get("id") or f"path:{rec.get('rel', '')}")
+
+    def unrepresentable(self, cells) -> bool:
+        """Строка непредставима, если ячейка разрушает таблицу: `|` или перевод строки.
+
+        Только компактный режим (RFC 0020 §4.2, ADR-073 п. 3): в нём нет отбивки,
+        поэтому ведущий или замыкающий пробел ячейки был бы потерян при разборе.
+        Обычный режим остаётся как есть — RFC прямо запрещает переписывать его
+        поведение, а отказ в обычном режиме был бы новым ограничением сверх
+        утверждённого контракта.
+        """
+        if not self.compact:
+            return False
+        for cell in cells:
+            text = str(cell)
+            if any(ch in text for ch in ("|", "\n", "\r")):
+                return True
+            if text != text.strip():
+                return True
+        return False
+
+    def row_bytes(self, cells) -> int:
+        """Байты строки данных с номером максимальной ширины: резерв не зависит от позиции."""
+        return self.line_bytes(self.data_row(["9" * self.digits,
+                                               *[str(c) for c in cells]]))
+
+    def _set_row(self, key, nbytes):
+        self.row_total += nbytes - self.rows.get(key, 0)
+        self.rows[key] = nbytes
+
+    def _drop_row(self, key):
+        self.row_total -= self.rows.pop(key, 0)
+
+    # --------------------------------------------------------------- резерв
+    def add(self, rec):
+        """Фактическая строка: байты по её реальным ячейкам. Возвращает причину отказа.
+
+        Ячейка, разрушающая таблицу, не станет представимой ни какой остановкой прогона,
+        поэтому она отказ сразу (`problem`); перерасход объёма — только признак, его
+        решает `final_check`.
+        """
+        cells = self.mirror.row_cells(rec)
+        if self.unrepresentable(cells):
+            self.problem = self.problem or "report-row-unrepresentable"
+        else:
+            key = self.row_key(rec)
+            self._set_row(key, self.row_bytes(cells))
+            # Та же страница, что резервировалась, теперь принята: фактические байты
+            # точнее верхней границы, и `release` обязан вернуть именно их, а не
+            # значение до резерва (иначе принятая строка пропала бы из журнала).
+            if key in self._reserves:
+                self._reserves[key] = self.rows[key]
+        return self.check()
+
+    def reserve(self, *, url, rel_max=None, status_max=None, depth="", parent=""):
+        """Верхняя граница строк и байтов одной единицы работы до её допуска.
+
+        Ячейки, неизвестные до конца единицы (итоговый адрес, путь, статус), резервируются
+        верхней границей, поэтому резерв не зависит от исхода и не уменьшается при росте
+        счётчика. Границы берутся из модульных констант в момент вызова, а не в момент
+        определения: тест сверяет остановку на малых границах, не переписывая класс.
+        Рядом резервируются байты вне таблицы, которые единица может добавить: блок
+        пропущенных вложений и строку `Stop` с причиной. Возвращает причину перерасхода
+        или пустую строку.
+
+        `url` — адрес единицы работы целиком, а не обезличенный: резерв заводится по
+        идентичности строки журнала (`page_id`), поэтому `add` той же страницы заменяет
+        зарезервированную дельту, а не добавляет сверх неё вторую строку. При редиректе
+        итоговый id отличается от запрошенного, и резерв остаётся отдельной строкой —
+        это консервативное завышение, которое снимает `release`, а не недооценка.
+        """
+        rel_max = REPORT_LOCAL_MAX if rel_max is None else rel_max
+        status_max = REPORT_STATUS_MAX if status_max is None else status_max
+        cells = ["9" * 64, redact_url(url) or str(url), "9" * 16, "yes", str(depth),
+                 parent or "-", "x" * rel_max, "x" * status_max]
+        if self.unrepresentable(cells):
+            self.problem = self.problem or "report-row-unrepresentable"
+            return self.problem
+        key = self.reserve_key(url)
+        if key not in self._reserves:
+            # Запоминается то, что было до резерва (для новой страницы — `None`),
+            # чтобы `release` вернул ровно это, а не ноль и не чужую строку.
+            self._reserves[key] = self.rows.get(key)
+        self._set_row(key, self.row_bytes(cells))
+        self._skip_reserve += REPORT_SKIP_MAX
+        self._head_reserve += REPORT_HEAD_MAX
+        return self.check()
+
+    @staticmethod
+    def reserve_key(url) -> str:
+        """Ключ резерва: идентичность строки журнала для этого адреса.
+
+        `row_key` принятой строки — её `id`, а `id` страницы считается из полного
+        нормализованного адреса тем же `page_id`. Совпадение ключей и означает, что
+        резерв — дельта существующего ID, а не соседняя строка.
+        """
+        return page_id(url)
+
+    def release(self, url):
+        """Закрыть резерв единицы: вернуть строке прежнее состояние.
+
+        Если страница уже принята (`add` обновил сохранённое значение), возвращаются её
+        фактические байты, а не значение до резерва. Если строки не было — она снимается.
+        """
+        key = self.reserve_key(url)
+        if key in self._reserves:
+            previous = self._reserves.pop(key)
+            if previous is None:
+                self._drop_row(key)
+            else:
+                self._set_row(key, previous)
+        self._skip_reserve = max(0, self._skip_reserve - REPORT_SKIP_MAX)
+        self._head_reserve = max(0, self._head_reserve - REPORT_HEAD_MAX)
+
+    def skip_add(self, member):
+        """Байты блока пропущенных вложений: в отчёт входит расжатое содержимое."""
+        self.skip_bytes += int(member)
+
+    def clear_reserves(self):
+        """Снять незакрытые резервы: фактические значения уже посчитаны построчно.
+
+        Каждая незакрытая единица возвращается к своему прежнему состоянию: новая
+        строка снимается, замещённая — восстанавливается в принятых байтах.
+        """
+        for key, previous in list(self._reserves.items()):
+            if previous is None:
+                self._drop_row(key)
+            else:
+                self._set_row(key, previous)
+        self._reserves.clear()
+        self._skip_reserve = self._head_reserve = 0
+
+    def load_previous(self):
+        """Начальный образ: строки прошлого журнала (`kept`/`stale` включительно).
+
+        Непроверяемое чтение — `report-read-failed`: нулевая оценка прошлого отчёта
+        означала бы допуск без знания объёма. Превышение прошлого журнала — отказ
+        сразу: работа ещё не начиналась, мутаций нет.
+        """
+        try:
+            cells = self.mirror.previous()
+        except OSError:
+            self.problem = "report-read-failed"
+            return self.problem
+        for rec in cells.values():
+            reason = self.add(rec)
+            if reason:
+                self.problem = reason
+                return self.problem
+        return ""
+
+    # ------------------------------------------------------------- образы
+    def continuation_tail(self, requests=0, confirmed=0, robots=0, response="") -> list:
+        # Счётчики резервируются максимально широими разрядами: `requests` — число запросов,
+        # байтные счётчики — на 12 разрядов шире (терабайты). Умножать строку на `10**12`
+        # нельзя: это попытка построить терабайтный текст, а не граница его длины.
+        n = "9" * self.digits
+        wide = "9" * (self.digits + 12)
+        # Строки `Next` здесь нет: этот образ устанавливается и до кэша, seeds и
+        # курсора (прерванный прогон), и до финального образа. `Next` обещал бы курсор,
+        # который ещё не подтверждён, — продолжение названо числом подтверждённого.
+        return ["**Continuation:** не подтверждено этим отчётом",
+                f"**Requests:** {requests or n}",
+                f"**Confirmed bytes:** {confirmed or wide}",
+                f"**Robots bytes:** {robots or wide}",
+                f"**Network response:** {response or 'x' * 8} · {_UNKNOWN_RESPONSE}"]
+
+    def next_tail(self, next_seed="") -> list:
+        return [f"**Next:** {next_seed or 'x' * REPORT_NEXT_MAX}"]
+
+    def table_frame(self) -> list:
+        return ["", "| " + " | ".join(self.columns) + " |", "|" + "---|" * len(self.columns)]
+
+    def head_lines(self, count) -> list:
+        return self.mirror.state_head(count)
+
+    def final_check(self, *, head, extra, table, skip_bytes, tails) -> str:
+        """Точный итог обеих устанавливаемых форм перед мутацией.
+
+        Резерв консервативен, поэтому финальная сверка обязана сравнить фактические байты
+        с порогом: пустая строка — обе формы помещаются, отказ выносится до записи.
+        """
+        rows = max(0, len(table) - 3)      # пустая строка, шапка колонок, разделитель
+        fixed = (sum(self.line_bytes(line) for line in chain(head, extra, table))
+                 + int(skip_bytes))
+        self.exact = max(fixed + sum(self.line_bytes(line) for line in tail) for tail in tails)
+        if rows > self.rows_max or self.exact > self.bytes_max:
+            self.problem = self.problem or "report-too-large"
+        return self.problem
+
+    def form_bytes(self, tail) -> int:
+        fixed = sum(self.line_bytes(line) for line in
+                    chain(self.head_lines(len(self.rows)), self.extra, tail,
+                          self.table_frame()))
+        return (fixed + self.row_total + self.skip_bytes + self._skip_reserve
+                + self._head_reserve)
+
+    def forms(self) -> tuple:
+        """Байты обоих устанавливаемых образов: (с `Continuation`, с подтверждённым `Next`)."""
+        return (self.form_bytes(self.continuation_tail()),
+                self.form_bytes(self.next_tail()))
+
+    def check(self):
+        """Признак перерасхода: пустая строка — оба образа помещаются.
+
+        Это консервативная граница по ходу прогона, а не отказ: резерв завышен
+        намеренно, поэтому перерасход резерва останавливает обход (`Stop`), а решение
+        об отказе выносит только точная сверка `final_check` перед мутацией. Исключение
+        — разрушающая таблица ячейка: её не исправит остановка, её помечает `add`.
+        """
+        if len(self.rows) > self.rows_max or (self.rows and max(self.forms()) > self.bytes_max):
+            return "report-too-large"
+        return self.problem
+
+    def report(self) -> str:
+        """Что сообщить: исход и числа. Причина одна, исходный значение не раскрывается."""
+        if self.problem == "report-row-unrepresentable":
+            return self.problem
+        if self.problem == "report-read-failed":
+            return self.problem
+        cont, nxt = self.forms()
+        return (f"{self.problem}: строк {len(self.rows)} из {self.rows_max}, "
+                f"байт {max(cont, nxt)} из {self.bytes_max} "
+                f"(образы: Continuation {cont}, Next {nxt})")
 
 
 @lru_cache(maxsize=1)
@@ -3060,22 +3588,55 @@ def _disk_page_body(text: str):
     return body.removesuffix("\n")
 
 
-def load_manifest(root: str, page_dir: str) -> dict:
+def _bad_json_constant(value):
+    raise ValueError(f"неверная числовая константа JSON: {value}")
+
+
+def _read_manifest(root: str, page_dir: str, *, diagnostic=None) -> tuple:
+    """Прочитать manifest страницы один раз: `(данные, причина_отказа)`.
+
+    Форма проверки одна на всех: `load_manifest` берёт данные, `manifest_error` —
+    причину. Различимые исходы: нет файла (не ошибка, пустой результат), не читается,
+    битый JSON, неподходящая форма. Уже найденный при обходе файл не может
+    незаметно стать «отсутствующим» из-за отказа доступа или замены.
+    """
     rel = f"{page_dir}/{ASSET_DIR}/manifest.json" if page_dir else f"{ASSET_DIR}/manifest.json"
-    full = real_inside(root, rel)
-    if not full or not os.path.isfile(full):
-        return {"version": 2, "shared": False, "assets": {}}
+    empty = {"version": 2, "shared": False, "assets": {}}
+    if diagnostic is None:
+        full = real_inside(root, rel)
+        if not full or not os.path.isfile(full):
+            return empty, ""
     try:
-        with open(full, encoding="utf-8") as f:
-            data = json.load(f)
-        if (not isinstance(data, dict) or not isinstance(data.get("assets"), dict)
-                or any(not isinstance(entry, dict) for entry in data["assets"].values())):
-            return {"version": 2, "shared": False, "assets": {}}
-        data.setdefault("version", 2)
-        data.setdefault("shared", False)
-        return data
-    except (OSError, ValueError):
-        return {"version": 2, "shared": False, "assets": {}}
+        if diagnostic is None:
+            with open(full, encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            with diagnostic._diagnostic_file(rel) as fd, open(fd, encoding="utf-8", closefd=False) as f:
+                data = json.load(f, parse_constant=_bad_json_constant)
+    except OSError as exc:
+        return empty, f"{rel}: не читается ({exc.strerror or exc})"
+    except (ValueError, RecursionError) as exc:
+        return empty, f"{rel}: битый JSON ({exc})"
+    if (not isinstance(data, dict) or not isinstance(data.get("assets"), dict)
+            or any(not isinstance(entry, dict) for entry in data["assets"].values())):
+        return empty, f"{rel}: неподходящая форма (нет словаря assets)"
+    data.setdefault("version", 2)
+    data.setdefault("shared", False)
+    return data, ""
+
+
+def manifest_error(root: str, page_dir: str) -> str:
+    """Причина, по которой manifest страницы нельзя прочитать; пустая строка — читается.
+
+    `load_manifest` при любой неполадке возвращает тот же пустой результат, что у
+    страницы без вложений: для обхода это безопасно, но диагностика не имеет права
+    выдавать «пусто» там, где файл испорчен.
+    """
+    return _read_manifest(root, page_dir)[1]
+
+
+def load_manifest(root: str, page_dir: str) -> dict:
+    return _read_manifest(root, page_dir)[0]
 
 
 def save_manifest(root: str, page_dir: str, manifest: dict) -> bool:
@@ -3332,6 +3893,7 @@ class TreeRun:
         self.robots = Robots()
         self.rows = []
         self.skipped_assets = []
+        self.report = None        # допуск отчёта (RFC 0020 §4.2); штатный Apply задаёт его
         self.tree = {}
         self.asset_seen = {}
         self.asset_index = {}
@@ -3408,8 +3970,25 @@ class TreeRun:
         if not operation.pause(delay):
             raise _RobotsDeferred("robots-crawl-delay")
 
+    def _journal_rec(self, rec):
+        """Как запись попадёт в журнал, либо `None`, если страница в него нейдёт.
+
+        Допуск обязан считать ровно те байты, что потом пишутся, иначе он расходится с
+        итоговой заменой. Путь страницы известен только дереву, поэтому подставляется
+        здесь. Строка без узла дерева в журнале не держится (`state_merge` сверяет файл),
+        и резерв под неё был бы ложной остановкой прогона.
+        """
+        node = self.tree.get(rec.get("id") or "")
+        if not node:
+            return None
+        return dict(rec, rel=node.get("rel", "—"))
+
     def _status(self, rec):
         self.rows.append(rec)
+        if self.report is not None:
+            journal_rec = self._journal_rec(rec)
+            if journal_rec is not None:
+                self.report.add(journal_rec)
         return rec
 
     def _load_disk_usage(self, root):
@@ -3514,6 +4093,10 @@ class TreeRun:
                 self.budget.new_source(entry["limits"])
                 self.budget.time_check()
                 self._seed(entry, by_id)
+                if self.report is not None and (self.report.problem or self.report.check()):
+                    # Строка seed уже разрушает таблицу или превышает порог: обход не начинается.
+                    self.stop = self.stop or self.report.problem or "report-budget"
+                    break
                 self.attempted += 1
                 nxt = (idx + 1) % n
                 self.next_seed = redact_url(pages[nxt]["url"]) if nxt else ""
@@ -3536,7 +4119,10 @@ class TreeRun:
             self.next_seed = ""
         self.stop = self.stop or self.asset_stop
         if self.stop:
-            print(f"\n⏹ Stop: {self.stop}" + (" · курсор сохранён" if self.next_seed else ""))
+            # ADR-070 п. 11: до подтверждения курсора не печатать «курсор сохранён». Здесь
+            # курсор ещё не записан: заявлять его сохранность на этом месте значит
+            # обещать позицию повтора, которой ещё нет.
+            print(f"\n⏹ Stop: {self.stop}")
         elif cycle:
             print("\n✅ цикл seed завершён")
         return 1 if self.failed else 0
@@ -3598,7 +4184,24 @@ class TreeRun:
             try:
                 url, depth, parent_id = queue.pop(0)
                 self.budget.time_check()
-                rec = self._page(url, depth, parent_id, entry, by_id)
+                # Резерв единицы работы (RFC 0020 §4.2): верхняя граница строк и байтов всех
+                # обязательных исходов страницы — до сети, до стадии и до записи журнала.
+                # Ключ резерва — идентичность строки журнала, поэтому резерву передаётся
+                # адрес целиком, а не обезличенный: `page_id` считается от полного URL.
+                if self.report is not None and self.report.reserve(url=url):
+                    # Первая причина сохраняется: `report-budget` только как первая.
+                    self.stop = self.stop or self.report.problem or "report-budget"
+                    break
+                try:
+                    rec = self._page(url, depth, parent_id, entry, by_id)
+                finally:
+                    if self.report is not None:
+                        self.report.release(url)
+                        # `break` из `finally` проглотил бы идущее исключение: только признак,
+                        # а цикл прервётся на его условии `if self.stop`.
+                        if self.report.problem or self.report.check():
+                            self.stop = (self.stop or self.report.problem
+                                         or "report-budget")
                 if parent_id:
                     lvl = levels.setdefault(depth, {"accepted": 0, "inflight": 0})
                     lvl["inflight"] = max(0, lvl["inflight"] - 1)
@@ -3962,13 +4565,14 @@ class TreeRun:
             note = "new" if rec.get("_new") else "updated"
             if rec.get("_charset_unknown"):
                 note += " · кодировка не определена"
-            self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
-                                   rec["parent_id"], note))
+            # Дерево раньше строки: допуск берёт `Local Path` из дерева, как `state_merge`.
             self.tree[rec["id"]] = {"id": rec["id"], "dir": page_dir, "rel": idx_rel,
                                     "url": rec["url"], "trusted": rec["trusted"],
                                     "status": note, "title": rec["title"],
                                     "depth": rec["depth"], "parent": rec["parent_id"],
                                     "query": rec["query_sha256"] or rec["seed_query_sha256"]}
+            self._status(self._row(rec["url"], rec["id"], entry, rec["depth"],
+                                   rec["parent_id"], note))
             self._index_child(page_dir)
             print(f"  · {rec['url']} → {idx_rel} (dry-run)")
             return True
@@ -4009,6 +4613,10 @@ class TreeRun:
         skipped = rec2.pop("_skipped_assets", b"")
         if skipped:
             self.skipped_assets.append(skipped)
+            # В журнал входит расжатое содержимое блока, его и считает допуск отчёта.
+            if self.report is not None:
+                self.report.skip_add(rec2.pop("_skipped_raw", 0))
+        rec2.pop("_skipped_raw", None)
         rec.update(rec2)
         rec["_assets"] = sorted(saved_entries)
         self.tree[rec["id"]] = {"id": rec["id"], "dir": page_dir, "rel": idx_rel,
@@ -4110,6 +4718,7 @@ class TreeRun:
                                            "page": rec["id"], "entry": dict(ent)}
         if skipped is not None:
             rec2["_skipped_assets"] = skipped.finish()
+            rec2["_skipped_raw"] = skipped.raw
         return rec2, saved_entries
 
     @staticmethod
@@ -5670,10 +6279,13 @@ class _SkippedAssetLines:
     def __init__(self):
         self.data = io.BytesIO()
         self.compressor = zlib.compressobj(wbits=31)  # gzip member, read in bounded blocks
+        self.raw = 0      # байты расжатого содержимого: в журнал входит именно оно
 
     def add(self, redacted_url):
         url = urllib.parse.quote(redacted_url, safe=":/%@!$&'()*+,;=-._~[]")
-        self.data.write(self.compressor.compress(f"- вложение пропущено: <{url}>\n".encode("utf-8")))
+        line = f"- вложение пропущено: <{url}>\n".encode("utf-8")
+        self.raw += len(line)
+        self.data.write(self.compressor.compress(line))
 
     def finish(self):
         self.data.write(self.compressor.flush())
@@ -5684,23 +6296,44 @@ def _skip_blocks(members):
     for member in members:
         with gzip.GzipFile(fileobj=io.BytesIO(member), mode="rb") as stream:
             yield from iter(lambda: stream.read(_CHUNK), b"")
-
-
-def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False):
+def _journal_parts(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False,
+                   interim=False):
     extra = []
     if attachments:
         extra.append(f"**Attachments:** {attachments}")
     extra.append(f"**Stop:** {stop or '-'}")
     tail = []
     if continuation:
-        tail.extend(("**Continuation:** не подтверждено этим отчётом",
+        tail.extend((_CONTINUATION_MARKER,
                       f"**Requests:** {run.budget.requests}",
                       f"**Confirmed bytes:** {run.budget.bytes}",
                       f"**Robots bytes:** {run.budget.robots_bytes}",
                       f"**Network response:** {run.budget.response_error_status} · {_UNKNOWN_RESPONSE}"))
+    elif interim:
+        # Промежуточный образ ADR-070 п. 11: вместо `**Next:**` ровно метка
+        # неподтверждённого продолжения, без счётчиков сетевого исхода.
+        tail.append(_CONTINUATION_MARKER)
     elif next_seed:
         tail.append(f"**Next:** {next_seed}")
     head, table = mirror.state_parts()
+    return head, extra, table, tail
+
+
+def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False,
+                   interim=False):
+    head, extra, table, tail = _journal_parts(mirror, run, stop, next_seed, attachments,
+                                              continuation=continuation, interim=interim)
+    if run.report is not None:
+        # Точная сверка обеих устанавливаемых форм до мутации (RFC 0020 §4.2): резерв
+        # консервативен, поэтому финальная сверка обязана сравнить фактические байты
+        # с порогом. В журнал входит расжатое содержимое пропущенных вложений.
+        # Кроме фактического окончания сверяются оба канонических образа: прерванный
+        # сетью прогон устанавливает `Continuation`, а не тот хвост, что пишется сейчас.
+        run.report.clear_reserves()
+        tails = [tail, run.report.continuation_tail(), run.report.next_tail()]
+        if run.report.final_check(head=head, extra=extra, table=table,
+                                  skip_bytes=run.report.skip_bytes, tails=tails):
+            raise _ReportRefusal(run.report.report())
     prefix = (f"{line}\n".encode("utf-8") for line in chain(head, extra))
     suffix = (f"{line}\n".encode("utf-8") for line in chain(tail, table))
     with closing(_skip_blocks(run.skipped_assets)) as skips:
@@ -5724,6 +6357,11 @@ def _finish_unknown_response(run, rc):
                     print("⏹ Stop: interrupted")
                 print("web_export: прервано (SIGINT)")
             return 130
+        except _ReportRefusal as exc:
+            # Допуск отчёта (RFC 0020 §4.2): замена ещё не выполнялась, прежний журнал
+            # и курсор действительно целы, RC2.
+            print(f"web_export: {exc.reason}: прежний журнал и курсор сохранены")
+            return 2
         except Stop:
             print("web_export: промежуточный отчёт не подтверждён")
             return 130 if rc == 130 else 2
@@ -6151,6 +6789,20 @@ def _run_impl(a) -> int:
     if area:
         lock.area = area
     primary_rc = 0
+    disk_rows = []
+    if a.apply:
+        # Первичный допуск по месту (RFC 0020 §4.3): до владения, сети, стадии и записи;
+        # прежние байты и курсор неизменны, состояние не пишется. Порядок busy/recovery из
+        # 0019 не тронут: под владением ниже только повторная сверка физической привязки.
+        # `--verify` проверяет temp обеих копий отдельно от штатной цели, до `TemporaryDirectory`.
+        if _VERIFY:
+            refused, disk_rows = verify_disk_admission(opt, a.out)
+        else:
+            disk_rows = disk_admission([a.out, STATE_DIR, CACHE_DIR, os.path.dirname(LOCK_FILE)])
+            refused = disk_admission_report(disk_rows)
+        if refused:
+            print(f"web_export: {refused}")
+            return 2
     try:
         if a.apply and not _VERIFY and not lock.acquire():
             print(f"web_export: lock — другой прогон держит {LOCK_FILE}")
@@ -6163,6 +6815,14 @@ def _run_impl(a) -> int:
             blocked = web_recovery_path(a.out)
             if blocked:
                 raise _UnsafePublicationPath(f"{WEB_RECOVERY_REQUIRED}: {blocked}")
+        if a.apply and disk_rows:
+            # Повторная физическая проверка под владением: изменившаяся цель допуск не
+            # наследует, мутация запрещена; освобождаются только ресурсы координации (finally).
+            diverged = disk_admission_recheck(disk_rows)
+            if diverged:
+                print(f"web_export: {diverged}: цель изменилась после допуска")
+                primary_rc = 2
+                return primary_rc
         key = load_query_key(create=bool(a.apply and not _VERIFY), area=area if not _VERIFY else None)
         seeds = load_seeds()
         env = read_env()
@@ -6177,6 +6837,16 @@ def _run_impl(a) -> int:
             _verify_limits(opt)
         mirror = SiteMirror(a.out)
         run = TreeRun(a, opt, mirror, key, seeds, token, env, hosts, learn, area=area)
+        if a.apply and not _VERIFY:
+            # Допуск отчёта (RFC 0020 §4.2, решение владельца 1A): полный начальный образ
+            # сверяется под правом записи до обхода — до сети, стадии, отчёта, кэша и курсора.
+            # Превышение или непредставимая строка прежнего журнала прекращают работу с RC2.
+            mirror.compact = bool(getattr(a, "compact_report", False))
+            run.report = ReportBudget(mirror, compact=mirror.compact)
+            if run.report.load_previous():
+                print(f"web_export: {run.report.report()}")
+                primary_rc = 2
+                return primary_rc
         if area and not area.win:
             run.admit_prune()
         rc = run.run()
@@ -6227,24 +6897,99 @@ def _run_impl(a) -> int:
         if PATH_LOST:
             print("\n" + loss_summary(PATH_LOST, "файлов зеркала"))
         if a.apply and not _VERIFY:
-            try:
-                _write_journal(mirror, run, run.stop,
-                               run.next_seed if not run.seed_cycle_complete else "", run.files_total)
-            except _DiskLimit as exc:
-                if not run.stop:
-                    run.stop = exc.reason
-                    print(f"\n⏹ Stop: {run.stop}")
-                print("web_export: прежний журнал сохранён: новая версия не помещается в бюджет")
             merged = dict(run.old_cache.get("pages") or {})
             merged.update(run.cache.get("pages") or {})
             run.cache["pages"] = merged
             run.cache["seeds"] = dict(seeds)
             if "robots" in run.old_cache:
                 run.cache["robots"] = run.old_cache["robots"]
-            save_cache(run.cache, area=area)
-            save_seeds(seeds, area=area)
-            save_cursor(0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
-                                                           % max(1, len(opt["pages"]))), area=area)
+            next_seed = run.next_seed if not run.seed_cycle_complete else ""
+            # ADR-073 п. 3: при `report-budget` продолжение не подтверждается, `Next`
+            # не ставится — остаётся метка неподтверждённого продолжения. Финальная
+            # замена не делается вовсе: промежуточный образ и есть итог такого прогона.
+            # Курсор при этом фиксируется: обычный повтор читает курсор, а не отчёт.
+            final_report = run.stop != "report-budget"
+            cursor_idx = 0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
+                                                           % max(1, len(opt["pages"])))
+            # ADR-070 п. 11 и ADR-073 п. 3: успех даёт ровно две атомарные замены
+            # отчёта. Первая — полный промежуточный образ, где вместо `**Next:**`
+            # стоит метка неподтверждённого продолжения: она ничего не обещает, пока
+            # курсор не подтверждён. Между заменами фиксируются кэш, seeds и курсор;
+            # финальный образ прежнего формата ставится только после подтверждения
+            # курсора и содержит `Next` ровно этим подтверждённым числом. Отказ первой
+            # замены не двигает ни кэш, ни курсор; отказ кэша или подтверждения курсора
+            # не вызывает финальной замены; отказ финального образа не откатывает
+            # подтверждённый курсор. Каждый из этих сбоев — RC2, а не молчаливый RC0.
+            try:
+                _write_journal(mirror, run, run.stop, "", run.files_total, interim=True)
+            except _DiskLimit as exc:
+                if not run.stop:
+                    run.stop = exc.reason
+                    print(f"\n⏹ Stop: {run.stop}")
+                print("web_export: прежний журнал сохранён: промежуточная версия не "
+                      "помещается в бюджет, кэш и курсор не продвинуты")
+                primary_rc = 2
+                return primary_rc
+            except _ReportRefusal as exc:
+                # Отказ допуска до мутации: прежний образ, кэш и курсор неизменны, RC2.
+                print(f"web_export: {exc.reason}: прежний журнал и курсор сохранены")
+                primary_rc = 2
+                return primary_rc
+            state_error = ""
+            try:
+                save_cache(run.cache, area=area)
+                save_seeds(seeds, area=area)
+            except _DiskLimit as exc:
+                state_error = exc.reason
+            except OSError as exc:
+                state_error = "disk-budget" if _disk_full(exc) else "state-write-failed"
+            if state_error:
+                if not run.stop:
+                    run.stop = state_error
+                    print(f"\n⏹ Stop: {run.stop}")
+                print("web_export: отказ итогового кэша: курсор не записан, "
+                      "промежуточный образ остаётся без `Next`")
+                primary_rc = 2
+                return primary_rc
+            try:
+                cursor_saved = save_cursor(cursor_idx, area=area)
+            except OSError:
+                cursor_saved = False   # подтверждение ниже решает по факту чтения
+            # ADR-070 п. 11: для `Next` нужны обе записи: успех самой записи и строгое
+            # подтверждение перечитанным целым числом. Провал записи (`False` либо
+            # `OSError`) не подтверждён никогда, даже когда старый индекс файла
+            # совпадает с ожидаемым: молчаливый провал записи не двигает курсор, и
+            # NEXT, обещанный таким «подтверждением», вёл бы продолжение не туда.
+            # ADR-073 п. 3: первая причина Stop сохраняется, новая его не подменяет.
+            cursor_ok = cursor_saved and _cursor_confirmed(cursor_idx)
+            if not cursor_ok:
+                if not run.stop:
+                    run.stop = "cursor-unconfirmed"
+                    print(f"\n⏹ Stop: {run.stop}")
+                print("web_export: курсор не подтверждён: продолжение не подтверждено, "
+                      "финальный образ не записан")
+                primary_rc = 2
+                return primary_rc
+            if run.stop and next_seed:
+                # То же сообщение, что и раньше, но после фактического подтверждения:
+                # позиция повтора названа числом, которое перечитано из состояния.
+                print("web_export: курсор сохранён")
+            if final_report:
+                try:
+                    _write_journal(mirror, run, run.stop, next_seed, run.files_total)
+                except _DiskLimit as exc:
+                    if not run.stop:
+                        run.stop = exc.reason
+                        print(f"\n⏹ Stop: {run.stop}")
+                    print("web_export: промежуточный образ сохранён: финальная версия "
+                          "не помещается в бюджет, подтверждённый курсор не откатывается")
+                    primary_rc = 2
+                    return primary_rc
+                except _ReportRefusal as exc:
+                    print(f"web_export: {exc.reason}: промежуточный образ сохранён, "
+                          "финальный не записан, подтверждённый курсор не откатывается")
+                    primary_rc = 2
+                    return primary_rc
         if a.prune and not _VERIFY:
             # A recovery run never reclassifies the just-restored entry for deletion.
             if area and area.prune_recovered:
@@ -7593,33 +8338,190 @@ def _rollback_layout(a) -> int:
     return 0
 
 
+def _unlisted_assets(mirror, folder, names, known, short_names=None):
+    """Различать отдельные имена, но не считать псевдоним того же имени лишним."""
+    import unicodedata
+
+    def key(value):
+        # Ключ лишь выбирает кандидатов. Однобуквенный регистр объединяет
+        # σ/ς, но не смешивает разные жёсткие ссылки ß и ss. Решает сам том.
+        if value.isascii():
+            return value.upper()
+        if os.name != "nt":
+            value = unicodedata.normalize("NFD", value)
+            value = (ch for ch in value if unicodedata.category(ch) != "Cf")
+        return "".join(up if len(up := ch.upper()) == 1 else ch for ch in value)
+
+    aliases = None
+    for name in names:
+        if name in known:
+            continue
+        if aliases is None:
+            # Только для расхождений; работаем в пределах вложений одной страницы.
+            aliases = {}
+            for ref in known.keys() - set(names):
+                if ref and os.path.basename(ref) == ref and ref not in (".", "..") and "\0" not in ref:
+                    aliases.setdefault(key(ref), []).append(ref)
+        for spelling in (name, short_names.get(name)) if short_names else (name,):
+            if not spelling:
+                continue
+            candidates = aliases.get(key(spelling), ())
+            for ref in candidates:
+                if mirror._same_entry(folder, name, ref):
+                    candidates.remove(ref)
+                    break
+            else:
+                continue
+            break
+        else:
+            yield name
+
+
+def _diagnostic_epoch(previous=None):
+    """Наблюдать за созданием и снятием lock, не создавая файлов диагностики."""
+    folder = os.path.dirname(os.path.abspath(LOCK_FILE))
+    while True:
+        try:
+            info = os.stat(folder)
+            break
+        except FileNotFoundError:
+            parent = os.path.dirname(folder)
+            if parent == folder:
+                print(f"web_export: недоступен каталог lock: {folder}")
+                return None
+            folder = parent
+        except OSError as exc:
+            print(f"web_export: не проверен каталог lock: {exc}")
+            return None
+    if os.name == "nt":
+        # st_ctime на Windows обозначает создание, а mtime можно восстановить.
+        # Сравниваем NTFS ChangeTime и ID одного открытого каталога.
+        from web_winfs import WinFS
+        try:
+            win = WinFS()
+            with win.directory(folder) as handle:
+                stamp = folder, win.identity(handle), win.change_time(handle)
+        except OSError as exc:
+            print(f"web_export: не проверен каталог lock: {exc}")
+            return None
+    else:
+        stamp = folder, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+    if previous is not None and previous != stamp:
+        print(f"web_export: изменился каталог lock {LOCK_FILE}, полный обход не подтверждён")
+        return None
+    try:
+        os.lstat(LOCK_FILE)
+    except FileNotFoundError:
+        return stamp
+    except OSError as exc:
+        print(f"web_export: не проверен lock {LOCK_FILE}: {exc}")
+        return None
+    print(f"web_export: lock — не подтверждена доступность зеркала ({LOCK_FILE})")
+    return None
+
+
 def diagnose_tree(a) -> int:
-    """Read-only дерево: страницы, вложения, сироты; без summary/limit."""
-    blocked = web_recovery_path(a.out)
-    if blocked:
-        print(f"web_export: {WEB_RECOVERY_REQUIRED}: {blocked}")
+    """Печатаем по одному каталогу, не строя дерево записей и множество всех путей."""
+    from sources_core import SERVICE_RE
+
+    epoch = _diagnostic_epoch()
+    if epoch is None:
         return 2
     mirror = SiteMirror(a.out)
-    tree = mirror.load_tree()
+
+    def publication_clear():
+        # Пока читается последняя страница, на первой мог появиться маркер.
+        # Обходим только каталоги, без повторного чтения шапок и manifest.
+        for rel, _, _, error in mirror.iter_scan_folders(recovery_only=True):
+            if error:
+                print(f"web_export: {WEB_RECOVERY_REQUIRED}: {rel or '.'}: {error}")
+                return False
+        return _diagnostic_epoch(epoch) is not None
+
+    if not publication_clear():
+        return 2
     print(f"# Дерево {a.out}\n")
-    for pid, rec in sorted(tree.items(), key=lambda kv: kv[1].get("rel", "")):
-        print(f"{rec.get('rel')}  id={pid[:16]}…  status={rec.get('status')}  "
-              f"parent={rec.get('parent') or '-'}  trusted={rec.get('trusted')}")
-        d = rec.get("dir", "")
-        if rec.get("status") == "incomplete":
+    damaged = unreadable = 0
+    for rel, files, assets, error in mirror.iter_scan_folders():
+        if error:
+            print(f"web_export: не читается каталог {rel or '.'}: {error}")
+            unreadable += 1
             continue
-        man = load_manifest(a.out, d)
-        for name, ent in sorted(man.get("assets", {}).items()):
-            print(f"   {ASSET_DIR}/{name}  {ent.get('stored')}  {ent.get('bytes')}б")
-        files_dir = os.path.join(a.out, d, ASSET_DIR)
-        if os.path.isdir(files_dir):
-            for f in sorted(os.listdir(files_dir)):
-                if f != "manifest.json" and f not in man.get("assets", {}):
-                    print(f"   ⚠ неучтённый {ASSET_DIR}/{f}")
-    known = {r.get("rel", "") for r in tree.values()}
-    for rel in mirror.extra_files(known):
-        print(f"⚠ лишний: {rel}")
-    return 0
+        prefix = f"{rel}/" if rel else ""
+        rec = None
+        page = "index.md" in files
+        if page:
+            try:
+                rec = mirror.page_record(rel, diagnostic=True)
+                if rec is None:
+                    raise OSError("путь страницы не подтверждён")
+            except OSError as exc:
+                print(f"web_export: не читается страница {prefix}index.md: {exc}")
+                unreadable += 1
+            else:
+                print(f"{rec['rel']}  id={rec['id'][:16]}…  status={rec['status']}  "
+                      f"parent={rec['parent'] or '-'}  trusted={rec['trusted']}")
+        for name in files:
+            if name not in ("index.md", "manifest.json", mirror.state_name) and not SERVICE_RE.search(name):
+                print(f"⚠ лишний: {prefix}{name}")
+
+        if not assets:
+            continue
+        asset_rel = prefix + ASSET_DIR
+        # Сохраняем написание корня в аргументе CLI, включая системный /var на macOS.
+        folder = os.path.join(os.path.abspath(a.out), asset_rel)
+        try:
+            names = []
+            short_names = {} if os.name == "nt" else None
+            for entry in mirror._scan_entries(folder):
+                if entry.is_file(follow_symlinks=False):
+                    names.append(entry.name)
+                    if short_names is not None and entry.short:
+                        short_names[entry.name] = entry.short
+                elif mirror._scan_leaves.get("manifest.json", (None,))[0] == entry.name:
+                    # Проверить тип при открытии; не терять остальные имена из-за плохого manifest.
+                    names.append(entry.name)
+            mirror._canonical_name(folder, names, "manifest.json")
+            manifest = "manifest.json" in names
+            if manifest:
+                names.remove("manifest.json")
+            names.sort()
+        except OSError as exc:
+            print(f"web_export: не читается каталог {asset_rel}: {exc}")
+            unreadable += 1
+            continue
+        # Проверяем manifest даже без index.md. Само расположение в корне
+        # не подтверждает принадлежность файла общему хранилищу.
+        known = {}
+        if manifest:
+            man, why = _read_manifest(a.out, rel, diagnostic=mirror)
+            if why:
+                damaged += 1
+                print(f"   ⚠ manifest: {why}")
+                if page:
+                    continue
+            else:
+                if not rel and man.get("shared") is True:
+                    continue
+                known = man["assets"]
+        if not page:
+            for name in names:
+                print(f"⚠ сирота: {asset_rel}/{name}")
+        elif rec is not None and rec["status"] != "incomplete":
+            for name, ent in sorted(known.items()):
+                print(f"   {ASSET_DIR}/{name}  {ent.get('stored')}  {ent.get('bytes')}б")
+            try:
+                for name in _unlisted_assets(mirror, folder, names, known, short_names):
+                    print(f"   ⚠ неучтённый {ASSET_DIR}/{name}")
+            except OSError as exc:
+                print(f"web_export: не проверены вложения {asset_rel}: {exc}")
+                unreadable += 1
+    if _diagnostic_epoch(epoch) is None:
+        return 2
+    if damaged or unreadable:
+        print(f"\nweb_export: повреждённых manifest'ов: {damaged}, ошибок чтения: {unreadable} — дерево показано не полностью")
+        return 2
+    return 0 if publication_clear() else 2
 
 def main() -> int:
     global _VERIFY
@@ -7650,7 +8552,17 @@ def main() -> int:
                     help="откат переноса по карте (--migrate-layout --rollback)")
     ap.add_argument("--diagnose-tree", action="store_true",
                     help="read-only: показать дерево страниц, вложений и сирот")
+    ap.add_argument("--compact-report", action="store_true",
+                    help="компактная отбивка разделителей в строках данных отчёта "
+                         "(только обычный Apply; RFC 0020 §4.2)")
     a = ap.parse_args()
+    # Компактная отбивка меняет записанный журнал, а dry-run журнал не пишет: режим без
+    # действия объявляется прямо, а не молча.
+    if a.compact_report and (not a.apply or a.prune or a.migrate_layout or a.rollback
+                             or a.verify):
+        print("web_export: --compact-report только для обычного Apply: не с dry-run, prune, "
+              "migrate, rollback или --verify")
+        return 2
     if a.migrate_layout:
         return migrate_layout(a)
     if a.diagnose_tree:
@@ -7659,14 +8571,32 @@ def main() -> int:
         class VerifyFailed(Exception):
             pass
 
+        goal = a.out
+
         def verify_once(out):
             rc = run(argparse.Namespace(out=out, apply=True, prune=False))
             if rc:
                 raise VerifyFailed(rc)
 
+        def verify_admit(temp_root):
+            """Допуск `--verify` до создания temp (RFC 0020 §4.3, B04).
+
+            Корень temp известен заранее, поэтому томы и границы сверяются до первой
+            записи. Штатная цель передаётся исходным `--out`: внутри копий `a.out`
+            заменён на каталог копии, и цель оттуда не видна.
+
+            Пределы `--verify` (§4.6) применяются здесь же: граница копии обязана
+            считаться из тех же `opt["run"]`, с которыми копии потом побегут, иначе
+            допуск проверяет одну границу, а прогон живёт по другой.
+            """
+            opt = web_config(config_text())
+            _verify_limits(opt)
+            refused, _rows = verify_disk_admission(opt, goal, temp_root)
+            return refused
+
         _VERIFY = True
         try:
-            return verify(verify_once)
+            return verify(verify_once, admit=verify_admit)
         except VerifyFailed as exc:
             return exc.args[0]
         finally:
@@ -7698,6 +8628,33 @@ def _cursor_state():
 
 def load_cursor():
     return _cursor_state()[0]
+
+
+def _cursor_confirmed(idx) -> bool:
+    """Курсор подтверждён: файл перечитан и содержит ровно записанное число.
+
+    ADR-070 п. 11: `Next` в отчёте обещает продолжение от подтверждённого курсора,
+    а поглощённая ошибка и значение по умолчанию при чтении фиксацию не
+    подтверждают. Поэтому читается сам файл, а не `load_cursor`: отсутствующий или
+    битый файл даёт 0 по умолчанию, и для завершённого цикла (индекс 0) это было бы
+    подтверждением несуществующей записи.
+    """
+    try:
+        with open(os.path.join(STATE_DIR, "web_cursor.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    # Строгое подтверждение: ровно записанное ЦЕЛОЕ число. Строка, float и bool
+    # молча приводились бы `int(...)` и подтверждали позицию, которой в состоянии
+    # нет; `interrupted` означает прерванный курсор, а не подтверждённое продолжение.
+    value = data.get("next_seed")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    if data.get("interrupted") is True:
+        return False
+    return value == int(idx)
 
 
 def save_cursor(idx, *, interrupted=False, area=None):

@@ -27,6 +27,7 @@ from pathlib import Path
 from unittest import SkipTest
 from unittest.mock import patch
 
+import functools
 from harness import KIT, SCRIPTS, test
 
 
@@ -34,6 +35,26 @@ def _w():
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
     return importlib.import_module("web_export")
+def _sigint_default(fn):
+    """Проверка шлёт SIGINT своему процессу: распорядитель сигналом обязан быть штатным.
+
+    Фоновый запуск прогона (неинтерактивная оболочка POSIX ставит фоновому заданию
+    `SIG_IGN`) приходит с проигнорированным SIGINT: `raise_signal(SIGINT)` не делает
+    ничего, а проверка падает на чужом симптоме — `rc` без 130 или `TypeError` на
+    неразобранном свидетельстве карантина. Штатный распорядитель ставится на время
+    проверки, найденный возвращается: проверка перестаёт зависеть от способа запуска.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        saved = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            signal.signal(signal.SIGINT, saved)
+
+    return wrapper
 
 
 def _on_mutation(operation, hook):
@@ -532,6 +553,130 @@ def _disk_fault(tmp, fault, *, after_replace, final=False):
 def test_web_disk_enospc(tmp):
     rc, text = _disk_fault(tmp, OSError(errno.ENOSPC, "synthetic ENOSPC"), after_replace=False)
     assert rc == 2 and "Stop: disk-budget" not in text, text
+@contextlib.contextmanager
+def _short_page_write(origin):
+    """Короткая запись стадии страниц: `write` возвращает меньше байт, чем попросили.
+
+    Отличается от `test_web_disk_enospc`: там отказывает ОС (`errno=ENOSPC`), здесь запись
+    обрывается без ошибки ОС и движок обязан заметить это сам. Метка происхождения пишется в
+    `origin`, чтобы отказ нельзя было выдать за нативный ENOSPC (§6: «короткую запись вводит
+    отдельная фикстура с отметкой происхождения, даже если код оборачивает её в ENOSPC»).
+    """
+    W = _w()
+    original = W._PageStage._create
+    seen = []
+
+    def create(self, target):
+        handle = original(self, target)
+        real = handle.write
+
+        def write(block):
+            seen.append(len(block))
+            if len(seen) == 2:
+                origin.append(("_PageStage", len(block)))
+                return real(block[:1])
+            return real(block)
+
+        handle.write = write
+        return handle
+
+    with patch.object(W._PageStage, "_create", create):
+        yield seen
+@contextlib.contextmanager
+def _short_body_write(origin, stage_root):
+    """Короткая запись тела вложения в `_StagedBody` (тот же признак, другой писатель).
+
+    Фикстура транспорта подменяет `_call_get`, поэтому тело вложения до `_StagedBody._flush`
+    в прогоне не доходит: потоковый писатель включается только у настоящего HTTP-ответа.
+    Проверка бьёт по этому писателю напрямую, с отметкой происхождения.
+    """
+    W = _w()
+    stage_root.mkdir(parents=True, exist_ok=True)
+
+    class Stage:
+        added = 0
+        pending = {}
+
+        def _path(self, name):
+            return str(stage_root / name)
+
+        def _disk_room(self, scopes):
+            return 10 * 1024 * 1024
+
+        def _create(self, target):
+            return os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                             "wb", buffering=0)
+
+        def _add(self, *args, **kwargs):
+            pass
+
+        class area:
+            @staticmethod
+            def unlink(path):
+                pass
+
+    stage = Stage()
+    body = W._StagedBody(stage, "asset-0", ".jpg", lambda: None)
+    body._open()
+    handle = body.file
+    real = handle.write
+
+    def write(block):
+        origin.append(("_StagedBody", len(block)))
+        return real(block[:1])
+
+    handle.write = write
+    try:
+        yield body
+    finally:
+        body.file = None
+        body.path = None
+@test
+def test_web_short_write_is_refused_as_enospc_and_keeps_the_previous_bundle(tmp):
+    """Короткая запись стадии страниц: RC2, прежний комплект байт в байт, курсор не продвинут."""
+    W = _w()
+    seed, cfg, folder = _disk_fixture(tmp)
+    names = ("one.jpg", "two.jpg", "three.jpg")
+    routes = {seed: _page_links(*(f"/{name}" for name in names)),
+              **{seed + name: name.encode() for name in names}}
+    before = _bundle(folder)
+    log = folder.parent / "update_log.md"
+    prev_log = log.read_bytes()
+    cursor = tmp / "p" / ".aurora/state/web_cursor.json"
+    prev_cursor = cursor.read_text() if cursor.exists() else None
+    origin = []
+    with _short_page_write(origin) as seen:
+        rc, out, text = _run(tmp, cfg, routes, argv=("--apply", "--prune"))
+    assert origin and origin[0][0] == "_PageStage", (origin, seen, text)
+    assert rc == 2, text
+    assert "ENOSPC" in text and "Stop: disk-budget" not in text, text
+    assert _bundle(folder) == before, (rc, text)
+    assert log.read_bytes() == prev_log
+    assert not list(out.rglob("*.part")) and not list(out.glob(".web-stage-*"))
+    if prev_cursor is None:
+        assert not cursor.exists()
+    else:
+        assert cursor.read_text() == prev_cursor
+    retry_rc, _, retry_text = _run(tmp, cfg, routes)
+    assert retry_rc == 0, retry_text
+    assets = json.loads((folder / "_files/manifest.json").read_text())["assets"]
+    assert {row["url"] for row in assets.values()} == {seed + name for name in names}
+    for name, row in assets.items():
+        data = (folder / "_files" / name).read_bytes()
+        assert row["bytes"] == len(data) and row["sha256"] == W._sha256_bytes(data)
+@test
+def test_web_short_write_in_asset_body_is_refused_as_enospc(tmp):
+    """Короткая запись тела вложения: та же отбраковка, происхождение — фикстура, не ОС."""
+    W = _w()
+    origin = []
+    with _short_body_write(origin, tmp / "body-stage") as body:
+        try:
+            body.write(b"x" * 65536)
+            raise AssertionError("короткая запись тела не отбракована")
+        except W._AssetStageIO as exc:
+            assert exc.error.errno == errno.ENOSPC, exc.error
+            assert "short write" in str(exc.error), exc.error
+    assert origin and origin[0][0] == "_StagedBody", origin
 
 
 @test
@@ -1081,7 +1226,7 @@ def test_web_disk_unconfirmed_header_rollback_blocks_all_readers(tmp):
     audit = importlib.import_module("sync_audit")
     assert not build_plan.is_source_file(str(index))
     assert kb_trust.declared_trust(str(index)) is False
-    pages, blocked, _ = audit._site_inventory(str(root), "update_log.md")
+    pages, blocked, *_ = audit._site_inventory(str(root), "update_log.md")
     assert not pages and blocked == {folder.name}
     _assert_public_recovery(tmp, cfg, routes, index)
     stage = tmp / "p/.aurora/state/web-stage"
@@ -1704,6 +1849,26 @@ def test_web_domain_boundary(tmp: Path):
     assert policy("a.github.io", 443) and not policy("b.github.io", 443)
     same = W._domain_policy("https://site.example/", "same_origin")
     assert same("site.example", 443) and not same("other.example", 443)
+@test
+def test_web_psl_snapshot_matches_declared_hash(tmp: Path):
+    """Проверяем байты снимка PSL: успешный разбор сам по себе не доказывает целостность."""
+    AC = importlib.import_module("aurora_common")
+    raw = Path(AC.PSL_FILE).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == AC.PSL_SHA256, (
+        "снимок public_suffix_list.dat не соответствует PSL_SHA256")
+    head = raw.decode("utf-8").splitlines()
+    version = [line for line in head if line.startswith("// VERSION:")]
+    assert version and version[0].split(": ", 1)[1] == AC.PSL_VERSION, version
+    # Комментарий `// <имя> :` обязан называть тот же суффикс, что и запись ниже:
+    # порча имени в комментарии не меняет разбор, но делает снимок нечитаемым.
+    for i, line in enumerate(head):
+        name = re.fullmatch(r"// ([a-z0-9*-]+) : .*", line)
+        if not name or i + 1 >= len(head):
+            continue
+        url = re.fullmatch(r"// https://www\.iana\.org/domains/root/db/([a-z0-9-]+)\.html",
+                           head[i + 1])
+        if url:
+            assert url.group(1) == name.group(1), (i + 1, line, head[i + 1])
 
 
 @test
@@ -2826,6 +2991,7 @@ def test_web_foreign_posix_prune_migrates_verified_legacy_receipt(tmp):
 
 
 @test
+@_sigint_default
 def test_web_disk_posix_prune_sigint_after_migrating_confirmed_quarantine(tmp):
     W = _w()
     with _posix_prune_fixture(tmp) as (path, apply):
@@ -3026,6 +3192,7 @@ def test_web_symlink_posix_prune_requires_controlled_rmdir_parent(tmp):
 
 
 @test
+@_sigint_default
 def test_web_disk_posix_prune_sigint_during_recovery(tmp):
     W = _w()
     for when in ('before', 'after'):
@@ -3058,6 +3225,7 @@ def test_web_disk_posix_prune_sigint_during_recovery(tmp):
 
 
 @test
+@_sigint_default
 def test_web_disk_posix_prune_sigint_restores_and_retries(tmp):
     W = _w()
     for window in ('mkdir', 'origin', 'rename', 'restore'):
@@ -3108,6 +3276,7 @@ def test_web_disk_posix_prune_sigint_restores_and_retries(tmp):
 
 
 @test
+@_sigint_default
 def test_web_symlink_posix_prune_rejects_new_directory_at_old_path(tmp):
     W = _w()
     for changed in ('mirror', 'parent'):
@@ -3161,6 +3330,7 @@ def test_web_symlink_posix_prune_rejects_new_directory_at_old_path(tmp):
 
 
 @test
+@_sigint_default
 def test_web_symlink_posix_prune_rechecks_confirmed_origin_after_sigint(tmp):
     W = _w()
     for changed in ('mirror', 'parent'):
@@ -3175,8 +3345,11 @@ def test_web_symlink_posix_prune_rechecks_confirmed_origin_after_sigint(tmp):
             write = W._PublicationArea._write_prune_receipt
 
             def interrupt(area, *args, **kwargs):
-                write(area, *args, **kwargs)
+                # Возврат обязателен: движок разбирает пару-свидетельство (`receipt, _ = proof`),
+                # а обёртка без `return` отдаёт `None` — и вместо прерывания выходит `TypeError`.
+                proof = write(area, *args, **kwargs)
                 signal.raise_signal(signal.SIGINT)
+                return proof
 
             with patch.object(W._PublicationArea, '_write_prune_receipt', interrupt):
                 rc, _, text = apply()
@@ -3944,6 +4117,7 @@ def test_web_fuses_deadline_batches_chunked_attachment_and_rolls_back_flush(tmp)
 
 
 @test
+@_sigint_default
 def test_web_fuses_deadline_staging_failure_reports_disk_error_and_first_stop(tmp):
     W = _w()
     clock = [0.0]
@@ -4092,6 +4266,7 @@ def test_web_fuses_deadline_cli_minutes_bounds(tmp):
 
 
 @test
+@_sigint_default
 def test_web_fuses_deadline_unknown_apply_report_matrix(tmp):
     W = _w()
     old = True
@@ -4457,6 +4632,7 @@ def test_web_fuses_deadline_crawl_delay_has_stable_status_without_publishing(tmp
 
 
 @test
+@_sigint_default
 def test_web_fuses_deadline_late_attachment_preserves_bundle(tmp):
     W = _w()
     clock = [0.0]
@@ -4820,6 +4996,7 @@ def test_web_fuses_deadline_rechecks_after_real_trace_emit(tmp):
 
 
 @test
+@_sigint_default
 def test_web_fuses_deadline_retry_backoff_sigint_is_prompt_and_releases_writer(tmp):
     from threading import Event, Thread
     from time import monotonic
@@ -6810,6 +6987,1430 @@ def test_web_site_contracts(tmp: Path):
     assert "неучтённый" in tree or "лишний" in tree, tree
     assert "summary" not in tree.lower() and "обрезано" not in tree, tree
     assert "inc/index.md" in tree and "status=incomplete" in tree, tree
+
+
+@test
+def test_web_diagnose_tree_refuses_broken_manifest(tmp: Path):
+    """AC-5: битый manifest не сворачивается в «пусто», а обход не материализует дерево.
+
+    До правки `diagnose_tree` звал `load_manifest`, который при битом JSON возвращает
+    тот же пустой результат, что у страницы без вложений: диагностика печатала
+    «вложений нет» и выходила с RC0. Здесь тот же зонд обязан дать RC2 и назвать файл.
+    Второе требование — потоковость: обход обязан читать страницы по одной, иначе на
+    100k страниц он держит в памяти все записи разом.
+    """
+    W = _w()
+    out = tmp / "site"
+    out.mkdir(parents=True)
+
+    def page(rel: str, ident: str, state: str = "complete") -> None:
+        p = out / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"---\nid: {ident}\nsource_kind: web\nstatus: {state}\n---\n\n# {ident}\n",
+                     encoding="utf-8")
+
+    page("good/index.md", "G1")
+    page("bad/index.md", "B1")
+    page("shape/index.md", "S1")
+    page("unfinished/index.md", "I1", "incomplete")
+    for folder in ("good", "bad", "shape", "unfinished"):
+        (out / folder / "_files").mkdir(parents=True, exist_ok=True)
+    (out / "good" / "_files" / "manifest.json").write_text(json.dumps(
+        {"version": 2, "shared": False,
+         "assets": {"ok.pdf": {"sha256": "0", "url": "https://site.example/ok.pdf",
+                               "stored": "copy"}}}), encoding="utf-8")
+    (out / "bad" / "_files" / "manifest.json").write_text("{broken", encoding="utf-8")
+    # Подходящая форма снаружи, но значения не словари: это тоже испорченный manifest.
+    (out / "shape" / "_files" / "manifest.json").write_text(
+        json.dumps({"version": 2, "assets": {"x": "не-словарь"}}), encoding="utf-8")
+    unfinished = out / "unfinished" / "_files" / "manifest.json"
+    unfinished.write_text("{broken too", encoding="utf-8")
+
+    # Потоковость проверяется структурно, а не по RSS: если обход вернётся к
+    # `load_tree`, счётчик вырастет и тест упадёт до правки.
+    from sources_core import SiteMirror
+    materialized = []
+    real_load_tree = SiteMirror.load_tree
+
+    def spy_load_tree(self):
+        materialized.append(True)
+        return real_load_tree(self)
+
+    SiteMirror.load_tree = spy_load_tree
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    finally:
+        SiteMirror.load_tree = real_load_tree
+    text = buf.getvalue()
+
+    assert rc == 2, f"битый manifest скрыт, RC={rc}\n{text}"
+    assert "bad/_files/manifest.json" in text, f"битый manifest не назван:\n{text}"
+    assert "shape/_files/manifest.json" in text, f"manifest неподходящей формы не назван:\n{text}"
+    assert "unfinished/_files/manifest.json" in text, f"битый manifest незавершённой страницы скрыт:\n{text}"
+    assert "повреждённых manifest'ов: 3" in text, text
+    assert "ok.pdf" in text, f"исправная страница не показана:\n{text}"
+    assert not materialized, "диагностика материализовала всё дерево через load_tree"
+
+    # Исправное зеркало остаётся RC0: отказ обязан быть именно на повреждении.
+    (out / "bad" / "_files" / "manifest.json").write_text(
+        json.dumps({"version": 2, "shared": False, "assets": {}}), encoding="utf-8")
+    (out / "shape" / "_files" / "manifest.json").write_text(
+        json.dumps({"version": 2, "assets": {}}), encoding="utf-8")
+    unfinished.write_text(json.dumps({"assets": {"hidden.pdf": {"stored": "copy"}}}), encoding="utf-8")
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        rc_ok = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    assert rc_ok == 0, f"исправное зеркало отвергнуто: RC={rc_ok}\n{buf2.getvalue()}"
+    assert "hidden.pdf" not in buf2.getvalue(), "незавершённая страница раскрыла вложения"
+
+
+@test
+def test_web_diagnose_tree_emits_pages_during_walk_and_uses_one_manifest_snapshot(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    for name in ("a", "z"):
+        folder = out / name
+        (folder / "_files").mkdir(parents=True)
+        (folder / "index.md").write_text(f"---\nid: {name}\nsource_kind: web\nstatus: complete\n---\nbody\n")
+    manifest = out / "a" / "_files" / "manifest.json"
+    manifest.write_text(json.dumps({"assets": {"original.pdf": {"stored": "copy"}}}))
+    text = io.StringIO()
+    # Проверки восстановления до и после единственного прохода с чтением данных.
+    visits = []
+    scan = W.SiteMirror._scan_directory
+    def observe(mirror, path):
+        if os.path.normpath(path) == str(out / "z"):
+            visits.append("a/index.md" in text.getvalue())
+        return scan(mirror, path)
+    load = W._read_manifest
+    def after_read(root, directory, **kwargs):
+        snap = load(root, directory, **kwargs)
+        if directory == "a":
+            manifest.write_text(json.dumps({"assets": {"replacement.pdf": {"stored": "copy"}}}))
+        return snap
+    with patch.object(W.SiteMirror, "_scan_directory", observe), patch.object(W, "_read_manifest", after_read), contextlib.redirect_stdout(text):
+        assert W.diagnose_tree(argparse.Namespace(out=str(out))) == 0
+    assert "original.pdf" in text.getvalue() and "replacement.pdf" not in text.getvalue()
+    assert visits == [False, True, True], "потеряна потоковость или нарушены границы проходов"
+
+
+@test
+def test_web_diagnose_tree_shows_orphaned_files_exactly_once(tmp: Path):
+    """AC-5: `_files` без страницы-владельца виден как сирота и ровно один раз.
+
+    Постраничный обход идёт от `index.md` и `_files` исключает, а общий список
+    лишнего прячет всё содержимое вложений: до правки вложения осиротевшей папки
+    не показывались никогда. Здесь сирота обязана быть названа один раз, дублей у
+    живых страниц нет, карантин и за корень зеркала обход не заглядывает.
+    """
+    W = _w()
+    out = tmp / "site"
+    for name in ("a", "gone"):
+        folder = out / name
+        (folder / "_files").mkdir(parents=True)
+    (out / "a" / "index.md").write_text(
+        "---\nid: a\nsource_kind: web\nstatus: complete\n---\nbody\n", encoding="utf-8")
+    (out / "a" / "_files" / "manifest.json").write_text(json.dumps(
+        {"version": 2, "shared": False, "assets": {"live.pdf": {"stored": "copy"}}}),
+        encoding="utf-8")
+    (out / "a" / "_files" / "live.pdf").write_bytes(b"pdf")
+    (out / "gone" / "_files" / "orphan.pdf").write_bytes(b"pdf")
+    (out / "gone" / "_files" / "manifest.json").write_text(json.dumps(
+        {"version": 2, "shared": False, "assets": {}}), encoding="utf-8")
+    # Карантинные `_files` за точечными каталогами обход не трогает.
+    (out / ".pre-tree" / "_files").mkdir(parents=True)
+    (out / ".pre-tree" / "_files" / "hidden.pdf").write_bytes(b"pdf")
+    (out / ".web-stage-prune-0123456789abcdef01234567" / "_files").mkdir(parents=True)
+    (out / ".web-stage-prune-0123456789abcdef01234567" / "_files" / "pruned.pdf").write_bytes(b"pdf")
+
+    opened = []
+    real_scan = W.SiteMirror._scan_directory
+
+    def spy_scan(mirror, top):
+        opened.append(str(top))
+        return real_scan(mirror, top)
+
+    text = io.StringIO()
+    with patch.object(W.SiteMirror, "_scan_directory", spy_scan), contextlib.redirect_stdout(text):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    out_text = text.getvalue()
+
+    assert rc == 0, out_text
+    assert out_text.count("⚠ сирота: gone/_files/orphan.pdf") == 1, \
+        f"сирота должна быть названа ровно один раз:\n{out_text}"
+    assert "live.pdf" not in "\n".join(l for l in out_text.splitlines() if "сирота" in l), \
+        f"вложение живой страницы названо сиротой:\n{out_text}"
+    assert "hidden.pdf" not in out_text and "pruned.pdf" not in out_text, \
+        f"карантина за точечными каталогами показана:\n{out_text}"
+    assert "gone/_files/manifest.json" not in out_text, \
+        f"манифест вложений назван сиротой:\n{out_text}"
+    assert "лишний" not in out_text, f"сирота ушла в общий список лишнего:\n{out_text}"
+    # За корень зеркала не заходим: каждая цель обхода — само зеркало или его
+    # потомок (по realpath: ссылка не выводит за границу).
+    root_real = os.path.realpath(str(out))
+    assert all(os.path.realpath(p) == root_real
+               or os.path.realpath(p).startswith(root_real + os.sep)
+               for p in opened), opened
+
+
+@test
+def test_flat_mirror_keeps_literal_backslash_in_posix_names(tmp: Path):
+    if os.name == "nt":
+        raise SkipTest("обратная косая черта — разделитель пути на Windows")
+    from sources_core import BoardMirror
+    folder = tmp / "flat"
+    folder.mkdir()
+    name = r"a\b.md"
+    (folder / name).write_text("content", encoding="utf-8")
+    assert BoardMirror(str(folder)).disk_rels() == [name]
+
+
+@test
+def test_web_diagnose_tree_case_sensitive_orphan_stays_visible(tmp: Path):
+    """AC-5: `OLD/index.md` не присваивает `_files` папки `old` ни на каком томе.
+
+    casefold()-сверка владельца считала `old/_files` вложениями страницы `OLD` и
+    прятала сироту `old/_files/lost.pdf`. Проверка идёт двумя половинами:
+
+    1. На томе, различающем регистр, обе папки разные: сирота обязана быть названа.
+    2. На томе без различия регистра это одна и та же страница с живым вложением.
+    """
+    W = _w()
+    out = tmp / "site"
+    (out / "OLD").mkdir(parents=True)
+    (out / "OLD" / "index.md").write_text(
+        "---\nid: old-page\nsource_kind: web\nstatus: complete\n---\nbody\n",
+        encoding="utf-8")
+    (out / "old" / "_files").mkdir(parents=True)
+    (out / "old" / "_files" / "lost.pdf").write_bytes(b"pdf")
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = text.getvalue()
+    assert rc == 0, body
+    assert "OLD/index.md" in body, f"страница не показана:\n{body}"
+    if _case_sensitive(tmp):
+        # Том различает регистр: `old/_files` — чужая папка, сирота видна.
+        assert body.count("⚠ сирота: old/_files/lost.pdf") == 1, \
+            f"сирота за другим регистром спрятана или задвоена:\n{body}"
+    else:
+        assert "сирота" not in body and body.count("_files/lost.pdf") == 1, body
+
+
+def _diagnostic_dir_alias(alias, target):
+    if os.name == "nt":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", alias, target], check=True,
+                       stdout=subprocess.DEVNULL)
+    else:
+        alias.symlink_to(target, target_is_directory=True)
+
+
+@test
+def test_web_diagnose_tree_never_follows_directory_links(tmp: Path):
+    """AC-5: диагностика не идёт за directory symlink/junction/reparse.
+
+    Вложения живой страницы могут лежать по ссылке на `_files`, а ссылка может вести
+    наружу зеркала или вложенным каталогом. Ни одна такая цель не обходится и не
+    выдаётся ни сиротой, ни вложением, ни «лишним».
+    """
+    W = _w()
+    out = tmp / "site"
+    outside = tmp / "outside"
+    outside.mkdir()
+    (outside / "alien.pdf").write_bytes(b"pdf")
+    # Живая страница с `_files`, ушедшим в ссылку на чужое дерево.
+    page = out / "live"
+    (page / "_files").parent.mkdir(parents=True)
+    (page / "index.md").write_text(
+        "---\nid: live\nsource_kind: web\nstatus: complete\n---\nbody\n", encoding="utf-8")
+    _diagnostic_dir_alias(page / "_files", outside)
+    # Вложенный каталог-ссылка с `_files` внутри цели.
+    (out / "nested").mkdir()
+    _diagnostic_dir_alias(out / "nested" / "link", outside)
+    # Прямая ссылка на `_files` каталога без страницы.
+    (out / "nopage").mkdir()
+    _diagnostic_dir_alias(out / "nopage" / "_files", outside)
+
+    opened = []
+    real_scan = W.SiteMirror._scan_directory
+
+    def spy_scan(mirror, top):
+        opened.append(str(top))
+        return real_scan(mirror, top)
+
+    text = io.StringIO()
+    with patch.object(W.SiteMirror, "_scan_directory", spy_scan), contextlib.redirect_stdout(text):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = text.getvalue()
+    assert rc == 0, body
+    assert "live/index.md" in body, f"живая страница потерялась:\n{body}"
+    assert "alien.pdf" not in body, f"цель ссылки показана:\n{body}"
+    assert "⚠" not in body or "лишний" not in body, f"ссылка ушла в сироты/лишние:\n{body}"
+    # За ссылки не заходим: ни одна цель обхода не лежит под целью симлинка.
+    outside_real = os.path.realpath(str(outside))
+    assert all(not (os.path.realpath(p) == outside_real
+                    or os.path.realpath(p).startswith(outside_real + os.sep))
+               for p in opened), opened
+
+
+@test
+def test_web_diagnose_tree_literal_backslash_is_one_name(tmp: Path):
+    """AC-5: каталог с буквальной обратной косой чертой — один каталог, не вложенный путь.
+
+    На macOS «a\\b» и «a/b» — разные имена, и замена обратного слеша на `/` выбирала
+    бы чужую страницу или теряла вложения одного из двух каталогов.
+    """
+    if os.name == "nt":
+        raise SkipTest("обратная косая черта — разделитель пути на Windows")
+    W = _w()
+    out = tmp / "site"
+    literal = out / r"lit\eral"          # имя каталога с обратной косой чертой
+    nested = out / "lit" / "eral"        # настоящая вложенная страница
+    for folder in (literal, nested):
+        (folder / "_files").mkdir(parents=True)
+        (folder / "index.md").write_text(
+            "---\nid: p\nsource_kind: web\nstatus: complete\n---\nbody\n", encoding="utf-8")
+        (folder / "_files" / "own.pdf").write_bytes(b"pdf")
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = text.getvalue()
+    assert rc == 0, body
+    assert f"lit\\eral/index.md" in body and "lit/eral/index.md" in body, \
+        f"две разные папки слиты в одну:\n{body}"
+    # Вложения каждой папки показываются под своей папкой, без подмены разделителя.
+    assert body.count("_files/own.pdf") == 2, body
+
+
+def _case_sensitive(folder) -> bool:
+    probe = folder / "case-probe"
+    probe.mkdir(exist_ok=True)
+    try:
+        (probe / "A").write_text("", encoding="utf-8")
+        return (probe / "a").exists() is False
+    finally:
+        import shutil as _sh
+        _sh.rmtree(probe, ignore_errors=True)
+
+
+@test
+def test_web_diagnose_tree_late_scandir_failure_gives_path_and_rc2(tmp: Path):
+    """AC-5: отказ `scandir` в ходе обхода — понятный путь и RC2, а не тихий пропуск.
+
+    Ревизия r5 молча глотала OSError от `scandir`/`stat` и показывала дерево как
+    целое: кусок зеркала терялся без следа. Здесь обход стартует по целому дереву,
+    а один вложенный каталог перестаёт читаться уже после предпроверки восстановления;
+    диагностика обязана назвать путь и дать RC2.
+    """
+    W = _w()
+    out = tmp / "site"
+    (out / "a" / "_files").mkdir(parents=True)
+    (out / "a" / "index.md").write_text(
+        "---\nid: a\nsource_kind: web\nstatus: complete\n---\nbody\n", encoding="utf-8")
+    locked = out / "a" / "sub"
+    locked.mkdir()
+    (locked / "index.md").write_text(
+        "---\nid: sub\nsource_kind: web\nstatus: complete\n---\nbody\n", encoding="utf-8")
+
+    # Отказ только на цели основного обхода: предпроверка восстановления проходит
+    # первым вызовом, а падает второй (уже в ходе вывода дерева).
+    real_scan = W.SiteMirror._scan_directory
+    calls = {"n": 0}
+
+    def flaky(mirror, path):
+        if os.path.normpath(path) == os.path.normpath(locked):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_scan(mirror, path)
+
+    text = io.StringIO()
+    with patch.object(W.SiteMirror, "_scan_directory", flaky), contextlib.redirect_stdout(text):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = text.getvalue()
+    assert rc == 2, f"отказ каталога скрыт, RC={rc}\n{body}"
+    assert "a/sub" in body, f"путь отказа не назван:\n{body}"
+    assert "не читается каталог" in body, f"отказ не оформлен как отказ:\n{body}"
+
+
+@test
+def test_web_diagnose_tree_nested_alias_not_followed(tmp: Path):
+    """AC-5: вложенная ссылка-каталог внутри зеркала не обходится и не дублирует страницу.
+
+    Ссылка может вести не наружу, а на другую папку того же зеркала. Переход в такой
+    каталог удвоил бы страницу и вложения; обход отсекает ссылку до перехода
+    (`follow_symlinks=False`), поэтому цель видна ровно под своим literal-именем.
+    """
+    W = _w()
+    out = tmp / "site"
+    (out / "real" / "_files").mkdir(parents=True)
+    (out / "real" / "index.md").write_text(
+        "---\nid: real\nsource_kind: web\nstatus: complete\n---\nbody\n", encoding="utf-8")
+    (out / "real" / "_files" / "doc.pdf").write_bytes(b"pdf")
+    # Вложенная ссылка-каталог на существующую папку зеркала: не цель обхода.
+    _diagnostic_dir_alias(out / "alias", out / "real")
+
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = text.getvalue()
+    assert rc == 0, body
+    assert "real/index.md" in body, f"страница потерялась:\n{body}"
+    assert "alias/index.md" not in body, f"вложенная ссылка обошла страницу:\n{body}"
+    # Страница показана ровно один раз: ссылка не создала вторую запись.
+    assert body.count("index.md  id=real") == 1, f"страница задвоена:\n{body}"
+
+
+@test
+def test_web_diagnose_tree_one_scandir_per_folder(tmp: Path):
+    """AC-5: обход диагностики делает по одному `scandir` на каталог, без повторного чтения родителя.
+
+    Контроль объёма работы на соседних страницах: каждая папка (и корень, и каждая
+    страница) читается обходом ровно один раз. Повторный `scandir` родителя на
+    каждый каталог — это квадратичный обход, который r6 запрещает.
+    """
+    W = _w()
+    out = tmp / "site"
+    for i in range(4):
+        name = f"p{i}"
+        (out / name / "_files").mkdir(parents=True)
+        (out / name / "index.md").write_text(
+            f"---\nid: {name}\nsource_kind: web\nstatus: complete\n---\nbody\n",
+            encoding="utf-8")
+
+    from sources_core import SiteMirror
+    real_scan = SiteMirror._scan_directory
+    counts: dict = {}
+
+    def counting(mirror, path):
+        key = os.path.basename(str(path))
+        counts[key] = counts.get(key, 0) + 1
+        return real_scan(mirror, path)
+
+    # Считаем только обход диагностики, без предпроверки восстановления: она идёт
+    # отдельным проходом и к объёму работы обхода отношения не имеет.
+    mirror = SiteMirror(str(out))
+    with patch.object(SiteMirror, "_scan_directory", counting):
+        folders = list(mirror.iter_scan_folders())
+    assert [f[0] for f in folders] == sorted(f[0] for f in folders), \
+        f"обход не в стабильном лексическом порядке: {[f[0] for f in folders]}"
+    # Каждый каталог обхода прочитан ровно один раз: корень и каждая страница.
+    assert all(v == 1 for v in counts.values()), \
+        f"каталог прочитан обходом более одного раза: {counts}"
+    assert counts.get("site", 0) == 1 and all(counts.get(f"p{i}", 0) == 1 for i in range(4)), counts
+
+
+@test
+def test_web_diagnose_tree_does_not_change_asset_dirs(tmp: Path):
+    """AC-5: переписанный обход не меняет поведение `_asset_dirs`/`_page_dirs`/`page_dirs`.
+
+    Регрессия на соседние потребители: диагностика теперь идёт своим обходом, но
+    списки вложений, страниц и папок-страниц для остальных читателей остаются теми же.
+    """
+    W = _w()
+    from sources_core import SiteMirror
+    out = tmp / "site"
+    for name in ("a", "z", "nested/deep"):
+        (out / name / "_files").mkdir(parents=True)
+        (out / name / "index.md").write_text(
+            f"---\nid: {name}\nsource_kind: web\nstatus: complete\n---\nbody\n",
+            encoding="utf-8")
+    (out / "a" / "_files" / "doc.pdf").write_bytes(b"pdf")
+    # Точечный каталог с `_files` — карантин, в списки вложений не попадает.
+    (out / ".pre-tree" / "_files").mkdir(parents=True)
+
+    assert W._asset_dirs(str(out)) == ["a/_files", "nested/deep/_files", "z/_files"], W._asset_dirs(str(out))
+    assert W._page_dirs(str(out)) == ["a", "nested/deep", "z"], W._page_dirs(str(out))
+    assert SiteMirror(str(out)).page_dirs() == ["a", "nested/deep", "z"], SiteMirror(str(out)).page_dirs()
+
+
+@test
+def test_web_diagnose_tree_reports_read_errors_and_filters_service_files(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    denied = out / "a" / "_files"
+    denied.mkdir(parents=True)
+    (out / "a" / "index.md").write_text("---\nid: a\n---\nbody\n", encoding="utf-8")
+    (out / "z").mkdir()
+    for name in ("update_log.md", "README.md", "unexpected.txt"):
+        (out / name).write_text("data", encoding="utf-8")
+    scan = W.SiteMirror._scan_directory
+
+    def reject(mirror, path):
+        if os.path.realpath(path) == os.path.realpath(denied):
+            raise PermissionError("not readable")
+        return scan(mirror, path)
+
+    text = io.StringIO()
+    with patch.object(W.SiteMirror, "_scan_directory", reject), contextlib.redirect_stdout(text):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = text.getvalue()
+    assert rc == 2 and "не читается каталог a/_files" in body, body
+    assert "повреждённых manifest'ов: 0" in body, body
+    assert "лишний: unexpected.txt" in body and "README.md" not in body and "update_log.md" not in body, body
+
+
+@test
+def test_web_diagnose_tree_never_credits_another_pages_manifest(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    for rel in ("a", "b"):
+        (out / rel).mkdir(parents=True)
+        (out / rel / "index.md").write_text(f"---\nid: {rel}\nstatus: complete\n---\n")
+    files = out / "b" / "_files"
+    files.mkdir()
+    (files / "manifest.json").write_text(json.dumps({"assets": {"private.pdf": {"stored": "copy"}}}))
+    _diagnostic_dir_alias(out / "a" / "_files", files)
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = log.getvalue()
+    assert rc == 0 and body.count("private.pdf") == 1, body
+    assert body.index("b/index.md") < body.index("private.pdf"), body
+
+
+@test
+def test_web_diagnose_tree_barrier_precedes_output_on_a_wide_tree(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    for i in range(40):
+        folder = out / f"page{i:02}"
+        folder.mkdir(parents=True)
+        (folder / "index.md").write_text(f"---\nid: {i}\n---\n")
+    (folder / W.WEB_PUBLICATION_PENDING).touch()
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = log.getvalue()
+    assert rc == 2 and W.WEB_RECOVERY_REQUIRED in body and "page39" in body, body
+    assert "index.md" not in body and "# Дерево" not in body, body
+
+
+@test
+def test_web_diagnose_tree_initial_backslash_keeps_page_and_manifest_together(tmp: Path):
+    if os.name == "nt":
+        raise SkipTest("обратная косая черта — разделитель пути на Windows")
+    W = _w()
+    out = tmp / "site"
+    for rel, label in [(r"\page", "literal"), ("page", "plain")]:
+        files = out / rel / "_files"
+        files.mkdir(parents=True)
+        (out / rel / "index.md").write_text(f"---\nid: {label}\nstatus: complete\n---\n")
+        (files / "manifest.json").write_text(json.dumps({"assets": {label + ".pdf": {"stored": "copy"}}}))
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = log.getvalue()
+    assert rc == 0 and r"\page/index.md  id=literal" in body and "\npage/index.md  id=plain" in body, body
+    assert body.count("literal.pdf") == body.count("plain.pdf") == 1, body
+
+
+@test
+def test_web_diagnose_tree_unreadable_shared_assets_are_not_a_clean_result(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    shared = out / "_files"
+    shared.mkdir(parents=True)
+    (shared / "shared.pdf").write_bytes(b"pdf")
+    (shared / "manifest.json").write_text(json.dumps(
+        {"version": 2, "shared": True, "assets": {"shared.pdf": {"stored": "shared"}}}))
+    scan = W.SiteMirror._scan_directory
+
+    def reject(mirror, path):
+        if os.path.realpath(path) == os.path.realpath(shared):
+            raise PermissionError("shared directory denied")
+        return scan(mirror, path)
+
+    log = io.StringIO()
+    with patch.object(W.SiteMirror, "_scan_directory", reject), contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    assert rc == 2 and "не читается каталог _files" in log.getvalue(), log.getvalue()
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    assert rc == 0 and "сирота" not in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_checks_the_manifest_even_without_a_page(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    files = out / "old" / "_files"
+    files.mkdir(parents=True)
+    (files / "lost.pdf").write_bytes(b"pdf")
+    for data, valid in (("{", False), ('{"assets": []}', False), ('{"assets": {"lost.pdf": {}}}', True)):
+        (files / "manifest.json").write_text(data, encoding="utf-8")
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+        body = log.getvalue()
+        assert body.count("сирота: old/_files/lost.pdf") == 1, body
+        assert "сирота: old/_files/manifest.json" not in body, body
+        if valid:
+            assert rc == 0 and "повреждённых" not in body, body
+        else:
+            assert rc == 2 and "old/_files/manifest.json" in body, body
+
+
+@test
+def test_web_diagnose_tree_resolves_manifest_spelling_on_the_actual_volume(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    files = out / "a" / "_files"
+    files.mkdir(parents=True)
+    (files.parent / "index.md").write_text("---\nid: a\nstatus: complete\n---\n")
+    (files / "Manifest.json").write_text("{", encoding="utf-8")
+    canonical = files / "manifest.json"
+    separate = not canonical.exists()
+    if separate:
+        canonical.write_text('{"assets": {}}', encoding="utf-8")
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = log.getvalue()
+    if separate:
+        assert rc == 0 and "неучтённый _files/Manifest.json" in body, body
+    else:
+        assert rc == 2 and "a/_files/manifest.json" in body, body
+        assert "неучтённый _files/Manifest.json" not in body, body
+
+
+@test
+def test_web_diagnose_tree_listed_manifest_cannot_silently_disappear(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    files = out / "page" / "_files"
+    files.mkdir(parents=True)
+    (files.parent / "index.md").write_text("---\nid: page\nstatus: complete\n---\n")
+    manifest = files / "manifest.json"
+    manifest.write_text('{"assets": {}}')
+    if os.name == "nt":
+        # Между перечислением и открытием найденный файл перестал быть доступен.
+        read = W._read_manifest
+
+        def after_listing(root, rel, **kwargs):
+            manifest.unlink()
+            return read(root, rel, **kwargs)
+
+        guard = patch.object(W, "_read_manifest", after_listing)
+    else:
+        files.chmod(0o400)
+        guard = contextlib.nullcontext()
+    try:
+        log = io.StringIO()
+        with guard, contextlib.redirect_stdout(log):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    finally:
+        if os.name != "nt":
+            files.chmod(0o700)
+    assert rc == 2 and "page/_files" in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_distinct_hardlink_name_is_an_unlisted_file(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    files = out / "a" / "_files"
+    files.mkdir(parents=True)
+    (files.parent / "index.md").write_text("---\nid: a\nstatus: complete\n---\n")
+    manifest = files / "manifest.json"
+    manifest.write_text('{"assets": {}}')
+    alias = files / ("Manifest.json" if _case_sensitive(files) else "second.json")
+    os.link(manifest, alias)
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = log.getvalue()
+    assert rc == 0 and body.count("неучтённый _files/" + alias.name) == 1, body
+    assert "неучтённый _files/manifest.json" not in body, body
+
+
+@test
+def test_web_diagnose_tree_refuses_replaced_child_before_directory_open(tmp: Path):
+    W = _w()
+    outside = tmp / "outside"
+    outside.mkdir()
+    (outside / "unexpected.txt").write_text("outside")
+    for leaf in ("sub", "_files"):
+        out = tmp / ("site-" + leaf)
+        target = out / "a" / leaf
+        target.mkdir(parents=True)
+        scan = W.SiteMirror._scan_directory
+        opened = 0
+
+        def swap(mirror, path):
+            nonlocal opened
+            if Path(path) == target:
+                opened += 1
+                if leaf == "_files" or opened == 2:
+                    target.rmdir()
+                    _diagnostic_dir_alias(target, outside)
+            return scan(mirror, path)
+
+        log = io.StringIO()
+        with patch.object(W.SiteMirror, "_scan_directory", swap), contextlib.redirect_stdout(log):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+        body = log.getvalue()
+        assert rc == 2 and f"не читается каталог a/{leaf}" in body, body
+        assert "unexpected.txt" not in body, body
+
+
+@test
+def test_web_diagnose_tree_refuses_an_alias_between_listing_and_open(tmp: Path):
+    W = _w()
+    for leaf in ("manifest.json", "index.md"):
+        out = tmp / leaf / "site"
+        for folder in ("a", "b"):
+            files = out / folder / "_files"
+            files.mkdir(parents=True)
+            (files.parent / "index.md").write_text(f"---\nid: {folder}\nstatus: complete\n---\n")
+            (files / "manifest.json").write_text(json.dumps({"assets": {folder + ".pdf": {}}}))
+        read = W.SiteMirror._diagnostic_file
+
+        def replace(mirror, rel):
+            if rel.startswith("a/") and rel.endswith(leaf):
+                source, target = out / "a", out / "b"
+                if leaf == "manifest.json":
+                    source, target = source / "_files", target / "_files"
+                source.rename(out / ".saved")
+                _diagnostic_dir_alias(source, target)
+            return read(mirror, rel)
+
+        log = io.StringIO()
+        with patch.object(W.SiteMirror, "_diagnostic_file", replace), contextlib.redirect_stdout(log):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+        body = log.getvalue()
+        assert rc == 2 and "a/" in body, body
+        assert "a/index.md  id=b" not in body and body.count("b.pdf") == 1, body
+
+
+@test
+def test_web_diagnose_tree_refuses_link_instead_of_a_manifest(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    files = out / "a" / "_files"
+    files.mkdir(parents=True)
+    (files.parent / "index.md").write_text("---\nid: a\nstatus: complete\n---\n")
+    target = tmp / "absent"
+    if os.name == "nt":
+        target.mkdir()
+        _diagnostic_dir_alias(files / "manifest.json", target)
+        target.rmdir()
+    else:
+        (files / "manifest.json").symlink_to(target)
+    (files / "doc.pdf").write_bytes(b"doc")
+    (files.parent / "index.md").unlink()
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    assert rc == 2 and "a/_files" in log.getvalue() and "manifest.json" in log.getvalue(), log.getvalue()
+    assert log.getvalue().count("сирота: a/_files/doc.pdf") == 1, log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_root_page_never_owns_shared_assets(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    files = out / "_files"
+    files.mkdir(parents=True)
+    (out / "index.md").write_text("---\nid: root\nstatus: complete\n---\n")
+    (files / "other.pdf").write_bytes(b"pdf")
+    (files / "manifest.json").write_text(json.dumps(
+        {"version": 2, "shared": True, "assets": {"shared.pdf": {"stored": "copy"}}}))
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = log.getvalue()
+    assert rc == 0 and "index.md  id=root" in body and "shared.pdf" not in body and "other.pdf" not in body, body
+
+
+@test
+def test_web_diagnose_tree_unreadable_owner_keeps_manifest_errors_and_is_not_orphaned(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    files = out / "a" / "_files"
+    files.mkdir(parents=True)
+    (files / "doc.pdf").write_bytes(b"doc")
+    (files / "manifest.json").write_text("{")
+    from aurora_common import WEB_PUBLICATION_PENDING
+    source = out / ".original" / "index.md"
+    source.parent.mkdir()
+    (source.parent / WEB_PUBLICATION_PENDING).touch()
+    index = files.parent / "index.md"
+    if os.name == "nt":
+        source.mkdir()
+        _diagnostic_dir_alias(index, source)
+    else:
+        source.write_text("---\nid: a\n---\n")
+        index.symlink_to(source)
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = log.getvalue()
+    assert rc == 2 and "не читается страница a/index.md" in body and "a/_files/manifest.json" in body, body
+    assert "сирота" not in body, body
+
+
+@test
+def test_web_diagnose_tree_matches_assets_on_the_current_volume(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    files = out / "a" / "_files"
+    files.mkdir(parents=True)
+    (files.parent / "index.md").write_text("---\nid: a\nstatus: complete\n---\n")
+    (files / "Report.pdf").write_bytes(b"pdf")
+    (files / "manifest.json").write_text(json.dumps({"assets": {"report.pdf": {}}}))
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    body = log.getvalue()
+    assert rc == 0 and "_files/report.pdf" in body, body
+    assert ("неучтённый _files/Report.pdf" in body) == (not (files / "report.pdf").exists()), body
+
+
+@test
+def test_web_diagnose_tree_asset_alias_after_replacement_is_an_error(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    files = out / "a" / "_files"
+    files.mkdir(parents=True)
+    (files.parent / "index.md").write_text("---\nid: a\nstatus: complete\n---\n")
+    (files / "Report.pdf").write_bytes(b"pdf")
+    (files / "manifest.json").write_text(json.dumps({"assets": {"report.pdf": {}}}))
+    outside = tmp / "outside"
+    outside.mkdir()
+    read = W._read_manifest
+
+    def swap(*args, **kw):
+        result = read(*args, **kw)
+        files.rename(out / ".saved")
+        _diagnostic_dir_alias(files, outside)
+        return result
+
+    log = io.StringIO()
+    with patch.object(W, "_read_manifest", swap), contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    assert rc == 2 and "не проверены вложения a/_files" in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_busy_is_read_only_and_never_opens_pages(tmp: Path):
+    W = _w()
+    lock = tmp / "web-sync.lock"
+    lock.write_text('{"pid": 1}')
+    with patch.object(W, "LOCK_FILE", str(lock)), patch.object(W.SiteMirror, "_scan_directory",
+            side_effect=AssertionError("обход до проверки занятости")):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+    assert rc == 2 and lock.read_text() == '{"pid": 1}'
+
+
+@test
+def test_web_diagnose_tree_non_json_constants_fail(tmp: Path):
+    W = _w()
+    files = tmp / "_files"
+    files.mkdir()
+    for constant in ("NaN", "Infinity", "-Infinity"):
+        (files / "manifest.json").write_text('{"assets":{"a.pdf":{"bytes":' + constant + '}}}')
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+        assert rc == 2 and "битый JSON" in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_rejects_real_directory_swap(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    files = out / "a" / "_files"
+    files.mkdir(parents=True)
+    (files.parent / "index.md").write_text("---\nid: a\nstatus: complete\n---\n")
+    (files / "manifest.json").write_text('{"assets":{}}')
+    other = tmp / "other"
+    other.mkdir()
+    (other / "manifest.json").write_text('{"assets":{"foreign.pdf":{}}}')
+    read = W._read_manifest
+
+    def replace(*args, **kw):
+        files.rename(tmp / "old")
+        other.rename(files)
+        return read(*args, **kw)
+
+    log = io.StringIO()
+    with patch.object(W, "_read_manifest", replace), contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    assert rc == 2 and "a/_files" in log.getvalue() and "foreign.pdf" not in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_never_opens_special_manifest(tmp: Path):
+    if os.name == "nt":
+        return
+    W = _w()
+    files = tmp / "_files"
+    files.mkdir()
+    os.mkfifo(files / "manifest.json")
+    original = os.open
+
+    def check(name, *args, **kw):
+        assert name != "manifest.json", "FIFO opened before checking its type"
+        return original(name, *args, **kw)
+
+    with patch.object(os, "open", check):
+        assert W.diagnose_tree(argparse.Namespace(out=str(tmp))) == 2
+
+
+@test
+def test_web_diagnose_tree_root_identity_survives_preflight(tmp: Path):
+    W = _w()
+    root = tmp / "parent" / "out"
+    other = tmp / "other" / "out"
+    root.mkdir(parents=True)
+    other.mkdir(parents=True)
+    (other / "index.md").write_text("---\nid: foreign\n---\n")
+    walk = W.SiteMirror.iter_scan_folders
+
+    def swap(mirror, **kw):
+        yield from walk(mirror, **kw)
+        if kw.get("recovery_only"):
+            root.parent.rename(tmp / "original")
+            _diagnostic_dir_alias(root.parent, other.parent)
+
+    log = io.StringIO()
+    with patch.object(W.SiteMirror, "iter_scan_folders", swap), contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(root)))
+    assert rc == 2 and "id=foreign" not in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_keeps_distinct_unicode_hardlinks(tmp: Path):
+    W = _w()
+    files = tmp / "_files"
+    files.mkdir()
+    (tmp / "index.md").write_text("---\nid: a\nstatus: complete\n---\n")
+    (files / "ss.pdf").write_bytes(b"doc")
+    if (files / "ß.pdf").exists():
+        return
+    os.link(files / "ss.pdf", files / "ß.pdf")
+    (files / "manifest.json").write_text('{"assets":{"SS.pdf":{}}}')
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+    assert rc == 0 and "неучтённый _files/ß.pdf" in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_checks_owner_even_when_assets_move_intact(tmp: Path):
+    W = _w()
+    root = tmp / "site"
+    page = root / "a"
+    files = page / "_files"
+    files.mkdir(parents=True)
+    (page / "index.md").write_text("---\nid: a\nstatus: complete\n---\n")
+    (files / "manifest.json").write_text('{"assets":{"doc.pdf":{}}}')
+    read = W._read_manifest
+
+    def swap(*args, **kw):
+        old = tmp / "old"
+        page.rename(old)
+        page.mkdir()
+        (old / "_files").rename(files)
+        return read(*args, **kw)
+
+    log = io.StringIO()
+    with patch.object(W, "_read_manifest", swap), contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(root)))
+    assert rc == 2 and "a/_files" in log.getvalue() and "doc.pdf" not in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_fifo_replaced_at_open_fails_before_read(tmp: Path):
+    if os.name == "nt":
+        return
+    W = _w()
+    files = tmp / "_files"
+    files.mkdir()
+    manifest = files / "manifest.json"
+    manifest.write_text('{"assets":{}}')
+    original = os.open
+    initial = manifest.stat()
+    via_id = f"/.vol/{initial.st_dev}/{initial.st_ino}"
+    opened = []
+
+    def replace(name, flags, *args, **kw):
+        if name not in (manifest.name, via_id):
+            return original(name, flags, *args, **kw)
+        assert flags & os.O_NONBLOCK and flags & os.O_NOCTTY
+        manifest.rename(files / "old")
+        os.mkfifo(manifest)
+        fd = original(name, flags, *args, **kw)
+        opened.append(os.fstat(fd))
+        return fd
+
+    log = io.StringIO()
+    with patch.object(os, "open", replace), contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+    assert rc == 2 and "manifest.json" in log.getvalue() and len(opened) == 1, log.getvalue()
+    if sys.platform == "darwin":
+        assert os.path.samestat(initial, opened[0]), "открыта подмена, а не проверенный объект"
+
+
+@test
+def test_web_diagnose_tree_non_ascii_aliases_follow_the_volume(tmp: Path):
+    W = _w()
+    files = tmp / "_files"
+    files.mkdir()
+    (tmp / "index.md").write_text("---\nid: a\nstatus: complete\n---\n")
+    (files / "σ.pdf").write_bytes(b"pdf")
+    canonical = files / "manifest.json"
+    canonical.write_text(json.dumps({"assets": {"ς.pdf": {}}}))
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+    assert rc == 0 and "_files/ς.pdf" in log.getvalue(), log.getvalue()
+    assert ("неучтённый _files/σ.pdf" in log.getvalue()) == (not (files / "ς.pdf").exists()), log.getvalue()
+    canonical.unlink()
+    (files / "manif\u200cest.json").write_text("{")
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+    if canonical.exists():
+        assert rc == 2 and "битый JSON" in log.getvalue(), log.getvalue()
+    else:
+        assert rc == 0 and "неучтённый _files/manif\u200cest.json" in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_normalized_name_keeps_exact_case_for_hardlinks(tmp: Path):
+    if sys.platform != "darwin":
+        return
+    W = _w()
+    files = tmp / "_files"
+    files.mkdir()
+    (files / "aé.pdf").write_bytes(b"doc")
+    alternate = files / "Aé.pdf"
+    sensitive = not alternate.exists()
+    os.link(files / "aé.pdf", alternate if sensitive else files / "other.pdf")
+    mirror = W.SiteMirror(str(tmp))
+    next(mirror.iter_scan_folders())
+    if not sensitive:
+        assert mirror._same_entry(str(files), "Aé.pdf", "ae\u0301.pdf")
+        assert not mirror._same_entry(str(files), "other.pdf", "ae\u0301.pdf")
+        return
+    extras = list(W._unlisted_assets(mirror, str(files), ["Aé.pdf", "aé.pdf"], {"ae\u0301.pdf": {}}))
+    assert extras == ["Aé.pdf"], extras
+
+
+@test
+def test_web_diagnose_tree_rejects_replacement_before_child_identity(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    page = out / "page"
+    page.mkdir(parents=True)
+    other = tmp / "other"
+    other.mkdir()
+    (other / "index.md").write_text("---\nid: substituted\nstatus: complete\n---\n")
+    identify = W.SiteMirror._listed_directory
+
+    def replace(mirror, folder, entry):
+        if other.exists() and entry.name == "page":
+            page.rename(tmp / "old")
+            other.rename(page)
+        return identify(mirror, folder, entry)
+
+    log = io.StringIO()
+    with patch.object(W.SiteMirror, "_listed_directory", replace), contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    assert rc == 2 and not other.exists() and "substituted" not in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_disappearing_case_variant_is_not_absence(tmp: Path):
+    W = _w()
+    files = tmp / "_files"
+    files.mkdir()
+    manifest = files / "MANIFEST.JSON"
+    manifest.write_text("{")
+    canonical = W.SiteMirror._canonical_name
+
+    def remove(mirror, folder, names, name):
+        if name == "manifest.json":
+            manifest.unlink()
+        return canonical(mirror, folder, names, name)
+
+    log = io.StringIO()
+    with patch.object(W.SiteMirror, "_canonical_name", remove), contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+    assert rc == 2 and "_files" in log.getvalue() and not manifest.exists(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_ntfs_listing_preserves_short_alias_and_file_id(tmp: Path):
+    import struct
+    W = _w()
+    data = bytearray(152)
+    name, short = "Long document.pdf", "LONGDO~1.PDF"
+    struct.pack_into("<II", data, 56, 32, len(name) * 2)
+    data[68] = len(short) * 2
+    data[70:94] = short.encode("utf-16-le")
+    struct.pack_into("<Q", data, 96, 0xf000000012345678)
+    data[104:104 + len(name) * 2] = name.encode("utf-16-le")
+    entry, = W.SiteMirror._win_records(data)
+    assert entry.file_id == 0xf000000012345678 and (entry.name, entry.short) == (name, short)
+    mirror = W.SiteMirror(str(tmp))
+    (tmp / name).write_bytes(b"pdf")
+    aliases = {entry.name: entry.short}
+    with patch.object(mirror, "_same_entry", return_value=True):
+        extras = list(W._unlisted_assets(mirror, str(tmp), [entry.name, "other"], {short.lower(): {}}, aliases))
+    assert extras == ["other"], extras
+    with patch.object(mirror, "_same_entry", return_value=False):
+        assert list(W._unlisted_assets(mirror, str(tmp), [entry.name], {short: {}}, aliases)) == [name]
+
+
+@test
+def test_web_diagnose_tree_rejects_regular_leaf_replaced_after_listing(tmp: Path):
+    W = _w()
+    for name in ("index.md", "manifest.json"):
+        out = tmp / name
+        files = out / "_files"
+        files.mkdir(parents=True)
+        (out / "index.md").write_text("---\nid: original\nstatus: complete\n---\n")
+        (files / "manifest.json").write_text("{" if name == "manifest.json" else '{"assets":{}}')
+        read = W.SiteMirror._diagnostic_file
+
+        def replace(mirror, rel):
+            if rel.endswith(name):
+                other = out / ".other"
+                other.write_text('{"assets":{"substituted.pdf":{}}}' if name == "manifest.json"
+                                 else "---\nid: substituted\nstatus: complete\n---\n")
+                os.replace(other, out / rel)
+            return read(mirror, rel)
+
+        log = io.StringIO()
+        with patch.object(W.SiteMirror, "_diagnostic_file", replace), contextlib.redirect_stdout(log):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+        assert rc == 2 and name in log.getvalue() and "substituted" not in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_keeps_obligation_when_name_lookup_changes(tmp: Path):
+    W = _w()
+    files = tmp / "_files"
+    files.mkdir()
+    (files / "MANIFEST.JSON").write_text("{")
+    if not (files / "manifest.json").exists():
+        return
+    original = W.SiteMirror._canonical_name
+
+    def late_lookup(mirror, folder, names, canonical):
+        with patch.object(mirror, "_same_entry", return_value=False):
+            return original(mirror, folder, names, canonical)
+
+    log = io.StringIO()
+    with patch.object(W.SiteMirror, "_canonical_name", late_lookup), contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+    assert rc == 2 and "битый JSON" in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_transient_writer_prevents_clean_completion(tmp: Path):
+    W = _w()
+    out = tmp / "site"
+    out.mkdir()
+    state = tmp / "state"
+    state.mkdir()
+    lock = state / "web-sync.lock"
+    walk = W.SiteMirror.iter_scan_folders
+
+    def writer(mirror, **kw):
+        yield from walk(mirror, **kw)
+        if not kw.get("recovery_only"):
+            before = state.stat()
+            lock.touch()
+            (out / "late").mkdir()
+            (out / "late" / "index.md").write_text("---\nid: late\n---\n")
+            lock.unlink()
+            os.utime(state, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    log = io.StringIO()
+    with patch.object(W, "LOCK_FILE", str(lock)), patch.object(W.SiteMirror, "iter_scan_folders", writer), \
+            contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(out)))
+    assert rc == 2 and "lock" in log.getvalue() and not lock.exists(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_short_index_is_a_page(tmp: Path):
+    W = _w()
+    mirror = W.SiteMirror(str(tmp))
+    page = tmp / "index.md"
+    page.write_text("---\nid: page\nstatus: complete\n---\n")
+    actual = page.stat()
+
+    class ShortPage:
+        name = "long-page-name.md"
+        short = "INDEX.MD"
+        attributes = 32
+        file_id = actual.st_ino
+        changed = 100
+
+        def inode(self):
+            return self.file_id
+
+        def is_symlink(self):
+            return False
+
+        def stat(self, **kwargs):
+            return actual
+
+    def aliases(folder, name, canonical):
+        return name == ShortPage.name and canonical == "index.md"
+
+    with patch.object(mirror, "_same_entry", aliases), \
+            patch.object(mirror, "_scan_directory", return_value=contextlib.nullcontext([ShortPage()])):
+        rows = list(mirror.iter_scan_folders())
+    assert rows == [("", ["index.md"], False, None)], rows
+
+
+@test
+def test_web_diagnose_tree_root_orphans_depend_on_manifest_ownership(tmp: Path):
+    W = _w()
+    files = tmp / "_files"
+    files.mkdir()
+    (files / "doc.pdf").write_bytes(b"pdf")
+    (files / "unlisted.pdf").write_bytes(b"pdf")
+    for shared in (None, False, True):
+        if shared is not None:
+            (files / "manifest.json").write_text(json.dumps(
+                {"version": 2, "shared": shared, "assets": {"doc.pdf": {"stored": "copy"}}}))
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+        assert rc == 0 and log.getvalue().count("сирота: _files/doc.pdf") == int(not shared), log.getvalue()
+        assert log.getvalue().count("сирота: _files/unlisted.pdf") == int(not shared), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_checks_last_manifest_against_small_oracle(tmp: Path):
+    """Небольшой оракул вывода и неизменности дерева; не заменяет профиль 100k."""
+    import hashlib
+
+    W = _w()
+    root = tmp / "site"
+    expected = set()
+    for i in range(48):
+        name = f"p{i:03d}"
+        page = root / name
+        files = page / "_files"
+        files.mkdir(parents=True)
+        (page / "index.md").write_text(f"---\nid: {name}\nsource_kind: web\nstatus: complete\n---\n")
+        assets = {f"{name}-{j}.pdf": {"stored": "copy", "bytes": 3} for j in range(5)}
+        expected.update(assets)
+        for asset in assets:
+            (files / asset).write_bytes(b"pdf")
+        (files / "manifest.json").write_text(json.dumps({"version": 2, "shared": False, "assets": assets}))
+
+    def snapshot():
+        return {p.relative_to(root): hashlib.sha256(p.read_bytes()).digest()
+                for p in root.rglob("*") if p.is_file()}
+
+    last = root / "p047" / "_files" / "manifest.json"
+    for broken in (False, True):
+        if broken:
+            last.write_text("{broken")
+            expected.difference_update(f"p047-{j}.pdf" for j in range(5))
+        before = snapshot()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(root)))
+        text = buf.getvalue()
+        assert rc == (2 if broken else 0) and snapshot() == before
+        assert ("p047/_files/manifest.json" in text) == broken
+        assert all(text.count(f"p{i:03d}/index.md  id=p{i:03d}") == 1 for i in range(48))
+        copies = [line.split()[0].removeprefix("_files/") for line in text.splitlines() if "  copy  " in line]
+        assert sorted(copies) == sorted(expected)
+
+
+@test
+def test_web_diagnose_tree_darwin_does_not_retry_by_name_when_id_lookup_fails(tmp: Path):
+    if sys.platform != "darwin":
+        return
+    W = _w()
+    page = tmp / "index.md"
+    page.write_text("---\nid: original\nstatus: complete\n---\n")
+    info = page.stat()
+    original = os.open
+
+    def unavailable(name, flags, *args, **kwargs):
+        if name == f"/.vol/{info.st_dev}/{info.st_ino}":
+            raise PermissionError("ID lookup refused")
+        assert name != page.name, "повторное открытие по изменяемому имени"
+        return original(name, flags, *args, **kwargs)
+
+    log = io.StringIO()
+    with patch.object(os, "open", unavailable), contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+    assert rc == 2 and "ID lookup refused" in log.getvalue() and "id=original" not in log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_rechecks_earlier_page_before_success(tmp: Path):
+    W = _w()
+    for name in ("a", "z"):
+        (tmp / name).mkdir()
+        (tmp / name / "index.md").write_text(f"---\nid: {name}\nstatus: complete\n---\n")
+    walk = W.SiteMirror.iter_scan_folders
+    marker = tmp / "a" / W.WEB_PUBLICATION_PENDING
+    log = io.StringIO()
+
+    def late_marker(mirror, **kw):
+        for row in walk(mirror, **kw):
+            if not kw.get("recovery_only") and row[0] == "z":
+                assert "a/index.md" in log.getvalue()
+                marker.touch()
+            yield row
+
+    with patch.object(W.SiteMirror, "iter_scan_folders", late_marker), contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+    assert rc == 2 and marker.exists() and W.WEB_RECOVERY_REQUIRED in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_recovery_boundary_matches_project_reader(tmp: Path):
+    from aurora_common import web_recovery_path
+    W = _w()
+    page = tmp / "visible"
+    page.mkdir()
+    (page / "index.md").write_text("---\nid: visible\nstatus: complete\n---\n")
+    private = page / (W.WEB_PRUNE_QUARANTINE + "a" * 24)
+    private.mkdir()
+    marker = private / W.WEB_PUBLICATION_PENDING
+    marker.write_bytes(b"preserved")
+    opened = []
+    scan = W.SiteMirror._scan_directory
+
+    def observe(mirror, folder):
+        opened.append(Path(folder))
+        return scan(mirror, folder)
+
+    def diagnose():
+        log = io.StringIO()
+        with patch.object(W.SiteMirror, "_scan_directory", observe), contextlib.redirect_stdout(log):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+        return rc, log.getvalue()
+
+    assert not web_recovery_path(str(tmp))
+    rc, body = diagnose()
+    assert rc == 0 and "visible/index.md" in body and private.name not in body, body
+    visible_marker = page / W.WEB_PUBLICATION_PENDING
+    visible_marker.touch()
+    assert web_recovery_path(str(tmp)) == str(visible_marker)
+    rc, body = diagnose()
+    assert rc == 2 and W.WEB_RECOVERY_REQUIRED in body and "index.md" not in body, body
+    assert private not in opened and marker.read_bytes() == b"preserved" and visible_marker.exists()
+
+
+@test
+def test_web_diagnose_tree_propagates_index_read_failure(tmp: Path):
+    W = _w()
+    import sources_core
+    page = tmp / "index.md"
+    original = open
+
+    class Fault(io.StringIO):
+        def read(self, count=-1):
+            if self.tell() >= fail_after:
+                raise OSError("index-read-failure")
+            return super().read(count)
+
+    def reader(path, *args, **kw):
+        if isinstance(path, int) and os.path.samestat(os.fstat(path), page.stat()):
+            return Fault(content)
+        return original(path, *args, **kw)
+
+    for fail_after, content in ((0, ""), (4000, "---\n" + "a" * 4096),
+                                (4000, "---\n" + "a" * 3900 + "\n---\n" + "b" * 100)):
+        page.write_text(content)
+        log = io.StringIO()
+        with patch.object(sources_core, "open", reader, create=True), contextlib.redirect_stdout(log):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+        assert rc == 2 and "index-read-failure" in log.getvalue(), log.getvalue()
+    page.write_text("")
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+    assert rc == 0 and "status=incomplete" in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_finds_barrier_below_uppercase_asset_alias(tmp: Path):
+    from aurora_common import web_recovery_path
+    W = _w()
+    (tmp / "index.md").write_text("---\nid: page\nstatus: complete\n---\n")
+    folder = tmp / "_FILES" / "nested"
+    folder.mkdir(parents=True)
+    marker = folder / W.WEB_PUBLICATION_PENDING
+    marker.touch()
+    assert web_recovery_path(str(tmp)) == str(marker)
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+    body = log.getvalue()
+    assert rc == 2 and W.WEB_RECOVERY_REQUIRED in body and "_FILES/nested" in body, body
+    assert "index.md" not in body and marker.exists(), body
+
+
+@test
+def test_web_diagnose_tree_final_recovery_does_not_treat_directory_as_page(tmp: Path):
+    from aurora_common import web_recovery_path
+    W = _w()
+    page = tmp / "index.md"
+    page.write_text("---\nid: before\nstatus: complete\n---\n")
+    marker = page / W.WEB_PUBLICATION_PENDING
+    walk = W.SiteMirror.iter_scan_folders
+    log = io.StringIO()
+
+    def replace_after_output(mirror, **kw):
+        yield from walk(mirror, **kw)
+        if not kw.get("recovery_only"):
+            assert "id=before" in log.getvalue()
+            page.rename(tmp / "before.md")
+            page.mkdir()
+            marker.touch()
+
+    with patch.object(W.SiteMirror, "iter_scan_folders", replace_after_output), contextlib.redirect_stdout(log):
+        rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+    assert web_recovery_path(str(tmp)) == str(marker)
+    assert rc == 2 and W.WEB_RECOVERY_REQUIRED in log.getvalue(), log.getvalue()
+
+
+@test
+def test_web_diagnose_tree_marker_alias_depends_on_page(tmp: Path):
+    from aurora_common import web_page_blocked, web_recovery_path
+    W = _w()
+    folder = tmp / "visible"
+    folder.mkdir()
+    alias = folder / W.WEB_PUBLICATION_PENDING.upper()
+    alias.touch()
+    assert not web_recovery_path(str(tmp))
+
+    def diagnose():
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            rc = W.diagnose_tree(argparse.Namespace(out=str(tmp)))
+        return rc, log.getvalue()
+
+    rc, body = diagnose()
+    assert rc == 0 and W.WEB_RECOVERY_REQUIRED not in body, body
+    page = folder / "index.md"
+    page.write_text("---\nid: visible\nstatus: complete\n---\n")
+    rc, body = diagnose()
+    if web_page_blocked(str(page)):
+        assert rc == 2 and W.WEB_RECOVERY_REQUIRED in body and "id=visible" not in body, body
+    else:
+        assert rc == 0 and "id=visible" in body, body
+    assert alias.exists()
 
 
 @test

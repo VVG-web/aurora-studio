@@ -7896,13 +7896,33 @@ function confAttachmentsFields(A, inp){
    `/api/paths`. Запись не блокируется — находка стоит красной строкой у своей строки формы (корень
    Confluence, адрес сайта) и сводкой под кнопкой «Сохранить»: запуск возможен, но не всё будет загружено.
    Слова — из каталога языка; сервер не присылает ни русских подписей, ни готовых фраз. */
-const PATHS = {map: {}, lines: 0, partial: false, models: {}};
+const PATHS = {map: {}, lines: 0, partial: false, complete: false, models: {}};
 function pathsSet(d){
   PATHS.map = {};
   for (const f of (d && d.findings) || []) (PATHS.map[f.key] = PATHS.map[f.key] || []).push(f);
   PATHS.lines = Object.keys(PATHS.map).length;
   PATHS.partial = !!(d && d.partial);
+  // «Находок нет» говорится только при подтверждённо полном обходе (`interactive_paths_complete`);
+  // при потолках и нечитаемости — «проверено частично» или «не проверено» (§4.1 RFC 0020).
+  PATHS.complete = !!(d && d.interactive_paths_complete);
   PATHS.models = (d && d.models) || {};
+}
+/* Решение «применять ли этот ответ о путях к этой форме» — отдельной функцией: проверка
+   прогоняет её на настоящих ответах и состояниях кадра, а не ищет строки в исходнике
+   (RFC 0020 AC-1 «Актуальность», ревью 0cf002fe B05).
+
+   ctx: {gen — поколение кадра, cur — теперешнее поколение, asked — проект кадра,
+         project — выбранный сейчас, seq — номер последнего ответа записи, mine — номер
+         этого ответа, snap — снимок кадра, connected — жив ли блок находок}.
+   Отказ — любое несовпадение: поздний ответ, чужой проект, более свежий ответ записи,
+   другой снимок конфига, отсоединённый блок. Ответ без снимка отвергается как чужой:
+   неподтверждённая идентичность не даёт права рисовать (fail-closed). */
+function pathsAnswerOk(d, ctx){
+  return !!(d && Array.isArray(d.findings) && ctx.connected && ctx.gen === ctx.cur
+            && ctx.project && ctx.project.path === ctx.asked && ctx.mine === ctx.seq
+            && d.snapshot && ctx.snap
+            && d.snapshot.project === ctx.snap.project
+            && d.snapshot.config_sha256 === ctx.snap.config_sha256);
 }
 function pathWhere(f){            // «atlassian → confluence → sync_roots → строка 2»
   return (f.where || []).map(p => typeof p === "number" ? t("pathlen.row", {n: p + 1}) : String(p)).join(" → ");
@@ -7933,6 +7953,17 @@ function noteBox(list, keyOf){
 }
 function pathBoxFill(box){
   box.innerHTML = "";
+  // Обход не подтверждён (`interactive_paths_complete` ложен): «находок нет» не говорится —
+  // при частичном обходе показываем «проверено частично», при неудаче — «не проверено».
+  // Уже доказанные находки показываются в обоих случаях (§4.1 RFC 0020).
+  if (!PATHS.complete){
+    const text = PATHS.partial ? t("pathlen.partial") : t("pathlen.unverified");
+    if (!PATHS.lines){
+      box.append(el("div", {class: "warnbox pathbox"},
+        el("div", {class: "muted"}, text)));
+      return;
+    }
+  }
   if (!PATHS.lines) return;
   const list = el("ul", {});
   const advice = new Set();
@@ -8386,6 +8417,12 @@ function webRow(w, i, opts = {}){
     for (const error of webPageErrors(w))
       errorsBox.append(el("div", {class: "pathline"}, webErrorText(error)));
   };
+  if (!w._origUrl && String(w.url || "").trim()){
+    // Прежние строки приходят из конфига без снимка: фиксируем его при первом рисовании,
+    // иначе правка адреса сверится с пустотой и query-секрет сбрасывается зря (AC-1 RFC 0020).
+    w._origUrl = String(w.url).trim();
+    w._origHash = String(w.seed_query_sha256 || "");
+  }
   const urlInput = marked(el("input", {class: "btn mono", style: "flex:1;min-width:220px;font-weight:400",
     "data-field": "web-url", placeholder: "https://example.org/page", value: w.url || "",
     oninput: e => {
@@ -8492,7 +8529,14 @@ function webGlobalsRow(globals, opts = {}){
    Отдельная вкладка появилась не ради порядка. Одна форма держала и общее, и частное:
    человек правил поле, оно ложилось то в кит, то в проект — в зависимости от того, был
    ли выбран проект, — и вопрос «почему на другом проекте не изменилось» повторялся. */
+let PROJECT_GEN = 0;              // поколение отрисовки «Настроек проекта»: поздний ответ старого поколения отбрасывается
 async function renderProject(){
+  // Поколение отрисовки настроек проекта: каждый ответ формы, конфига и модулей
+  // проверяет его перед тем, как что-то дорисовать. Переключение проекта A→B или
+  // повторный вызов во время медленных запросов делает прежний ответ поздним: он
+  // отбрасывается, а не смешивается с текущим проектом — в DOM не остаётся ни корней,
+  // ни находок, ни заголовков прежнего проекта (RFC 0020 §4.1 «Актуальность»).
+  const gen = ++PROJECT_GEN;
   const box = $("#projectBody"); box.innerHTML = "";
   DIRTY.clear();
   if (!S.project){
@@ -8501,8 +8545,14 @@ async function renderProject(){
   }
 
   // 2. настройка проекта формой — те же вопросы, что задаёт setup в терминале
+  const asked = S.project.path;      // проект этого кадра: переключение A→B делает поздние ответы A чужими
   const formBox = sgroup(box, "project:form", t("proj.title", {project: S.project.name}));
-  const cfgRaw = await api("/api/config?project=" + encodeURIComponent(S.project.path));
+  const cfgRaw = await api("/api/config?project=" + encodeURIComponent(asked));
+  if (gen !== PROJECT_GEN) return;   // пока шёл запрос, выбрали другой проект или перерисовали: форма A не рисуется
+  // Снимок этого кадра: физический проект и байты конфига, из которого форма собрана.
+  // Находки путей применяются только своему снимку — по строке проекта и по хешу конфига
+  // из ответа, а не по локальному номеру запроса (RFC 0020 AC-1, ревью 0cf002fe B05).
+  let snap = cfgRaw.snapshot || null;
   // Скаляры конфига приходят с сервера уже разобранными движком: своей копии правила
   // у панели нет — иначе формы записи YAML («JQL с датой в кавычках») читались бы в
   // форме и в синках по-разному.
@@ -8625,17 +8675,84 @@ async function renderProject(){
   // Гейт по флагу команды: `allow_proxy` рабочий, только если `sync:web` его объявил.
   const webCmd = ((S.state && S.state.commands) || []).find(c => c.cmd === "sync:web");
   const supportsProxy = !webCmd || String(webCmd.flags || "").includes("--allow-proxy");
+  const webRowsBox = el("div", {class: "web-rows"});
+  const webCountBox = el("div", {class: "muted", style: "font-size:12px;margin-top:6px"});
+  const webJump = el("input", {class: "btn", type: "number", min: "1", step: "1",
+    style: "width:110px;font-weight:400;margin-left:8px"});
+  // Поиск по всей форме, а не по окну: строка ищется по всем 100 000 записей, а окно
+  // рисуется уже по найденному. Иначе найти адрес среди десятков тысяч невозможно —
+  // листать по 40 строк это не поиск (AC-1 RFC 0020).
+  const webSearch = el("input", {class: "btn", type: "search", style: "width:240px;font-weight:400",
+    placeholder: t("proj.web_search_ph"), "aria-label": t("proj.web_search_ph")});
+  let webFilter = "";
+  // Виртуальный список: 10 000 строк в DOM — это десятки тысяч узлов на каждый кадр, и панель
+  // перестаёт отвечать (AC-1 RFC 0020: ≤100 строк в DOM, ≤500 мс до интерактивности). В окне
+  // держим не больше WEB_WINDOW строк; данные — в A.web_pages, окно — только вид. Скроллят
+  // окно, а не страница: высота фиксирована, окно рисуется за один проход.
+  const WEB_WINDOW = 40;
+  let webFrom = 0;
+  // План slug'ов считается по всем строкам: коллизия видна только когда знаешь все
+  // адреса. Пересчитывать его на каждую отрисовку окна — ~60 мс на кадр при 10 000
+  // строк, а окно листают часто. План — производное от данных: держим его и
+  // сбрасываем только когда строки правда изменились.
+  let webPlan = null;
+  const webPlanOf = () => webPlan || (webPlan = webSlugPlan(A.web_pages));
+  // Что видно в строке поиска: адрес, полный адрес, slug и опции — всё, чем строку
+  // описывают в самой форме. Поиск по одному url нашёл бы меньше, чем человек видит.
+  const webRowText = w => [w.url, w.full, webSlug(w.url || w.full || ""), w.domain,
+                            w.feed ? "feed" : "", w.trusted ? "trusted" : "",
+                            w.seed_query_sha256, w.query_sha256]
+    .map(v => String(v ?? "").toLowerCase()).join(" ");
+  // Вид = список данных, отфильтрованный поиском; элементы хранят НАСТОЯЩИЙ индекс
+  // строки в A.web_pages, чтобы ✕, коллизии и номер окна не съехали относительно данных.
+  const webView = () => {
+    const q = webFilter.trim().toLowerCase();
+    const all = A.web_pages.map((row, i) => ({row, i}));
+    return q ? all.filter(v => webRowText(v.row).includes(q)) : all;
+  };
+  const webWindow = () => {
+    const view = webView();
+    const n = view.length;
+    webFrom = Math.max(0, Math.min(webFrom, Math.max(0, n - WEB_WINDOW)));
+    return {from: webFrom, to: Math.min(n, webFrom + WEB_WINDOW), n, view};
+  };
   const drawWeb = () => {
     webBox.innerHTML = "";
     webNotes.length = 0;
-    const plan = webSlugPlan(A.web_pages);
-    A.web_pages.forEach((w, i) => webBox.append(webRow(w, i, {
-      changed: () => { webEdited = true; setDirty("form", t("dirty.form"), true); },
-      drop: () => { webEdited = true; A.web_pages.splice(i, 1); drawWeb();
-                    setDirty("form", t("dirty.form"), true); },
-      collision: plan[i] ? plan[i].collision : false,
-      notes: webNotes,
-    })));
+    const {from, to, n, view} = webWindow();
+    webRowsBox.innerHTML = "";
+    const plan = webPlanOf();
+    for (let pos = from; pos < to; pos++){
+      // Данные живут в A.web_pages, окно — только вид: номер строки в списке берём
+      // из вида, а не из позиции окна, чтобы ✕ и слайды не съехали относительно данных.
+      const {row, i} = view[pos];
+      webRowsBox.append(webRow(row, i, {
+        changed: () => { webEdited = true; webPlan = null; setDirty("form", t("dirty.form"), true); },
+        drop: () => { const at = Math.max(0, A.web_pages.indexOf(row));
+                      webEdited = true; A.web_pages.splice(at, 1); webPlan = null;
+                      webFrom = Math.min(webFrom, at); drawWeb();
+                      setDirty("form", t("dirty.form"), true); },
+        collision: plan[i] ? plan[i].collision : false,
+        notes: webNotes,
+      }));
+    }
+    webCountBox.textContent = webFilter.trim()
+      ? (n ? t("proj.web_found", {found: n, n: A.web_pages.length, shown: to - from})
+           : t("proj.web_none_found", {n: A.web_pages.length}))
+      : (n > WEB_WINDOW ? t("proj.web_shown", {shown: to - from, n}) : "");
+    if (n > WEB_WINDOW)
+      webBox.append(el("div", {class: "row", style: "margin-top:6px;align-items:center"},
+        el("button", {class: "btn sm", disabled: from <= 0 ? "" : null,
+          onclick: () => { webFrom = Math.max(0, webFrom - WEB_WINDOW); drawWeb(); }},
+          t("proj.web_prev")),
+        el("button", {class: "btn sm", disabled: to >= n ? "" : null,
+          onclick: () => { webFrom = Math.min(n - WEB_WINDOW, webFrom + WEB_WINDOW); drawWeb(); }},
+          t("proj.web_next")),
+        el("span", {class: "muted", style: "font-size:12px;margin-left:10px"}, t("proj.web_jump")),
+        webJump));
+    webBox.append(el("div", {class: "row", style: "align-items:center;margin-top:4px"}, webSearch));
+    webBox.append(el("div", {style: "max-height:560px;overflow-y:auto;margin-top:4px"}, webRowsBox),
+                  webCountBox);
     if (A.web_pages.length || !webCfg.legacy)
       webBox.append(webGlobalsRow(A.web_globals, {
         changed: () => { webEdited = true; setDirty("form", t("dirty.form"), true); },
@@ -8643,21 +8760,45 @@ async function renderProject(){
         unsupported: !!webCmd && !supportsProxy,
       }));
     webBox.append(el("button",{class:"btn sm",style:"margin-top:4px",
-      onclick:()=>{webEdited = true; A.web_pages.push(webNewPage()); drawWeb();
-                   setDirty("form", t("dirty.form"), true);}},
+      onclick:()=>{webEdited = true; A.web_pages.push(webNewPage()); webPlan = null;
+                   webFrom = A.web_pages.length;
+                   drawWeb(); setDirty("form", t("dirty.form"), true);}},
       t("proj.add_web")));
   };
+  webJump.addEventListener("change", () => {
+    const n = webView().length;
+    const want = webInt(webJump.value, 1);
+    if (!Number.isInteger(want) || want < 1 || want > n){ webJump.value = webFrom + 1; return; }
+    webFrom = Math.min(n - 1, want - 1);
+    drawWeb();
+  });
+  webSearch.addEventListener("input", () => {
+    webFilter = webSearch.value;
+    webFrom = 0;                       // окно всегда с начала найденного
+    drawWeb();
+  });
   drawWeb();
   // Длина путей: сводка под кнопкой и красные строки у корней и адресов. Находки приходят отдельным запросом
   // (обход зеркал не должен держать открытие страницы) и с ответом каждой записи.
   const pathBox = el("div", {});
   const drawPaths = () => { rootNotes.forEach(n => n.fill()); webNotes.forEach(n => n.fill()); pathBoxFill(pathBox); };
   let pathSeq = 0;              // номер запроса: ответ записи свежее запроса, ушедшего раньше него
-  const showPaths = d => { pathSeq++; pathsSet(d); drawPaths(); };
-  const asked = S.project.path, mine = ++pathSeq;
+  // Ответ обязан назвать тот же физический проект, что и кадр. Строка проекта из
+  // ответа, а не локальная: симлинк или перезапись пути между запросами делает
+  // совпадение по имени ложным (RFC 0020 AC-1, ревью 0cf002fe B05).
+  const snapProject = d => !!(d && d.snapshot && snap && d.snapshot.project === snap.project);
+  const showPaths = d => {
+    if (gen !== PROJECT_GEN) return;      // ответ записи пришёл после смены проекта: находки прежнего проекта не показываем
+    if (!snapProject(d)) return;          // ответ чужого проекта: находки в эту форму не применяются
+    snap = d.snapshot;                    // запись поменяла конфиг: снимок кадра теперь новый
+    pathSeq++; pathsSet(d); drawPaths();
+  };
+  const mine = ++pathSeq;
   api("/api/paths?project=" + encodeURIComponent(asked), {quiet:true}).then(d => {
-    // ответ позднее ухода со страницы, смены проекта или более свежего ответа записи не рисуется
-    if (d && Array.isArray(d.findings) && pathBox.isConnected && S.project && S.project.path === asked && mine === pathSeq) {
+    // Ответ рисуется только своему кадру и своему снимку: уход со страницы, смена
+    // проекта, более свежий ответ записи или другая редакция конфига — отказ.
+    if (pathsAnswerOk(d, {gen, cur: PROJECT_GEN, asked, project: S.project, seq: pathSeq,
+                          mine, snap, connected: pathBox.isConnected})) {
       pathsSet(d); drawPaths();
     }
   }).catch(() => {});
@@ -8711,7 +8852,8 @@ async function renderProject(){
         if (unresolved.length){
           e.target.textContent = t("proj.resolving");
           const res = await api("/api/confluence/resolve",{method:"POST",
-            body:JSON.stringify({project:S.project.path, refs: unresolved.map(r=>r.page_id)})});
+            body:JSON.stringify({project:asked, refs: unresolved.map(r=>r.page_id)})});
+          if (gen !== PROJECT_GEN) return;   // пока resolv отвечал, проект сменился: находки A не применяем
           (res.refs||[]).forEach(item=>{
             const row = A.sync_roots.find(r=>r.page_id === item.raw);
             if (!row) return;
@@ -8754,13 +8896,16 @@ async function renderProject(){
         }
         // Старый web-конфиг без правок не переписывается: панель не шлёт ни список,
         // ни опции, и YAML остаётся прежнего образца до первого изменения полей.
-        const payload = {project: S.project.path, ...rest};
+        // Сохранение — РОВНО ОДИН POST всей формы, включая невидимые строки списка:
+        // дробление на запросы-порции или запрос на строку запрещено (§3.1 RFC 0020).
+        const payload = {project: asked, ...rest};
         if (sendWeb)
           Object.assign(payload, webSetupPayload(web_pages, web_globals, {schema: true}));
         const r = await api("/api/setup",{method:"POST",
           body:JSON.stringify(confAttachmentsDrop(payload,
                                                   shownPolicy || (shownPolicy = confAttachmentsRead(get))))});
         e.target.disabled = false;
+        if (gen !== PROJECT_GEN) return;   // проект сменился, пока шла запись: результат A в экран B не рисуем
         if (r.ok){
           shownPolicy = {conf_attachments: A.conf_attachments, conf_attachment_max_mb: A.conf_attachment_max_mb};
           showPaths(r.path_findings);
@@ -8768,7 +8913,8 @@ async function renderProject(){
                 PATHS.lines ? "warn" : "ok");
           setDirty("form", t("dirty.form"), false);
           S.state = await api("/api/state");
-          S.project = S.state.projects.find(p=>p.path===S.project.path) || S.project;
+          if (gen !== PROJECT_GEN) return;   // проект сменился, пока читалось состояние: A обратно в экран B не возвращаем
+          S.project = S.state.projects.find(p=>p.path===asked) || S.project;
           renderOverview(); renderProjectAfterSave();
         }
       }),
@@ -8795,16 +8941,19 @@ async function renderProject(){
     saveButton("tokens", t("dirty.tokens"), t("tokens.save"), async ()=>{
       if (!Object.values(tk).some(v=>(v||"").trim())) return toast(t("tokens.nothing"), "warn");
       const r = await api("/api/tokens",{method:"POST",
-        body:JSON.stringify({project:S.project.path, ...tk})});
+        body:JSON.stringify({project:asked, ...tk})});
+      if (gen !== PROJECT_GEN) return;   // проект сменился, пока шли токены: результат A в экран B не рисуем
       if (r.ok){ toast(t("tokens.saved")); setDirty("tokens", t("dirty.tokens"), false);
         S.state = await api("/api/state");
-        S.project = S.state.projects.find(p=>p.path===S.project.path) || S.project;
+        if (gen !== PROJECT_GEN) return;   // проект сменился на чтении состояния: строка A в экран B не вернётся
+        S.project = S.state.projects.find(p=>p.path===asked) || S.project;
         renderProjectAfterSave(); }
     })));
 
   // 4. конфиг как текст — для того, чего нет в форме
   const yamlBox = sgroup(box, "project:yaml", t("yaml.title"));
-  const cfg = await api("/api/config?project=" + encodeURIComponent(S.project.path));
+  const cfg = await api("/api/config?project=" + encodeURIComponent(asked));
+  if (gen !== PROJECT_GEN) return;   // поздний ответ прежнего проекта: текст конфига A в редактор B не вписываем
   const ta = watch(el("textarea",{class:"mono",spellcheck:"false",
     style:"width:100%;min-height:340px;background:var(--console-bg);color:var(--console-ink);"+
           "border:1px solid var(--border);"+
@@ -8817,13 +8966,15 @@ async function renderProject(){
     el("div",{class:"row",style:"margin-top:12px"},
       saveButton("yaml", t("dirty.yaml"), t("yaml.save"), async ()=>{
         const r = await api("/api/config",{method:"POST",
-          body:JSON.stringify({project:S.project.path, text: ta.value})});
+          body:JSON.stringify({project:asked, text: ta.value})});
+        if (gen !== PROJECT_GEN) return;   // проект сменился, пока шла запись текста: результат A в экран B не рисуем
         if (r.ok){ showPaths(r.path_findings);
           toast((r.unchanged ? t("yaml.unchanged") : t("yaml.saved", {backup: r.backup}))
                 + (PATHS.lines ? " · " + t("pathlen.toast", {n: PATHS.lines}) : ""), PATHS.lines ? "warn" : "ok");
           setDirty("yaml", t("dirty.yaml"), false);
           S.state = await api("/api/state");
-          S.project = S.state.projects.find(p=>p.path===S.project.path) || S.project;
+          if (gen !== PROJECT_GEN) return;   // проект сменился на чтении состояния: строка A в экран B не вернётся
+          S.project = S.state.projects.find(p=>p.path===asked) || S.project;
           renderOverview(); }
       }),
       el("button",{class:"btn sm",onclick:()=>{ if (confirmLeave()) renderProject(); }},
@@ -8831,9 +8982,11 @@ async function renderProject(){
       el("span",{class:"muted",style:"font-size:12px"}, t("yaml.note")))));
 
   await renderModelsCard(box, "project");
+  if (gen !== PROJECT_GEN) return;   // пока рисовались карточки, сменили проект: хвост отрисовки A не дорисовываем
   renderGitCard(box);
   renderPanelCard(box);
   await renderKinds(box);
+  if (gen !== PROJECT_GEN) return;
   try { await renderConnectorRoles(box); }
   catch (e){ showFault(t("modules.refresh_failed", {id: "connectors", why: e.message})); }
   try { await renderSourceAccess(box); }
