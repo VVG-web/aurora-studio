@@ -230,6 +230,10 @@ REPORT_NEXT_MAX = 2048          # **Next:** — предельная длина 
 # плюс `index.md`. Глубина ограничена геометрией `path_budget`, а не числом страниц.
 REPORT_LOCAL_MAX = 64 * (80 + 1) + len("index.md")
 REPORT_SKIP_MAX = 3 * 1024 * 1024   # блок пропущенных вложений одной страницы
+# Сохранённая ячейка `Query` переживает ровно столько знаков, сколько пишет
+# `SiteMirror.row_cells` (обрезка `[:16]`). Длиннее — значит молчаливая потеря при
+# перечитывании прежнего журнала, поэтому она непредставима, а не усекается.
+REPORT_QUERY_MAX = 16
 REPORT_HEAD_MAX = 4096              # **Stop:** с причиной и **Attachments:**
 
 def _new_tracer():
@@ -1603,6 +1607,39 @@ class _PriorReportRowsExceeded(OSError):
     pass
 
 
+class _PriorRowUnrepresentable(OSError):
+    pass
+
+
+class _BoundedPriorStream(io.RawIOBase):
+    """Счётчик фактически прочитанных байтов прежнего журнала.
+
+    Ограничение держит именно прочитанное, а не заявленный `st_size`: размер может
+    разойтись с потоком. Больше `REPORT_BYTES_MAX + 1` байт не читается никогда.
+    """
+
+    def __init__(self, stream):
+        super().__init__()
+        self._stream = stream
+        self.read_total = 0
+
+    def readable(self):
+        return True
+
+    def readinto(self, view):
+        room = REPORT_BYTES_MAX + 1 - self.read_total
+        if room <= 0:
+            raise _PriorReportTooLarge(self.read_total)
+        data = self._stream.read(min(len(view), room))
+        size = len(data)
+        if size:
+            view[:size] = data
+            self.read_total += size
+            if self.read_total > REPORT_BYTES_MAX:
+                raise _PriorReportTooLarge(self.read_total)
+        return size
+
+
 class _BoundedReportMirror(SiteMirror):
     def __init__(self, out, area):
         super().__init__(out)
@@ -1616,19 +1653,20 @@ class _BoundedReportMirror(SiteMirror):
             stream = self.area.read(path, binary=True)
         except FileNotFoundError:
             return []
-        with stream, io.BytesIO() as snapshot:
+        with stream:
             size = os.fstat(stream.fileno()).st_size
             if size > REPORT_BYTES_MAX:
                 raise _PriorReportTooLarge(size)
-            while chunk := stream.read(min(_CHUNK, REPORT_BYTES_MAX + 1 - snapshot.tell())):
-                snapshot.write(chunk)
-                if snapshot.tell() > REPORT_BYTES_MAX:
-                    raise _PriorReportTooLarge(snapshot.tell())
-            snapshot.seek(0)
+            # Потоковое чтение вместо снимка всего файла: промежуточный образ второго
+            # прохода держит диагностический блок пропущенных вложений, и его байты не
+            # обязаны становиться пиком памяти. Ограничение фактического чтения, проверка
+            # размера, отсутствие перехода по ссылкам и разделение строк сохранены.
+            reader = _BoundedPriorStream(stream)
             columns = [c.strip() for c in self.columns]
             rows = []
             # Keep Mirror.state_cells' legacy whitespace and UTF-8 semantics.
-            with io.TextIOWrapper(snapshot, encoding="utf-8", errors="ignore") as lines:
+            with io.TextIOWrapper(io.BufferedReader(reader),
+                                  encoding="utf-8", errors="ignore") as lines:
                 for line in lines:
                     if line.startswith("|") and not line.startswith("|---"):
                         cells = [c.strip() for c in line.strip().strip("|").split("|")]
@@ -1642,8 +1680,23 @@ class _BoundedReportMirror(SiteMirror):
                             # отдельно: они не строки таблицы.
                             if len(rows) + 1 > REPORT_ROWS_MAX:
                                 raise _PriorReportRowsExceeded(len(rows) + 1)
+                            self._check_saved_row(cells)
                             rows.append(cells)
             return rows
+
+    @staticmethod
+    def _check_saved_row(cells):
+        """Сохранённая строка прежнего журнала обязана пережить перечитывание без потерь.
+
+        Единственное поле, которое `SiteMirror.row_cells` усекает — `Query` до
+        `REPORT_QUERY_MAX` знаков. Сохранённое значение длиннее пишет движок, а не
+        человек, поэтому оно означает испорченный журнал: молчаливое усечение потеряло
+        бы различие двух страниц. Отказ — до сети, кэша и любых мутаций, в обычном и
+        компактном режимах одинаково: это перечитывание, а не новое ограничение записи.
+        Причина не раскрывает исходное значение и не расширяет дайджест.
+        """
+        if len(cells) == 9 and len(cells[3]) > REPORT_QUERY_MAX:
+            raise _PriorRowUnrepresentable()
 
 
 class ReportBudget:
@@ -1860,6 +1913,9 @@ class ReportBudget:
         except _PriorReportRowsExceeded as exc:
             self.problem = "report-too-large"
             self.prior_rows = exc.args[0]
+            return self.problem
+        except _PriorRowUnrepresentable:
+            self.problem = "report-row-unrepresentable"
             return self.problem
         except OSError:
             self.problem = "report-read-failed"
