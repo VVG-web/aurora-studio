@@ -1142,8 +1142,7 @@ class SiteMirror(Mirror):
     @contextlib.contextmanager
     def _diagnostic_directory(self, folder):
         """Проверяем каждый компонент при входе, не только при перечислении родителя."""
-        root = os.path.abspath(self.out)
-        rel = os.path.relpath(folder, root)
+        rel = os.path.relpath(folder, os.path.abspath(self.out))
         parts = [] if rel == "." else rel.split(os.sep)
         if parts and parts[0] == "..":
             raise OSError(f"каталог вне зеркала: {folder}")
@@ -1161,7 +1160,7 @@ class SiteMirror(Mirror):
                 from web_winfs import WinFS
                 self._diag_win = WinFS()
             with contextlib.ExitStack() as held:
-                drive, tail = os.path.splitdrive(self._win_scan_path(root))
+                drive, tail = os.path.splitdrive(self._win_scan_path(os.path.abspath(self.out)))
                 cur = drive + os.sep
                 handle = held.enter_context(self._diag_win.directory(cur))
                 for component in tail.split(os.sep):
@@ -1177,7 +1176,7 @@ class SiteMirror(Mirror):
             return
 
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        fd = os.open(root, flags)
+        fd = os.open(self.out, flags)
         try:
             self._directory_identity(fd, self._scan_root_id, root=True)
             for depth, name in enumerate(parts):
@@ -1197,10 +1196,14 @@ class SiteMirror(Mirror):
             self.name, self.short, self.file_id, self.attributes = name, short, file_id, attributes
 
         def is_dir(self, *, follow_symlinks):
+            if not follow_symlinks and self.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return False
             return bool(self.attributes & stat.FILE_ATTRIBUTE_DIRECTORY)
 
         def is_file(self, *, follow_symlinks):
-            return not self.is_dir(follow_symlinks=False)
+            if not follow_symlinks and self.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return False
+            return not (self.attributes & stat.FILE_ATTRIBUTE_DIRECTORY)
 
     @classmethod
     def _win_records(cls, data):

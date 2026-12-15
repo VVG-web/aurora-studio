@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from harness import test
 
-from cases.part_288 import _cfg, _page_links, _run, _w
+from cases.part_288 import _cfg, _diagnostic_dir_alias, _page_links, _run, _w
 
 MIB = 1024**2
 
@@ -82,7 +82,7 @@ def test_web_disk_admission_unverified_volume_and_space(tmp: Path):
     """Неподтверждённый том и непроверяемый остаток — отдельные причины, допуска нет."""
     W = _w()
 
-    def _unbound(_path):
+    def _unbound(_path, *, measure):
         raise W._DiskVolumeUnverified()
 
     with patch.object(W, "volume_bind", _unbound):
@@ -146,18 +146,39 @@ def test_web_disk_volume_bind_follows_missing_target_under_safe_parent(tmp: Path
     bind = W.volume_bind(goal)
     assert bind["path"] == str(tmp)
     assert bind["missing_tail"] == ["нет", "глубже", "Sources", "Web"]
-    assert bind["bind"] == (os.lstat(tmp).st_dev, os.lstat(tmp).st_ino)
+    if os.name == "nt":
+        win = W.WinFS()
+        with win.directory(str(tmp)) as handle:
+            assert bind["bind"] == win.identity(handle)
+    else:
+        assert bind["bind"] == (os.lstat(tmp).st_dev, os.lstat(tmp).st_ino)
     # Ссылка на иной том как цель: привязки нет, а не «родитель сошёл за цель».
     link = tmp / "link"
     other = tmp / "other"
     other.mkdir()
-    link.symlink_to(other)
+    _diagnostic_dir_alias(link, other)
     try:
         W.volume_bind(link)
     except W._DiskVolumeUnverified:
         pass
     else:
         raise AssertionError("symlink-цель получила допуск без подтверждения тома")
+    assert W.disk_admission([link / "missing"])[0]["result"] == "disk-volume-unverified"
+
+
+@test
+def test_web_disk_rechecks_secondary_anchor_and_new_junction(tmp: Path):
+    W = _w()
+    secondary = tmp / "secondary"
+    secondary.mkdir()
+    rows = W.disk_admission([tmp, secondary, tmp / "new" / "leaf"], reserve_mib=0)
+    assert len(rows) == 1 and rows[0]["result"] == "ok" and rows[0]["available"] > 0, rows
+    secondary.rename(tmp / "old")
+    secondary.mkdir()
+    assert W.disk_admission_recheck(rows) == "disk-volume-unverified"
+    rows = W.disk_admission([tmp, tmp / "new" / "leaf"])
+    _diagnostic_dir_alias(tmp / "new", secondary)
+    assert W.disk_admission_recheck(rows) == "disk-volume-unverified"
 
 
 @test
@@ -225,9 +246,9 @@ def _other_device(W, path):
     prefix = os.path.normcase(path if os.path.isabs(path)
                               else os.path.join(os.getcwd(), path))
 
-    def probe(target):
+    def probe(target, *, measure=False):
         abs_target = target if os.path.isabs(target) else os.path.join(os.getcwd(), target)
-        info = real(target)
+        info = real(target, measure=measure)
         if os.path.normcase(abs_target).startswith(prefix):
             info = dict(info, dev=info["dev"] + 99, bind=(info["bind"][0] + 99, info["bind"][1]))
         return info

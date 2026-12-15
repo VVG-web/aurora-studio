@@ -46,7 +46,7 @@ import threading
 import time
 import zlib
 from collections import OrderedDict
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import date, timedelta
 from functools import lru_cache
 from itertools import chain
@@ -1407,52 +1407,83 @@ class _DiskVolumeUnverified(OSError):
     def __init__(self, code="disk-volume-unverified"):
         super().__init__(code)
         self.code = code
-def volume_available(path):
-    """Свободные байты тома `path`; None — остаток невозможно измерить.
 
-    `f_bavail` (не `f_bfree`): это то, чем реально может воспользоваться обычный
-    пользователь, а не всё, что осталось включая резерв root.
 
-    Пробел платформы: `os.statvfs` есть только на POSIX. На нативной Windows остаток
-    надо брать из `GetDiskFreeSpaceExW` удерживаемого каталога, а цепь тома — из
-    reparse-данных junction; на macOS это не проверяется и синтетикой не подменяется
-    (RFC 0020 AC-7, ревью 0cf002fe B04).
-    """
+def volume_available(anchor):
+    """Остаток для вызывающего пользователя, с учётом квот и резерва ОС."""
     try:
-        usage = os.statvfs(path)
+        if os.name == "nt":
+            import ctypes as C
+            query = C.WinDLL("kernel32").GetDiskFreeSpaceExW
+            query.argtypes = (C.c_wchar_p, C.POINTER(C.c_ulonglong), C.c_void_p, C.c_void_p)
+            query.restype = C.c_int
+            available = C.c_ulonglong()
+            if not query(anchor, C.byref(available), None, None):
+                return None
+            return available.value
+        usage = os.fstatvfs(anchor)
     except OSError:
         return None
     block = usage.f_frsize or usage.f_bsize
-    if not block:
-        return None
-    return int(usage.f_bavail) * int(block)
-def volume_bind(path):
-    """Физическая привязка тома: `(st_dev, st_ino)` ближайшего существующего предка.
+    return int(usage.f_bavail) * int(block) if block else None
 
-    Цель ещё может не существовать: проверяется ближайший существующий предок и
-    названный хвост отсутствующих компонентов. Пробных объектов нет, ссылки и
-    junction не раскрываются: `os.stat` идёт с `follow_symlinks=False` там, где объект
-    уже есть, а имя тома как доказательство не используется.
-    """
+
+def volume_bind(path, *, measure=False):
+    """Проверить цепочку от корня до первого отсутствующего имени без перехода по ссылкам."""
     target = os.path.abspath(path)
-    tail = []
-    here = target
-    while not os.path.lexists(here):
-        parent = os.path.dirname(here)
-        if parent == here:
-            raise _DiskVolumeUnverified()
-        tail.append(os.path.basename(here))
-        here = parent
-    if os.path.islink(here) and here == target:
-        raise _DiskVolumeUnverified()
+    drive, tail = os.path.splitdrive(target)
+    parts = [name for name in tail.split(os.sep) if name]
+    here = drive + os.sep
     try:
-        info = os.lstat(here)
+        with ExitStack() as held:
+            if os.name == "nt":
+                if len(drive) != 2 or drive[1] != ":":
+                    raise _DiskVolumeUnverified()
+                win = WinFS()
+                # directory открывает саму reparse-точку и отвергает её; ни один
+                # предок не получает SHARE_DELETE до завершения запроса квоты.
+                handle = held.enter_context(win.directory(here))
+                win.require_local(handle)
+                for name in parts:
+                    child = os.path.join(here, name)
+                    try:
+                        os.lstat("\\\\?\\" + child)
+                    except FileNotFoundError:
+                        break
+                    handle = held.enter_context(win.directory(child))
+                    here = child
+                identity = win.identity(handle)
+                anchor = "\\\\?\\" + here
+            else:
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                # Системные /var и /tmp на macOS указывают в /private.
+                if sys.platform == "darwin" and parts and parts[0] in ("tmp", "var"):
+                    here = os.path.join(here, parts[0])
+                    if os.path.realpath(here) != "/private" + here:
+                        raise _DiskVolumeUnverified()
+                    anchor = os.open("/private" + here, flags)
+                else:
+                    anchor = os.open(here, flags)
+                held.callback(os.close, anchor)
+                for name in parts[1:] if here != os.sep else parts:
+                    try:
+                        anchor = os.open(name, flags, dir_fd=anchor)
+                    except FileNotFoundError:
+                        break
+                    held.callback(os.close, anchor)
+                    here = os.path.join(here, name)
+                info = os.fstat(anchor)
+                identity = info.st_dev, info.st_ino
+            if not identity[1]:
+                raise _DiskVolumeUnverified()
+            missing = target[len(here):].lstrip(os.sep)
+            return {"path": here, "bind": identity, "dev": identity[0],
+                    "missing_tail": missing.split(os.sep) if missing else [],
+                    "available": volume_available(anchor) if measure else None}
     except OSError:
         raise _DiskVolumeUnverified() from None
-    # `dev` — номер тома, а не путь: два пути на одном томе делят одно свободное место,
-    # и их вклады обязаны складываться, а не считаться независимыми томами.
-    return {"path": here, "bind": (info.st_dev, info.st_ino), "dev": info.st_dev,
-            "missing_tail": list(reversed(tail))}
+
+
 def disk_admission(targets, *, reserve_mib=DISK_ADMIT_RESERVE_MIB, copies=(), extra=()):
     """Допуск по свободному месту для каждого задействованного тома (RFC 0020 §4.3).
 
@@ -1474,13 +1505,14 @@ def disk_admission(targets, *, reserve_mib=DISK_ADMIT_RESERVE_MIB, copies=(), ex
             return volumes[key]
         row = {"path": path, "verified": False, "available": None, "copies": 0, "extra": 0}
         try:
-            bind = volume_bind(path)
+            bind = volume_bind(path, measure=True)
             row["verified"] = True
             row["bind"] = bind["bind"]
             row["dev"] = bind["dev"]
             row["anchor"] = bind["path"]
             row["missing_tail"] = bind["missing_tail"]
-            row["available"] = volume_available(bind["path"])
+            row["available"] = bind["available"]
+            row["anchors"] = [(bind["path"], bind["bind"], path)]
         except _DiskVolumeUnverified:
             pass
         volumes[key] = row
@@ -1507,6 +1539,11 @@ def disk_admission(targets, *, reserve_mib=DISK_ADMIT_RESERVE_MIB, copies=(), ex
         if keep is not None:
             keep["copies"] += row["copies"]
             keep["extra"] += row["extra"]
+            keep["anchors"].extend(row["anchors"])
+            if row["available"] is None or keep["available"] is None:
+                keep["available"] = None
+            else:
+                keep["available"] = min(keep["available"], row["available"])
             if row.get("copies_unbounded"):
                 keep["copies_unbounded"] = True
             continue
@@ -1562,12 +1599,16 @@ def disk_admission_recheck(rows, bind=None) -> str:
     """
     probe = bind or volume_bind
     for row in rows:
-        try:
-            goal = probe(row.get("anchor") or row["path"])
-        except _DiskVolumeUnverified:
-            return "disk-volume-unverified"
-        if goal["bind"] != row.get("bind"):
-            return "disk-volume-unverified"
+        for anchor, expected, path in row["anchors"]:
+            try:
+                if probe(anchor)["bind"] != expected:
+                    return "disk-volume-unverified"
+                # Под владением могла появиться отсутствовавшая часть пути.
+                # Даже на общем томе проверяем каждую цель, включая кэш и temp.
+                if os.path.abspath(path) != anchor and probe(path)["dev"] != expected[0]:
+                    return "disk-volume-unverified"
+            except _DiskVolumeUnverified:
+                return "disk-volume-unverified"
     return ""
 def verify_copy_bound(opt):
     """Консервативная граница `Dᵢ` физически занятого места одной копии `--verify` на пике.
@@ -1865,6 +1906,9 @@ class ReportBudget:
             return self.problem
         if self.problem == "report-read-failed":
             return self.problem
+        if self.exact:
+            return (f"{self.problem}: строк {len(self.rows)} из {self.rows_max}, "
+                    f"байт {self.exact} из {self.bytes_max}")
         cont, nxt = self.forms()
         return (f"{self.problem}: строк {len(self.rows)} из {self.rows_max}, "
                 f"байт {max(cont, nxt)} из {self.bytes_max} "
@@ -6296,12 +6340,9 @@ def _skip_blocks(members):
     for member in members:
         with gzip.GzipFile(fileobj=io.BytesIO(member), mode="rb") as stream:
             yield from iter(lambda: stream.read(_CHUNK), b"")
-def _journal_parts(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False,
-                   interim=False):
-    extra = []
-    if attachments:
-        extra.append(f"**Attachments:** {attachments}")
-    extra.append(f"**Stop:** {stop or '-'}")
+
+
+def _journal_tail(run, next_seed, *, continuation=False, interim=False):
     tail = []
     if continuation:
         tail.extend((_CONTINUATION_MARKER,
@@ -6315,22 +6356,21 @@ def _journal_parts(mirror, run, stop="", next_seed="", attachments=0, *, continu
         tail.append(_CONTINUATION_MARKER)
     elif next_seed:
         tail.append(f"**Next:** {next_seed}")
-    head, table = mirror.state_parts()
-    return head, extra, table, tail
+    return tail
 
 
 def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False,
                    interim=False):
-    head, extra, table, tail = _journal_parts(mirror, run, stop, next_seed, attachments,
-                                              continuation=continuation, interim=interim)
+    head, table = mirror.state_parts()
+    extra = [f"**Attachments:** {attachments}"] if attachments else []
+    extra.append(f"**Stop:** {stop or '-'}")
+    tail = _journal_tail(run, next_seed, continuation=continuation, interim=interim)
     if run.report is not None:
-        # Точная сверка обеих устанавливаемых форм до мутации (RFC 0020 §4.2): резерв
-        # консервативен, поэтому финальная сверка обязана сравнить фактические байты
-        # с порогом. В журнал входит расжатое содержимое пропущенных вложений.
-        # Кроме фактического окончания сверяются оба канонических образа: прерванный
-        # сетью прогон устанавливает `Continuation`, а не тот хвост, что пишется сейчас.
+        # До первой замены проверяем и промежуточный, и будущий финальный образ.
+        # Хвост `Next` проверяется, но не записывается до подтверждения курсора.
+        # При сетевом отказе устанавливается только фактический образ со счётчиками.
         run.report.clear_reserves()
-        tails = [tail, run.report.continuation_tail(), run.report.next_tail()]
+        tails = [tail, _journal_tail(run, next_seed)] if interim else [tail]
         if run.report.final_check(head=head, extra=extra, table=table,
                                   skip_bytes=run.report.skip_bytes, tails=tails):
             raise _ReportRefusal(run.report.report())
@@ -6921,7 +6961,8 @@ def _run_impl(a) -> int:
             # не вызывает финальной замены; отказ финального образа не откатывает
             # подтверждённый курсор. Каждый из этих сбоев — RC2, а не молчаливый RC0.
             try:
-                _write_journal(mirror, run, run.stop, "", run.files_total, interim=True)
+                _write_journal(mirror, run, run.stop, next_seed if final_report else "",
+                               run.files_total, interim=True)
             except _DiskLimit as exc:
                 if not run.stop:
                     run.stop = exc.reason

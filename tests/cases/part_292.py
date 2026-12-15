@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 import hashlib
 import json
@@ -338,6 +339,26 @@ console.log(JSON.stringify(cases));
             assert value is False, f"{name} обязан отказать: {out}"
 
 
+@contextmanager
+def _deny_read(path):
+    """Временно закрыть чтение файла или перечисление каталога тестового проекта."""
+    if os.name == "nt":
+        # chmod на Windows меняет только атрибут «только чтение».
+        sid = "*S-1-1-0"
+        subprocess.run(["icacls", str(path), "/deny", sid + ":(RD)"], check=True)
+        try:
+            yield
+        finally:
+            subprocess.run(["icacls", str(path), "/remove:d", sid], check=True)
+    else:
+        mode = path.stat().st_mode & 0o7777
+        path.chmod(0)
+        try:
+            yield
+        finally:
+            path.chmod(mode)
+
+
 @test
 def test_paths_answers_carry_the_snapshot_they_measured(tmp: Path):
     """Сервер называет снимок: `/api/paths`, `/api/config` и ответ записи — один и тот же проект и конфиг.
@@ -363,11 +384,8 @@ def test_paths_answers_carry_the_snapshot_they_measured(tmp: Path):
         assert later["config_sha256"] != snap["config_sha256"], "снимок не следит за конфигом"
 
         # Нечитаемый конфиг: пустой хеш, а не выдуманный — совпасть он ни с чем не может.
-        os.chmod(root / "aurora.config.yaml", 0)
-        try:
+        with _deny_read(root / "aurora.config.yaml"):
             broken = ck.path_findings(str(root))["snapshot"]
-        finally:
-            os.chmod(root / "aurora.config.yaml", 0o644)
         assert broken["config_sha256"] == "", broken
     finally:
         restore()
@@ -565,8 +583,7 @@ def test_unreadable_config_or_folder_is_never_reported_as_a_clean_walk(tmp: Path
     считается по двум флагам: `partial` (потолок глубины, файлов или срока) и
     `unreadable` (что-то не открылось). Любой из них делает
     `interactive_paths_complete` ложным, и панель обязана сказать «проверено
-    частично» или «не проверено». Проверка поднимает это на реальных правах доступа:
-    каталог и конфиг с `000` не открываются даже владельцу.
+    частично» или «не проверено». Проверка меняет права доступа в тестовом проекте.
     """
     import os
 
@@ -580,17 +597,13 @@ def test_unreadable_config_or_folder_is_never_reported_as_a_clean_walk(tmp: Path
     clean = pb.assess(str(root), current="macos").api()
     assert clean["interactive_paths_complete"] is True, clean
 
-    os.chmod(locked, 0)
-    try:
+    with _deny_read(locked):
         api = pb.assess(str(root), current="macos").api()
         assert api["unreadable"] is True, api
         assert api["interactive_paths_complete"] is False, \
             "нечитаемый каталог не должен выглядеть полным обходом"
-    finally:
-        os.chmod(locked, 0o755)
 
-    os.chmod(cfg, 0)
-    try:
+    with _deny_read(cfg):
         rep = pb.assess(str(root), current="macos")
         api = rep.api()
         assert api["unreadable"] is True, api
@@ -598,5 +611,3 @@ def test_unreadable_config_or_folder_is_never_reported_as_a_clean_walk(tmp: Path
             "нечитаемый конфиг не должен давать «находок нет»"
         assert api["findings"] == [], \
             "на нечитаемом конфиге находок не ищем: пустой список здесь — следствие отказа, а не чистый результат"
-    finally:
-        os.chmod(cfg, 0o644)

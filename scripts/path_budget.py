@@ -294,7 +294,7 @@ def _held_directory(root, parts, expected, win, *, project=False, anchor=None):
             prefix = root.strip(os.sep)
         else:
             project_root, fd, check_project = anchor
-            prefix = os.path.relpath(root, project_root)
+            prefix = os.path.relpath(root, os.path.abspath(project_root))
             if prefix == ".." or prefix.startswith("../"):
                 raise OSError("проверяемая папка вне проекта")
         for name in (*prefix.split(os.sep), *parts):

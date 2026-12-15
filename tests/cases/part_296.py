@@ -230,7 +230,8 @@ def test_full_site_checks_case_variants_as_configured_and_scans_each_tree_once(t
 def test_full_site_never_certifies_a_tree_without_identity(tmp: Path):
     pb = _pb()
     root = _web_project(tmp)
-    web = root / "Sources" / "Web"
+    # Временный каталог на Windows может быть задан коротким именем 8.3.
+    web = (root / "Sources" / "Web").resolve()
     original = os.stat
 
     def stat_without_id(path, *args, **kwargs):

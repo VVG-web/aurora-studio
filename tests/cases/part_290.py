@@ -425,6 +425,58 @@ _PARTIAL_ROUTES = {"https://site.example/": _page_links("/a", "/self"),
 
 
 @test
+def test_web_report_final_image_byte_boundaries(tmp: Path):
+    """Оба формата: больший образ ровно 20 МБ допускается, +1 Б не меняет журнал и state."""
+    W = _w()
+    state_parts = W.SiteMirror.state_parts
+    for compact in (False, True):
+        argv = ("--apply", "--compact-report") if compact else ("--apply",)
+        for long_next in (False, True):
+            # В одном случае больше Continuation, в другом — настоящий Next.
+            next_url = SEED + ("a" * 80 if long_next else "a")
+            cfg = _PARTIAL_CFG.replace(SEED + "a\n", next_url + "\n")
+            routes = {**_PARTIAL_ROUTES, next_url: _PARTIAL_ROUTES[SEED + "a"]}
+            root = tmp / f"{compact}-{long_next}"
+            events, tracer = _trace_mutations()
+            with tracer:
+                rc, _, text = _run(root / "baseline", cfg, routes, argv=argv)
+            assert rc == 0, text
+            interim, final = [data for name, data in events if name == "update_log.md"]
+            assert b"**Continuation:**" in interim and b"**Next:**" not in interim
+            assert f"**Next:** {next_url}\n".encode() in final
+            assert (len(final) > len(interim)) == long_next and len(final) != len(interim)
+            state_names = {p.name for p in _state_paths(root / "baseline" / "p").values()}
+
+            for over in (0, 1):
+                padding = 20_000_000 + over - max(len(interim), len(final))
+                sizes = []
+                state_writes = []
+
+                def padded_parts(mirror):
+                    head, table = state_parts(mirror)
+                    return [*head, "x" * (padding - 1)], table
+
+                def replace(actual, src, dst):
+                    name = Path(dst).name
+                    if name == "update_log.md":
+                        sizes.append(Path(src).stat().st_size)
+                    elif name in state_names:
+                        state_writes.append(name)
+                    return actual(src, dst)
+
+                with patch.object(W.SiteMirror, "state_parts", padded_parts), _on_replace(replace):
+                    rc, _, text = _run(root / str(over), cfg, routes, argv=argv)
+                if over:
+                    assert rc == 2 and "report-too-large" in text, text
+                    assert "байт 20000001 из 20000000" in text, text
+                    assert not sizes and not state_writes, (sizes, state_writes)
+                else:
+                    assert rc == 0, text
+                    assert sizes == [len(interim) + padding, len(final) + padding], sizes
+                    assert max(sizes) == 20_000_000 and set(state_writes) == state_names
+
+
+@test
 def test_web_apply_publishes_interim_then_state_then_final_report(tmp: Path):
     """Успешный Apply: ровно две замены, состояние между ними, `Next` после подтверждения."""
     events, tracer = _trace_mutations()
