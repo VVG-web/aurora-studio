@@ -2248,8 +2248,8 @@ def request_lang(q: dict) -> str:
 MESSAGE_KEYS = ("error", "why", "note", "warning", "hint", "wait", "python_error", "readonly")
 # Причины runtime приходят из `aurora_runtime`/`agent_core` и тоже показываются человеку.
 # Держим их отдельно: общий перечень ключей сверяется с `kit_i18n.MESSAGE_KEYS`.
-MESSAGE_EXTRA = ("reason", "fallback_why")
-MESSAGE_LISTS = ("errors", "warns", "blocker_why", "notes", "warn")  # находки доктора и предупреждения раздела: список сообщений под одним ключом
+MESSAGE_EXTRA = ("reason", "fallback_why", "refused")
+MESSAGE_LISTS = ("errors", "warns", "blocker_why", "notes", "warn", "incomplete")
 _MATCHERS: dict = {}
 
 

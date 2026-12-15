@@ -267,6 +267,9 @@
     }
   },
   "messages": {
+    "{}: папка не обходится (путь вне проверяемого проекта)": "{}: folder not scanned (path outside the project being checked)",
+    "корень проекта недоступен или заменён при проверке": "the project root is unavailable or was replaced during the check",
+    "не определён состав ресурсов: {}": "could not identify the resources to check: {}",
     "локальные пути машины лежат в индексе git: {} ({}) → правило .gitignore не действует задним числом, снимите с учёта, файлы на диске останутся: git rm -r --cached -f -q {}": "the machine's local paths are in the git index: {} ({}) → a .gitignore rule does not work retroactively; untrack them, files stay on disk: git rm -r --cached -f -q {}",
     "локальные пути машины лежат в индексе git, а правило перекрыто: {} ({}) → снимите с учёта, файлы на диске останутся: git rm -r --cached -f -q {}; уберите отрицание `!` после блока кита, иначе следующий `git add` вернёт файл": "the machine's local paths are in the git index and the rule is overridden: {} ({}) → untrack them, files stay on disk: git rm -r --cached -f -q {}; remove the `!` negation after the kit block, otherwise the next `git add` brings the file back",
     "локальные пути машины лежат в индексе git, а правила нет: {} ({}) → снимите с учёта, файлы на диске останутся: git rm -r --cached -f -q {}; выполните kit:update": "the machine's local paths are in the git index and the rule is missing: {} ({}) → untrack them, files stay on disk: git rm -r --cached -f -q {}; run kit:update",
