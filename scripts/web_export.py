@@ -3584,24 +3584,34 @@ def _disk_page_body(text: str):
     return body.removesuffix("\n")
 
 
-def _read_manifest(root: str, page_dir: str) -> tuple:
+def _bad_json_constant(value):
+    raise ValueError(f"неверная числовая константа JSON: {value}")
+
+
+def _read_manifest(root: str, page_dir: str, *, diagnostic=None) -> tuple:
     """Прочитать manifest страницы один раз: `(данные, причина_отказа)`.
 
     Форма проверки одна на всех: `load_manifest` берёт данные, `manifest_error` —
     причину. Различимые исходы: нет файла (не ошибка, пустой результат), не читается,
-    битый JSON, неподходящая форма.
+    битый JSON, неподходящая форма. Уже найденный при обходе файл не может
+    незаметно стать «отсутствующим» из-за отказа доступа или замены.
     """
     rel = f"{page_dir}/{ASSET_DIR}/manifest.json" if page_dir else f"{ASSET_DIR}/manifest.json"
     empty = {"version": 2, "shared": False, "assets": {}}
-    full = real_inside(root, rel)
-    if not full or not os.path.isfile(full):
-        return empty, ""
+    if diagnostic is None:
+        full = real_inside(root, rel)
+        if not full or not os.path.isfile(full):
+            return empty, ""
     try:
-        with open(full, encoding="utf-8") as f:
-            data = json.load(f)
+        if diagnostic is None:
+            with open(full, encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            with diagnostic._diagnostic_file(rel) as fd, open(fd, encoding="utf-8", closefd=False) as f:
+                data = json.load(f, parse_constant=_bad_json_constant)
     except OSError as exc:
         return empty, f"{rel}: не читается ({exc.strerror or exc})"
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return empty, f"{rel}: битый JSON ({exc})"
     if (not isinstance(data, dict) or not isinstance(data.get("assets"), dict)
             or any(not isinstance(entry, dict) for entry in data["assets"].values())):
@@ -8317,57 +8327,190 @@ def _rollback_layout(a) -> int:
     return 0
 
 
+def _unlisted_assets(mirror, folder, names, known, short_names=None):
+    """Различать отдельные имена, но не считать псевдоним того же имени лишним."""
+    import unicodedata
+
+    def key(value):
+        # Ключ лишь выбирает кандидатов. Однобуквенный регистр объединяет
+        # σ/ς, но не смешивает разные жёсткие ссылки ß и ss. Решает сам том.
+        if value.isascii():
+            return value.upper()
+        if os.name != "nt":
+            value = unicodedata.normalize("NFD", value)
+            value = (ch for ch in value if unicodedata.category(ch) != "Cf")
+        return "".join(up if len(up := ch.upper()) == 1 else ch for ch in value)
+
+    aliases = None
+    for name in names:
+        if name in known:
+            continue
+        if aliases is None:
+            # Только для расхождений; работаем в пределах вложений одной страницы.
+            aliases = {}
+            for ref in known.keys() - set(names):
+                if ref and os.path.basename(ref) == ref and ref not in (".", "..") and "\0" not in ref:
+                    aliases.setdefault(key(ref), []).append(ref)
+        for spelling in (name, short_names.get(name)) if short_names else (name,):
+            if not spelling:
+                continue
+            candidates = aliases.get(key(spelling), ())
+            for ref in candidates:
+                if mirror._same_entry(folder, name, ref):
+                    candidates.remove(ref)
+                    break
+            else:
+                continue
+            break
+        else:
+            yield name
+
+
+def _diagnostic_epoch(previous=None):
+    """Наблюдать за созданием и снятием lock, не создавая файлов диагностики."""
+    folder = os.path.dirname(os.path.abspath(LOCK_FILE))
+    while True:
+        try:
+            info = os.stat(folder)
+            break
+        except FileNotFoundError:
+            parent = os.path.dirname(folder)
+            if parent == folder:
+                print(f"web_export: недоступен каталог lock: {folder}")
+                return None
+            folder = parent
+        except OSError as exc:
+            print(f"web_export: не проверен каталог lock: {exc}")
+            return None
+    if os.name == "nt":
+        # st_ctime на Windows обозначает создание, а mtime можно восстановить.
+        # Сравниваем NTFS ChangeTime и ID одного открытого каталога.
+        from web_winfs import WinFS
+        try:
+            win = WinFS()
+            with win.directory(folder) as handle:
+                stamp = folder, win.identity(handle), win.change_time(handle)
+        except OSError as exc:
+            print(f"web_export: не проверен каталог lock: {exc}")
+            return None
+    else:
+        stamp = folder, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+    if previous is not None and previous != stamp:
+        print(f"web_export: изменился каталог lock {LOCK_FILE}, полный обход не подтверждён")
+        return None
+    try:
+        os.lstat(LOCK_FILE)
+    except FileNotFoundError:
+        return stamp
+    except OSError as exc:
+        print(f"web_export: не проверен lock {LOCK_FILE}: {exc}")
+        return None
+    print(f"web_export: lock — не подтверждена доступность зеркала ({LOCK_FILE})")
+    return None
+
+
 def diagnose_tree(a) -> int:
-    """Read-only дерево: страницы, вложения, сироты; без summary/limit.
+    """Печатаем по одному каталогу, не строя дерево записей и множество всех путей."""
+    from sources_core import SERVICE_RE
 
-    Обход потоковый: запись страницы читается и печатается по одной, а не вся
-    деревом в словаре и `sorted(tree.items())` — на 100k страниц это держало
-    бы в памяти все записи разом. Для сверки сирот остаётся множество путей
-    (`known`), а не словарь записей: строка пути дешевле полной записи.
-
-    Испорченный manifest не сворачивается в «пусто»: он называется явно и
-    влияет на код возврата, иначе диагностика выглядит успешной там, где
-    данные зеркала повреждены.
-    """
-    blocked = web_recovery_path(a.out)
-    if blocked:
-        print(f"web_export: {WEB_RECOVERY_REQUIRED}: {blocked}")
+    epoch = _diagnostic_epoch()
+    if epoch is None:
         return 2
     mirror = SiteMirror(a.out)
-    print(f"# Дерево {a.out}\n")
-    known: set = set()
-    damaged: list = []
-    for page_dir in mirror.page_dirs():
-        rec = mirror.page_record(page_dir)
-        if rec is None:
-            continue
-        rel = rec.get("rel", "")
-        known.add(rel)
-        pid = rec.get("id", "")
-        print(f"{rel}  id={pid[:16]}…  status={rec.get('status')}  "
-              f"parent={rec.get('parent') or '-'}  trusted={rec.get('trusted')}")
-        d = rec.get("dir", "")
-        if rec.get("status") == "incomplete":
-            continue
-        why = manifest_error(a.out, d)
-        if why:
-            damaged.append(why)
-            print(f"   ⚠ manifest: {why}")
-            continue
-        man = load_manifest(a.out, d)
-        for name, ent in sorted(man.get("assets", {}).items()):
-            print(f"   {ASSET_DIR}/{name}  {ent.get('stored')}  {ent.get('bytes')}б")
-        files_dir = os.path.join(a.out, d, ASSET_DIR)
-        if os.path.isdir(files_dir):
-            for f in sorted(os.listdir(files_dir)):
-                if f != "manifest.json" and f not in man.get("assets", {}):
-                    print(f"   ⚠ неучтённый {ASSET_DIR}/{f}")
-    for rel in mirror.extra_files(known):
-        print(f"⚠ лишний: {rel}")
-    if damaged:
-        print(f"\nweb_export: повреждённых manifest'ов: {len(damaged)} — дерево показано не полностью")
+
+    def publication_clear():
+        # Пока читается последняя страница, на первой мог появиться маркер.
+        # Обходим только каталоги, без повторного чтения шапок и manifest.
+        for rel, _, _, error in mirror.iter_scan_folders(recovery_only=True):
+            if error:
+                print(f"web_export: {WEB_RECOVERY_REQUIRED}: {rel or '.'}: {error}")
+                return False
+        return _diagnostic_epoch(epoch) is not None
+
+    if not publication_clear():
         return 2
-    return 0
+    print(f"# Дерево {a.out}\n")
+    damaged = unreadable = 0
+    for rel, files, assets, error in mirror.iter_scan_folders():
+        if error:
+            print(f"web_export: не читается каталог {rel or '.'}: {error}")
+            unreadable += 1
+            continue
+        prefix = f"{rel}/" if rel else ""
+        rec = None
+        page = "index.md" in files
+        if page:
+            try:
+                rec = mirror.page_record(rel, diagnostic=True)
+                if rec is None:
+                    raise OSError("путь страницы не подтверждён")
+            except OSError as exc:
+                print(f"web_export: не читается страница {prefix}index.md: {exc}")
+                unreadable += 1
+            else:
+                print(f"{rec['rel']}  id={rec['id'][:16]}…  status={rec['status']}  "
+                      f"parent={rec['parent'] or '-'}  trusted={rec['trusted']}")
+        for name in files:
+            if name not in ("index.md", "manifest.json", mirror.state_name) and not SERVICE_RE.search(name):
+                print(f"⚠ лишний: {prefix}{name}")
+
+        if not assets:
+            continue
+        asset_rel = prefix + ASSET_DIR
+        # Сохраняем написание корня в аргументе CLI, включая системный /var на macOS.
+        folder = os.path.join(os.path.abspath(a.out), asset_rel)
+        try:
+            names = []
+            short_names = {} if os.name == "nt" else None
+            for entry in mirror._scan_entries(folder):
+                if entry.is_file(follow_symlinks=False):
+                    names.append(entry.name)
+                    if short_names is not None and entry.short:
+                        short_names[entry.name] = entry.short
+                elif mirror._scan_leaves.get("manifest.json", (None,))[0] == entry.name:
+                    # Проверить тип при открытии; не терять остальные имена из-за плохого manifest.
+                    names.append(entry.name)
+            mirror._canonical_name(folder, names, "manifest.json")
+            manifest = "manifest.json" in names
+            if manifest:
+                names.remove("manifest.json")
+            names.sort()
+        except OSError as exc:
+            print(f"web_export: не читается каталог {asset_rel}: {exc}")
+            unreadable += 1
+            continue
+        # Проверяем manifest даже без index.md. Само расположение в корне
+        # не подтверждает принадлежность файла общему хранилищу.
+        known = {}
+        if manifest:
+            man, why = _read_manifest(a.out, rel, diagnostic=mirror)
+            if why:
+                damaged += 1
+                print(f"   ⚠ manifest: {why}")
+                if page:
+                    continue
+            else:
+                if not rel and man.get("shared") is True:
+                    continue
+                known = man["assets"]
+        if not page:
+            for name in names:
+                print(f"⚠ сирота: {asset_rel}/{name}")
+        elif rec is not None and rec["status"] != "incomplete":
+            for name, ent in sorted(known.items()):
+                print(f"   {ASSET_DIR}/{name}  {ent.get('stored')}  {ent.get('bytes')}б")
+            try:
+                for name in _unlisted_assets(mirror, folder, names, known, short_names):
+                    print(f"   ⚠ неучтённый {ASSET_DIR}/{name}")
+            except OSError as exc:
+                print(f"web_export: не проверены вложения {asset_rel}: {exc}")
+                unreadable += 1
+    if _diagnostic_epoch(epoch) is None:
+        return 2
+    if damaged or unreadable:
+        print(f"\nweb_export: повреждённых manifest'ов: {damaged}, ошибок чтения: {unreadable} — дерево показано не полностью")
+        return 2
+    return 0 if publication_clear() else 2
 
 def main() -> int:
     global _VERIFY
