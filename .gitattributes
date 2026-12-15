@@ -3,6 +3,9 @@
 # ни архив GitHub, ни обновление кита из панели (оно берёт файлы с GitHub как есть).
 /start-aurora.bat -text
 
+# SHA-256 закрепляет исходные байты снимка PSL, в том числе на Windows с core.autocrlf=true.
+/scripts/data/public_suffix_list.dat -text
+
 # Архив GitHub (zip) собирается через `git archive`: эти файлы получают подставленные сведения о коммите, и кит из архива
 # знает свой коммит и дату без истории git (раздел «О проекте»).
 /.git_archival.txt export-subst
