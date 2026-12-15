@@ -15,7 +15,6 @@
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from pathlib import Path
 import hashlib
 import json
@@ -25,7 +24,7 @@ import shutil
 import subprocess
 import sys
 
-from harness import KIT, SCRIPTS, make_project, set_home, test  # noqa: F401
+from harness import KIT, SCRIPTS, deny_read, make_project, set_home, test  # noqa: F401
 
 PANEL = KIT / "cockpit" / "ui" / "panel.js"
 
@@ -339,28 +338,6 @@ console.log(JSON.stringify(cases));
             assert value is False, f"{name} обязан отказать: {out}"
 
 
-@contextmanager
-def _deny_read(path):
-    """Временно закрыть чтение файла или перечисление каталога тестового проекта."""
-    if os.name == "nt":
-        # chmod на Windows меняет только атрибут «только чтение».
-        sid = "*S-1-1-0"
-        # Запрещаем чтение данных и атрибутов, но не READ_CONTROL:
-        # иначе icacls не сможет прочитать DACL для снятия запрета.
-        subprocess.run(["icacls", str(path), "/deny", sid + ":(RD,REA,RA)"], check=True)
-        try:
-            yield
-        finally:
-            subprocess.run(["icacls", str(path), "/remove:d", sid], check=True)
-    else:
-        mode = path.stat().st_mode & 0o7777
-        path.chmod(0)
-        try:
-            yield
-        finally:
-            path.chmod(mode)
-
-
 @test
 def test_paths_answers_carry_the_snapshot_they_measured(tmp: Path):
     """Сервер называет снимок: `/api/paths`, `/api/config` и ответ записи — один и тот же проект и конфиг.
@@ -386,7 +363,7 @@ def test_paths_answers_carry_the_snapshot_they_measured(tmp: Path):
         assert later["config_sha256"] != snap["config_sha256"], "снимок не следит за конфигом"
 
         # Нечитаемый конфиг: пустой хеш, а не выдуманный — совпасть он ни с чем не может.
-        with _deny_read(root / "aurora.config.yaml"):
+        with deny_read(root / "aurora.config.yaml"):
             broken = ck.path_findings(str(root))["snapshot"]
         assert broken["config_sha256"] == "", broken
     finally:
@@ -597,13 +574,13 @@ def test_unreadable_config_or_folder_is_never_reported_as_a_clean_walk(tmp: Path
     clean = pb.assess(str(root)).api()
     assert clean["interactive_paths_complete"] is True, clean
 
-    with _deny_read(locked):
+    with deny_read(locked):
         api = pb.assess(str(root)).api()
         assert api["unreadable"] is True, api
         assert api["interactive_paths_complete"] is False, \
             "нечитаемый каталог не должен выглядеть полным обходом"
 
-    with _deny_read(cfg):
+    with deny_read(cfg):
         rep = pb.assess(str(root))
         api = rep.api()
         assert api["unreadable"] is True, api

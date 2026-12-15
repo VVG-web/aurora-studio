@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import atexit
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -287,6 +288,42 @@ def live_adapter_python(environ=None, windows=None):
     assert env.get("AURORA_REQUIRE_VENV") != "1", \
         f"нужен venv с Pydantic AI (AURORA_REQUIRE_VENV=1), но {vpy} нет: живая проверка не выполнена"
     return None
+
+
+@contextmanager
+def deny_read(path: Path):
+    """Временно сделать файл или каталог фикстуры недоступным, не меняя DACL."""
+    if os.name != "nt":
+        mode = stat.S_IMODE(path.stat().st_mode)
+        path.chmod(0)
+        try:
+            yield
+        finally:
+            path.chmod(mode)
+        return
+
+    import ctypes
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+    create.restype = w.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [w.HANDLE]
+    close.restype = w.BOOL
+    # На Windows chmod(0) не отключает чтение. Файл открываем без совместного
+    # доступа. Для каталога удерживаем DELETE: обход исключает SHARE_DELETE.
+    # Не запрашиваем удаление при закрытии и ничего не меняем на диске.
+    access, share = (0x10000, 7) if path.is_dir() else (0x80000000, 0)
+    handle = create(str(path), access, share, None, 3, 0x02000000, None)
+    if handle == w.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        if not close(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
 
 
 def make_project(tmp: Path, git: bool = False) -> Path:

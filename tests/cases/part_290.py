@@ -18,7 +18,7 @@ from itertools import chain
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import KIT, test
+from harness import KIT, deny_read, test
 
 from cases.part_288 import _cfg, _in_project, _on_replace, _page_links, _run, _w
 
@@ -1244,22 +1244,19 @@ def test_web_report_prior_read_is_bounded_without_snapshot(tmp: Path):
             area.close()
     journal.unlink()
     journal.write_bytes(b"| x | y | z | w | v | u | t | s | r |\n")
-    journal.chmod(0)
-    try:
-        with _in_project(project):
-            area = W._PublicationArea(str(out))
-            try:
-                area.admit()
+    with _in_project(project):
+        area = W._PublicationArea(str(out))
+        try:
+            area.admit()
+            with deny_read(journal):
                 try:
                     W._BoundedReportMirror(str(out), area).state_cells()
                 except OSError as exc:
                     assert not isinstance(exc, FileNotFoundError), exc
                 else:
                     raise AssertionError("нечитаемый журнал не отклонён")
-            finally:
-                area.close()
-    finally:
-        journal.chmod(0o600)
+        finally:
+            area.close()
 
     # Ограничение по фактически прочитанному, а не по заявленному размеру.
     with patch.object(W, "REPORT_BYTES_MAX", 1000):
