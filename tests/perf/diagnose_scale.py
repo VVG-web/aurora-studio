@@ -99,11 +99,12 @@ def main():
         raise SystemExit('Only GitHub-hosted Windows and macOS runners may run this profile')
     parser = argparse.ArgumentParser()
     parser.add_argument('kit', type=Path)
-    parser.add_argument('--pages', type=int, choices=(1000, 100000), required=True)
+    scratch_mib = {1000: 256, 10000: 1024, 100000: 6144}
+    parser.add_argument('--pages', type=int, choices=scratch_mib, required=True)
     args = parser.parse_args()
     kit, pages = args.kit.resolve(), args.pages
     free_before = shutil.disk_usage(os.environ['RUNNER_TEMP']).free
-    if free_before < (6 * 1024**3 if pages == 100000 else 256 * 1024**2):
+    if free_before < scratch_mib[pages] * 1024**2:
         raise SystemExit('Profile refused: insufficient runner scratch capacity')
     try:
         with tempfile.TemporaryDirectory(prefix='aurora-b02-', dir=os.environ['RUNNER_TEMP']) as temp:

@@ -65,8 +65,9 @@ jobs:
         if: matrix.check == 'diagnostics'
         run: |
           set -euo pipefail
-          python -B tests/perf/diagnose_scale.py . --pages 1000
-          python -B tests/perf/diagnose_scale.py . --pages 100000
+          for pages in 1000 10000 100000; do
+            python -B tests/perf/diagnose_scale.py . --pages "$pages"
+          done
       - name: Measure full-byte plan checks in separate processes
         if: matrix.check == 'plan'
         run: |
