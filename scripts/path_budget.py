@@ -50,8 +50,10 @@ from __future__ import annotations
 import aurora_common  # noqa: F401 — защита версии Python: на старом — понятный текст, а не traceback
 
 import ast
+import contextlib
 import os
 import re
+import stat
 import sys
 import time
 import types
@@ -261,8 +263,167 @@ def owner_top(name: str) -> str:
     return name[:-7] if name.endswith("_assets") else name
 
 
+@contextlib.contextmanager
+def _held_directory(root, parts, expected, win, *, project=False, anchor=None):
+    """Удерживать исходную цепочку и не принимать результат после её подмены."""
+    if win is not None:
+        path = root if root.startswith("\\\\") else "\\\\?\\" + root
+        drive, tail = os.path.splitdrive(path)
+        with contextlib.ExitStack() as held:
+            path = drive + os.sep
+            handle = held.enter_context(win.directory(path))
+            for name in (*tail.split(os.sep), *parts):
+                if name:
+                    path = os.path.join(path, name)
+                    handle = held.enter_context(win.directory(path))
+            if not win.stat_identity_matches(handle, win.identity(handle), expected):
+                raise OSError("заменён каталог при проверке путей")
+            yield path, None
+        return
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    with contextlib.ExitStack() as held:
+        # Две проверки пути не замечают rename туда и обратно внутри scandir.
+        # На Darwin подписываемся до перечисления на каждый открытый компонент.
+        watcher = None
+        if sys.platform == "darwin":
+            import select
+            watcher = held.enter_context(contextlib.closing(select.kqueue()))
+        if anchor is None:
+            fd = os.open(os.sep, flags)
+            held.callback(os.close, fd)
+            prefix = root.strip(os.sep)
+        else:
+            project_root, fd, check_project = anchor
+            prefix = os.path.relpath(root, project_root)
+            if prefix == ".." or prefix.startswith("../"):
+                raise OSError("проверяемая папка вне проекта")
+        for name in (*prefix.split(os.sep), *parts):
+            if not name or name == ".":
+                continue
+            fd = os.open(name, flags, dir_fd=fd)
+            held.callback(os.close, fd)
+            if watcher is not None:
+                event = select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD,
+                                      fflags=select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE | select.KQ_NOTE_REVOKE)
+                watcher.control([event], 0, 0)
+        path = os.path.join(root, *parts)
+
+        def confirm():
+            info = os.fstat(fd)
+            if ((info.st_dev, info.st_ino) != expected or os.path.realpath(path) != path
+                    or not os.path.samestat(info, os.stat(path, follow_symlinks=False))):
+                raise OSError("каталог перемещён или заменён при проверке путей")
+
+        moved = False
+
+        def check_move():
+            nonlocal moved
+            if anchor is not None and check_project is not None:
+                check_project()
+            if moved or watcher.control(None, 1, 0):
+                moved = True
+                raise OSError("каталог перемещён при проверке путей")
+
+        before = os.fstat(fd).st_ctime_ns
+        confirm()
+        yield fd, check_move if watcher is not None else None
+        if watcher is not None:
+            check_move()
+        confirm()
+        if not project and os.fstat(fd).st_ctime_ns != before:
+            raise OSError("каталог изменён во время проверки путей")
+
+
+def _guarded_entries(entries, check_move):
+    # Проверять до следующего чтения и до обращения к метаданным записи.
+    while True:
+        check_move()
+        entry = next(entries, None)
+        if entry is None:
+            break
+        check_move()
+        yield entry
+
+
+@contextlib.contextmanager
+def _watched_descent(anchor):
+    """Дескриптор на уровень DFS, одна очередь изменений на всё поддерево."""
+    if sys.platform != "darwin":
+        yield None
+        return
+    import select
+    _, root_fd, check_root = anchor
+    fds = [root_fd]
+    with contextlib.closing(select.kqueue()) as watcher:
+        def watch(fd):
+            event = select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD,
+                                  fflags=select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE |
+                                  select.KQ_NOTE_REVOKE | select.KQ_NOTE_WRITE)
+            watcher.control([event], 0, 0)
+
+        watch(root_fd)
+
+        def check():
+            check_root()
+            if watcher.control(None, 1, 0):
+                raise OSError("предок изменился во время обхода")
+
+        def descend(parts, expected):
+            check()
+            while len(fds) > len(parts):
+                os.close(fds.pop())
+            fd = os.open(parts[-1], os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=fds[-1])
+            fds.append(fd)
+            watch(fd)
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != expected:
+                raise OSError("подменён каталог перед обходом поддерева")
+            return fd, check
+
+        try:
+            yield descend
+            check()
+        finally:
+            while len(fds) > 1:
+                os.close(fds.pop())
+
+
+@contextlib.contextmanager
+def _scan_directory(root, parts, expected, win, anchor, descend):
+    if descend is not None:
+        target, check_move = descend(parts, expected) if parts else anchor[1:]
+        check_move()
+        with os.scandir(target) as entries:
+            yield _guarded_entries(entries, check_move)
+        check_move()
+    else:
+        with _held_directory(root, parts, expected, win, anchor=anchor) as (target, _), \
+                os.scandir(target) as entries:
+            yield entries
+
+
+def _listed(entries, res):
+    for entry in entries:
+        try:
+            if entry.is_symlink():
+                continue
+            if os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if entry.name.startswith("."):
+                    continue
+                info = os.lstat(entry.path) if os.name == "nt" else entry.stat(follow_symlinks=False)
+                if not info.st_ino or not stat.S_ISDIR(info.st_mode):
+                    raise OSError("нет идентичности каталога")
+                yield entry.name, (info.st_dev, info.st_ino)
+            elif entry.is_file(follow_symlinks=False):
+                yield entry.name, None
+        except OSError:
+            res.unreadable += 1
+
+
 def scan(folder: str, tops: bool = False, left: list | None = None, deadline: float | None = None,
-         max_depth: int | None = None) -> Scan:
+         max_depth: int | None = None, *, expected=None, anchor=None) -> Scan:
     """Обойти папку и посчитать длины. Ссылки не раскрываются; обход детерминирован (имена по порядку).
 
     `left` — общий счётчик оставшихся файлов (`[число]`) на все папки одной проверки: кончился —
@@ -277,37 +438,55 @@ def scan(folder: str, tops: bool = False, left: list | None = None, deadline: fl
     res = Scan()
     if left is None:
         left = [SCAN_FILES_MAX]
-    if not os.path.isdir(folder):
-        return res
-    res.exists = True
-    stack = [(folder, "", "", 0)]
+    if expected is None:
+        folder = os.path.realpath(folder)
+        try:
+            info = os.stat(folder)
+        except FileNotFoundError:
+            return res
+        if not stat.S_ISDIR(info.st_mode):
+            return res
+        expected = info.st_dev, info.st_ino
+    win = None
+    if os.name == "nt":
+        from web_winfs import WinFS
+        win = WinFS()
+    # Не теряем наблюдение за корнем ресурса и его предками между папками.
+    # Перемещение с возвратом обесценивает всю сводку, даже уже собранную.
+    try:
+        with _held_directory(folder, (), expected, win, anchor=anchor) as (target, check_move):
+            pinned = (folder, target, check_move) if win is None else None
+            res.exists = True
+            with _watched_descent(pinned) as descend:
+                return _scan_tree(res, folder, expected, win, pinned, tops, left, deadline, max_depth, descend)
+    except OSError:
+        failed = Scan()
+        failed.exists = failed.partial = True
+        failed.unreadable = 1
+        return failed
+
+
+def _scan_tree(res, folder, expected, win, anchor, tops, left, deadline, max_depth, descend):
+    stack = [((), "", "", 0, expected)]
     while stack:
         if deadline is not None and time.monotonic() > deadline:
             res.partial = True
             return res
-        here, inner, top, depth = stack.pop()
+        parts, inner, top, depth, directory_id = stack.pop()
         try:
-            with os.scandir(here) as it:
-                entries = sorted(it, key=lambda e: e.name)
+            with _scan_directory(folder, parts, directory_id, win, anchor, descend) as it:
+                entries = sorted(_listed(it, res))
         except OSError:
+            if descend is not None:
+                raise  # событие обесценивает и уже накопленные длины
             res.unreadable += 1
             continue
-        for e in entries:
-            try:
-                if e.is_symlink() or getattr(e, "is_junction", lambda: False)():
-                    continue            # ссылки и junction Windows не раскрываются
-                is_dir = e.is_dir(follow_symlinks=False)
-                if not is_dir and not e.is_file(follow_symlinks=False):
-                    continue
-            except OSError:
-                res.unreadable += 1
-                continue
+        for raw, child_id in entries:
+            is_dir = child_id is not None
             if not is_dir and left[0] is not None and left[0] <= 0:
                 res.partial = True
                 return res
-            name = nfc(e.name)
-            if is_dir and name.startswith("."):
-                continue            # `.git`, `.obsidian`: не содержимое проекта
+            name = nfc(raw)
             rel = f"{inner}/{name}" if inner else name
             mine = top or (owner_top(name) if tops else "")
             res.total.add(rel, name, is_dir)
@@ -319,7 +498,7 @@ def scan(folder: str, tops: bool = False, left: list | None = None, deadline: fl
                     # и «всё помещается» по непройденной глубине не говорится.
                     res.partial = True
                     continue
-                stack.append((e.path, rel, mine, depth + 1))
+                stack.append(((*parts, raw), rel, mine, depth + 1, child_id))
             else:
                 if left[0] is not None:
                     left[0] -= 1
@@ -512,7 +691,7 @@ def web_names(url: str) -> list:
         return []
 
 
-def resources(root: str, text: str, cfg: dict) -> list:
+def resources(root: str, text: str, cfg: dict, *, full_site: bool = False) -> list:
     """Строки конфига, которые называют место на диске → [Res]. Порядок — как в конфиге."""
     out: list = []
 
@@ -523,9 +702,15 @@ def resources(root: str, text: str, cfg: dict) -> list:
         import sources_registry as R
         inst, declared = R.instances(root), R.has_section(text)
         order = [k for k, (m, _i, _p, _r) in enumerate(R.declared_chunks(text)) if m]
-    except Exception:  # noqa: BLE001 — нет реестра или он не разобрал конфиг: остальные строки проверяются
-        inst, declared, order = [], False, []
-    seen: dict = {}
+    except Exception as exc:  # noqa: BLE001 — без реестра набор строк неполон
+        raise OSError("не прочитан реестр источников") from exc
+    def resource_key(kind, path):
+        # Разные написания web-путей нельзя склеить до проверки реального каталога.
+        if full_site and kind in WEB_KINDS:
+            return kind, path
+        return kind, path.strip("/").casefold()
+
+    seen = set()
     for n, it in enumerate(inst):
         module, model = exporter(it.get("script") or "")
         kind = model or it.get("kind") or "free"
@@ -538,17 +723,17 @@ def resources(root: str, text: str, cfg: dict) -> list:
             line, label, where = get("paths", legacy)[1], f"paths → {legacy}", ("paths", legacy)
         res = Res(f"sources:{it['id']}", label, it["id"], kind, it["path"], line, where=where, module=module)
         out.append(res)
-        seen.setdefault((kind, it["path"].strip("/").casefold()), res)
+        seen.add(resource_key(kind, it["path"]))
     # Пути, которые читают сами выгрузчики (`paths`), могут расходиться с реестром `sources:`.
     try:
         modules = R.installed(root).values()
-    except Exception:  # noqa: BLE001
-        modules = []
+    except Exception as exc:  # noqa: BLE001 — без экспортёров нельзя подтвердить охват paths
+        raise OSError("не проверены пути установленных экспортёров") from exc
     for m in modules:
         key = (m.get("mirror") or {}).get("legacy_path_key")
         module, model = exporter((m.get("run") or {}).get("script") or "")
         value, line = get("paths", key) if key else ("", 0)
-        if value and model and (model, value.strip("/").casefold()) not in seen:
+        if value and model and resource_key(model, value) not in seen:
             out.append(Res(f"path:{key}", f"paths → {key}", str(m.get("id") or key), model, value, line,
                            where=("paths", key), module=module))
     mirrors: dict = {}
@@ -719,26 +904,40 @@ def _state_tops(folder: str) -> dict:
 
 
 def _check_folder(root: str, res: Res, models: dict, scans: dict, left: list, report: Report,
-                  deadline: float | None = None, max_depth: int | None = None, full: bool = False) -> list:
+                  deadline: float | None = None, max_depth: int | None = None, full: bool = False, *, anchor) -> list:
     rel = res.path.strip().replace("\\", "/")
     out: list = []
     folder = os.path.normpath(os.path.join(root, rel)) if rel else ""
-    real, here = os.path.realpath(folder), os.path.realpath(root)
-    scannable = (res.kind != "file" and rel and here != real and not here.startswith(real.rstrip(os.sep) + os.sep))
+    folder = os.path.realpath(folder) if folder else ""
+    scannable = (res.kind != "file" and bool(rel) and folder != root
+                 and folder.startswith(root.rstrip(os.sep) + os.sep))
     tree = res.kind in ("tree", "wiki")
     # Граница глубины читается в момент вызова, а не в момент определения функции: проверка
     # потолка подменяет `SCAN_MAX_DEPTH` в модуле. У допущенного полного прохода её нет вовсе.
     depth_limit = None if full else (SCAN_MAX_DEPTH if max_depth is None else max_depth)
-    cache_key = (folder, tree, full)
-    if scannable and cache_key not in scans:
+    identity = None
+    if scannable:
+        try:
+            info = os.stat(folder, follow_symlinks=False)
+        except FileNotFoundError:
+            info = None
+        if info and stat.S_ISDIR(info.st_mode) and info.st_ino:
+            identity = info.st_dev, info.st_ino
+        elif full or (info and not info.st_ino):
+            # Сравнение строк смешивает разные каталоги или пропускает алиас.
+            # Без ID тома и каталога полный однократный обход не доказан.
+            raise OSError("не подтверждена идентичность web-каталога")
+    cache_key = (identity, tree, full)
+    if identity and cache_key not in scans:
         # `full` — допущенный полный проход web-дерева: для него счётчик, срок и глубина свои
         # (ADR-073 п. 12); прочие папки одной проверки идут под общими интерактивными границами.
-        scans[cache_key] = scan(folder, tops=tree, left=left, deadline=deadline, max_depth=depth_limit)
+        scans[cache_key] = scan(folder, tops=tree, left=left, deadline=deadline, max_depth=depth_limit,
+                                expected=identity, anchor=anchor)
         report.files += scans[cache_key].total.files
         report.partial = report.partial or scans[cache_key].partial
-    sc = scans.get(cache_key) if scannable else None
-    if full and not scannable:
-        # Полный проход обязан подтвердить обход КАЖДОГО web-ресурса (ADR-073 п. 12).
+    sc = scans.get(cache_key) if identity else None
+    if not scannable and (full or (res.kind != "file" and rel)):
+        # Ни ограниченный режим, ни полный проход не читают внешние каталоги.
         # Путь вне проверяемого проекта, `.` или `..` не обходятся: это не «находок нет»
         # и не завершённый обход, а явно неполный результат.
         report.incomplete.append(f"{res.line}: папка не обходится (путь вне проверяемого проекта)")
@@ -752,7 +951,7 @@ def _check_folder(root: str, res: Res, models: dict, scans: dict, left: list, re
     owner = _Owner(res)
     # Тали: строка внутри источника и её доля зеркала. Корни Confluence — по состоянию синка.
     tallies = []
-    if sc and sc.exists and tree and res.rows:
+    if sc and sc.exists and not sc.unreadable and tree and res.rows:
         tops, mapped = _state_tops(folder), set()
         for row in res.rows:
             top = tops.get(row["id"])
@@ -856,7 +1055,7 @@ def is_assumed(f: Finding, current: str) -> bool:
     return f.system_id not in (current, "all")
 
 
-def full_site_refusal(root: str) -> str:
+def full_site_refusal(root: str, rows: list) -> str:
     """Почему полный проход web-дерева нельзя выполнять сейчас; пусто — можно (ADR-073 п. 12).
 
     Проверяются только локальные признаки прогона web-зеркала: блокировка `busy` и барьер
@@ -864,14 +1063,28 @@ def full_site_refusal(root: str) -> str:
     трогать блокировку даёт её владелец, а проверка только читает. Сам сбой проверки —
     тоже отказ: неполный обход не выдаётся за завершённый."""
     lock = os.path.join(root, STATE_DIR, LOCK_NAME)
-    if os.path.lexists(lock):
+    try:
+        os.lstat(lock)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return f"busy: не удалось проверить {LOCK_NAME} ({type(exc).__name__})"
+    else:
         return f"busy: идёт прогон web-зеркала ({STATE_DIR}{os.sep}{LOCK_NAME})"
     try:
-        from aurora_common import project_web_recovery
-        blocked = project_web_recovery(root)
+        # Даже поиск барьера не должен читать каталог вне проекта.
+        paths = {os.path.join(root, "Sources", "Web")}
+        paths.update(os.path.join(root, row.path.replace("\\", "/")) for row in rows
+                     if row.kind in WEB_KINDS and row.path)
+        for folder in sorted(paths):
+            if not aurora_common.real_rel(root, folder):
+                return "Не обойдено: web-каталог не находится внутри проекта"
+            blocked = aurora_common.web_recovery_path(folder)
+            if blocked:
+                return f"recovery: незавершённая публикация ({blocked})"
     except Exception as e:  # noqa: BLE001 — состояние не прочитано: полный обход не подтверждён
         return f"recovery: состояние публикации не прочитано ({type(e).__name__})"
-    return f"recovery: незавершённая публикация ({blocked})" if blocked else ""
+    return ""
 
 
 def assess(root: str, roots: dict | None = None, current: str | None = None,
@@ -886,6 +1099,30 @@ def assess(root: str, roots: dict | None = None, current: str | None = None,
     для прочих граница остаётся общей. При `busy` или `recovery` проверка отказывает."""
     current = current or current_system()
     models = root_models(root, current, roots)
+    root = os.path.realpath(root)
+    win = None
+    if os.name == "nt":
+        from web_winfs import WinFS
+        win = WinFS()
+    try:
+        original = os.stat(root, follow_symlinks=False)
+        expected = original.st_dev, original.st_ino
+        with _held_directory(root, (), expected, win, project=True) as (target, check_project):
+            # На Windows WinFS держит путь без SHARE_DELETE; на macOS все
+            # перечисления идут через openat от исходного дескриптора проекта.
+            anchor = (root, target, check_project) if win is None else None
+            return _assess_project(root, models, current, full_site, original, anchor)
+    except OSError:
+        reason = "корень проекта недоступен или заменён при проверке"
+        return Report([], models, current=current, unreadable=True, full_site_admitted=full_site,
+                      partial=True, refused=reason, incomplete=[reason])
+
+
+def _assess_project(root, models, current, full_site, original, anchor):
+    def check_root():
+        if not os.path.samestat(original, os.stat(root, follow_symlinks=False)):
+            raise OSError("изменился корень проекта")
+
     try:
         with open(os.path.join(root, "aurora.config.yaml"), encoding="utf-8", errors="ignore") as f:
             text = f.read()
@@ -895,13 +1132,21 @@ def assess(root: str, roots: dict | None = None, current: str | None = None,
                       refused="конфиг проекта не открылся" if full_site else "",
                       partial=full_site,
                       incomplete=["aurora.config.yaml: конфиг не открылся"] if full_site else [])
+    check_root()
+    try:
+        res = resources(root, text, config_items(text), full_site=full_site)
+    except OSError as exc:
+        reason = f"не определён состав ресурсов: {exc}"
+        return Report([], models, current=current, full_site_admitted=full_site, partial=True,
+                      unreadable=True, refused=reason, incomplete=[reason])
+    check_root()
     if full_site:
-        refused = full_site_refusal(root)
+        refused = full_site_refusal(root, res)
         if refused:
             # Допуск есть, успеха нет: обход не выполнялся, и «находок нет» по нему не говорится.
             return Report([], models, current=current, full_site_admitted=True,
                           partial=True, refused=refused, incomplete=[f"обход не выполнялся: {refused}"])
-    res = resources(root, text, config_items(text))
+    check_root()
     report = Report([], models, resources=len(res), current=current, full_site_admitted=full_site)
     left, scans = [SCAN_FILES_MAX], {}
     deadline = time.monotonic() + SCAN_SECONDS
@@ -911,13 +1156,20 @@ def assess(root: str, roots: dict | None = None, current: str | None = None,
     left_full = [None]
     web_rows = 0
     for r in res:
+        check_root()
         try:
             if full_site and r.kind in WEB_KINDS:
                 web_rows += 1
-                report.findings += _check_folder(root, r, models, scans, left_full, report, None, full=True)
+                started = time.monotonic()
+                try:
+                    report.findings += _check_folder(root, r, models, scans, left_full, report,
+                                                    full=True, anchor=anchor)
+                finally:
+                    # Полный web-обход не расходует общий срок интерактивного обхода прочих папок.
+                    deadline += time.monotonic() - started
             else:
                 was_partial = report.partial
-                report.findings += _check_folder(root, r, models, scans, left, report, deadline)
+                report.findings += _check_folder(root, r, models, scans, left, report, deadline, anchor=anchor)
                 # Вне web-дерева интерактивный потолок остался (тот же пункт ADR-073): если он
                 # обрезал обход, это незавершённый полный проход и он назван по имени строки.
                 if full_site and not was_partial and report.partial:
@@ -927,9 +1179,9 @@ def assess(root: str, roots: dict | None = None, current: str | None = None,
             # Одна строка конфига с недопустимым путём не гасит проверку остальных. Но в полном
             # проходе непроверенная строка — незавершённый обход, а не «находок нет» (п. 12):
             # молчаливый пропуск здесь и дал бы `walk_completed` при непроверенном конфиге.
+            report.partial = True
             if full_site:
                 report.incomplete.append(f"{r.line}: строка конфига не проверена ({type(e).__name__})")
-                report.partial = True
             continue
     if full_site and not web_rows:
         # Web-дерева в конфиге нет: обходить нечего, и подтверждать завершённость нечем.
@@ -1069,7 +1321,7 @@ def entry_admitted(full_site: bool) -> tuple:
 def main() -> int:
     import argparse
     import json
-    ap = argparse.ArgumentParser(description="Длина путей проекта на Windows, macOS и Linux (только чтение)")
+    ap = argparse.ArgumentParser(allow_abbrev=False, description="Длина путей проекта на Windows, macOS и Linux (только чтение)")
     ap.add_argument("--json", action="store_true", help="машиночитаемый вывод")
     # Флаг скрыт из `--help`: справочник `kit:list` и `docs/commands.md` строятся из него, а полный
     # проход — не модификатор команды панели. Реестр его не выдаёт, поэтому и диспетчер, и вход,
@@ -1086,6 +1338,9 @@ def main() -> int:
     else:
         try:
             report = assess(os.getcwd(), full_site=admitted)
+        except KeyboardInterrupt:
+            report = Report([], root_models(os.getcwd()), current=current_system(), partial=True,
+                            full_site_admitted=admitted, refused="Проверка путей отменена")
         except Exception as e:  # noqa: BLE001 — проверка справочная: причина строкой, а не трейсбек
             print(f"path_budget: проверка не сработала — {type(e).__name__}: {e}", file=sys.stderr)
             return 2
@@ -1093,7 +1348,7 @@ def main() -> int:
         print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
     else:
         print(render(report))
-    if report.refused:
+    if report.refused or report.unreadable:
         return 2            # отказ: не успех полного режима и не «находок нет»
     if admitted and not report.walk_completed:
         return 2            # незавершённый обход: частичный результат назван, но не принят как полный
