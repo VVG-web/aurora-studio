@@ -1644,6 +1644,57 @@ class _BoundedReportMirror(SiteMirror):
     def __init__(self, out, area):
         super().__init__(out)
         self.area = area
+        # Промежуточный образ установлен и подтверждён этим же прогоном: перечитывать
+        # журнал ради финального образа нельзя (см. `state_merge`).
+        self.image_installed = False
+
+    @staticmethod
+    def split_row(line):
+        """Ячейки строки журнала: снимается ровно один внешний разделитель с каждой стороны.
+
+        `line.strip().strip("|")` убирает все подряд идущие `|`, поэтому пустое ведущее
+        или замыкающее поле компактной строки теряется: байты
+        `|1|id|https://site.example/a|b|1234567890123456|no|0|-|p/index.md||`
+        разбирались девятью полями вместо десяти. `cells[3]` переставал быть `Query`,
+        правило длины `Query` сдвиг не видело, и отказ по числу полей не звучал.
+        Внешние отбивки — структурные, а не содержательные: их ровно по одной,
+        а пустое крайнее поле обязано дойти до проверки числа полей.
+
+        Обычная отбивка (`| a | b |`) читается как раньше: после `strip()` строка
+        начинается и заканчивается пробелом вокруг одного `|`, поэтому разбор не
+        меняется. Строки прежнего плоского журнала и адреса с `%7C` — тоже.
+        """
+        text = line.strip()
+        if text.startswith("|"):
+            text = text[1:]
+        if text.endswith("|"):
+            text = text[:-1]
+        return [c.strip() for c in text.split("|")]
+
+    def state_merge(self):
+        """Слияние финального образа без перечитывания уже установленного образа.
+
+        ADR-070 п. 11: успех — ровно две атомарные замены. Между ними установлен
+        промежуточный образ, поэтому перечитывать журнал ради финального образа —
+        значит перечитывать байты, которые этот же прогон только что записал. Итоговые
+        строки от этого не меняются (база слияния уже свёрнута допуском), а проверка
+        сохранённой строки прозвучала бы уже после подтверждения курсора: буквальный
+        `|` в только что записанном `URL` был бы обнаружен как нечитаемый слишком
+        поздно, когда откатить подтверждённый курсор нельзя. Поэтому после установки
+        подтверждённого образа базой слияния служит множество строк, принятое допуском.
+
+        До установки (начальный допуск и промежуточный образ) база — прежний журнал
+        с диска: строки `kept`/`stale` обязаны пережить прогон как раньше.
+        """
+        if not self.image_installed:
+            return super().state_merge()
+        merged = dict(self.merged)
+        for rec in self.rows:
+            merged[rec.get("id") or f"path:{rec.get('rel', '')}"] = dict(rec)
+        self.merged = {k: v for k, v in merged.items()
+                       if os.path.isfile(os.path.join(self.out, v.get("rel", "")))}
+        self.rows = list(self.merged.values())
+        return self.rows
 
     def state_cells(self):
         # Count the entire on-disk image before parsing lines. The table parser
@@ -1669,7 +1720,7 @@ class _BoundedReportMirror(SiteMirror):
                                   encoding="utf-8", errors="ignore") as lines:
                 for line in lines:
                     if line.startswith("|") and not line.startswith("|---"):
-                        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                        cells = self.split_row(line)
                         if cells != columns:
                             # Физическая строка журнала считается до дедупликации по ID и
                             # до разбора остального файла: `previous()` сворачивает строки
@@ -1693,6 +1744,9 @@ class _BoundedReportMirror(SiteMirror):
         перестаёт быть `Query`, и правило длины `Query` такую строку не увидело бы.
         Сдвиг определяется по числу полей, а не по одной ячейке. Строка прежнего
         формата (полей меньше) `previous()` не читает — её перечитывание штатно.
+        Пустое ведущее поле при полном наборе — тот же сдвиг с другого края: номер
+        строки пишется всегда (`state_rows` нумерует с 1), поэтому пустой `#` значит,
+        что поля съехали влево, и `previous()` прочитал бы `URL` вместо `Page ID`.
         `Query` длиннее `REPORT_QUERY_MAX` — единственное поле, которое
         `SiteMirror.row_cells` усекает: молчаливое усечение потеряло бы различие двух
         страниц.
@@ -1703,7 +1757,9 @@ class _BoundedReportMirror(SiteMirror):
         """
         if len(cells) > len(SiteMirror.columns):
             raise _PriorRowUnrepresentable()
-        if len(cells) == len(SiteMirror.columns) and len(cells[3]) > REPORT_QUERY_MAX:
+        if len(cells) != len(SiteMirror.columns):
+            return
+        if not cells[0] or len(cells[3]) > REPORT_QUERY_MAX:
             raise _PriorRowUnrepresentable()
 
 
@@ -7106,6 +7162,9 @@ def _run_impl(a) -> int:
             try:
                 _write_journal(mirror, run, run.stop, next_seed if final_report else "",
                                run.files_total, interim=True)
+                # Замена выполнена: финальный образ не обязан перечитывать то, что
+                # записано этим же прогоном (см. `_BoundedReportMirror.state_merge`).
+                mirror.image_installed = True
             except _DiskLimit as exc:
                 if not run.stop:
                     run.stop = exc.reason

@@ -1336,6 +1336,234 @@ def test_web_report_prior_saved_pipe_shift_refuses_before_publication(tmp: Path)
             assert _state_bytes(root / "p") == before, "отказ тронул кэш или курсор"
 
 
+# ------------------------------------------------------------------ B03-r10
+# Структурная разборка строки и порядок допуска двух устанавливаемых образов
+# (ADR-070 п. 11, ADR-073 п. 2, 3 и 10; AC-3, AC-4, AC-6).
+
+# Буквальный адрес с U+007C в обычном Apply: строка пишется как есть, поэтому
+# итоговый образ перечитывается десятью полями. Фикстура настоящая: прогон, а не
+# сочинённый журнал.
+_PIPE_CFG = ("web:\n  schema: 2\n  pages:\n"
+             "    - url: https://site.example/\n      trusted: true\n      depth: 1\n"
+             "      width: 3\n      max_pages: 1\n"
+             "    - url: https://site.example/a|b\n      trusted: true\n      depth: 0\n"
+             "      width: 0\n      max_pages: 1\n")
+_PIPE_ROUTES = {"https://site.example/": _page_links("/a|b", "/self"),
+                "https://site.example/self": _page_links("/", "/self"),
+                "https://site.example/a|b": _page_links("/b", "/"),
+                "https://site.example/b": _page_links("/a|b", "/")}
+
+# Ровно те байты, что названы в мандате: компактная строка с пустым замыкающим
+# полем. Прежняя разборка `strip("|")` убирала обе трубы сразу и давала девять
+# полей, то есть маскировала сдвиг.
+_MANDATE_ROW = ("|1|id|https://site.example/a|b|1234567890123456|no|0|-|p/index.md||")
+
+
+def _reader_cells(out: Path, project: Path):
+    """Что вернул фактический читатель сохраняемого отчёта: строки либо отказ.
+
+    Возвращает `("cells", [...])` или `("refused",)`: Apply зовёт именно этого читателя,
+    поэтому отказ здесь и есть отказ допуска, а не исключение наружу.
+    """
+    W = _w()
+    with _in_project(project):
+        area = W._PublicationArea(str(out))
+        try:
+            area.admit()
+            try:
+                return "cells", W._BoundedReportMirror(str(out), area).state_cells()
+            except W._PriorRowUnrepresentable:
+                return "refused", []
+        finally:
+            area.close()
+
+
+@test
+def test_web_apply_raw_pipe_admits_rows_before_first_replacement(tmp: Path):
+    """AC-3 и B03-r10: допуск проверяет точный набор строк и оба образа до первой замены.
+
+    Успешный Apply устанавливает журнал дважды (ADR-070 п. 11), поэтому перечитывать
+    журнал ради финального образа — значит перечитывать байты этого же прогона. Итоговые
+    строки от этого не меняются, а проверка сохранённой строки прозвучала бы после
+    подтверждения курсора: буквальный `|` в только что записанном `URL` был бы найден
+    слишком поздно, когда подтверждённый курсор откатывать нельзя. Поэтому перечитывание
+    обязано случиться ровно дважды и оба раза — до первой замены журнала.
+    """
+    W = _w()
+    order: list = []
+    real = W._BoundedReportMirror.state_cells
+
+    def spy(self):
+        order.append("read")
+        return real(self)
+
+    def replace(actual, src, dst):
+        name = Path(dst).name
+        if name == "update_log.md":
+            order.append("journal")
+        elif name == Path(_state_paths(tmp / "p")["cursor"]).name:
+            order.append("cursor")
+        return actual(src, dst)
+
+    with patch.object(W._BoundedReportMirror, "state_cells", spy), _on_replace(replace):
+        rc, out, text = _run(tmp / "order", _PIPE_CFG, _PIPE_ROUTES)
+    assert rc == 0, text
+    assert order.count("journal") == 2 and order.count("cursor") == 1, order
+    assert order.index("cursor") > order.index("journal"), order
+    reads_after_first_journal = order[order.index("journal"):].count("read")
+    assert reads_after_first_journal == 0, f"перечитывание после установки образа: {order}"
+
+    events, tracer = _trace_mutations()
+    with tracer:
+        rc, out, text = _run(tmp / "images", _PIPE_CFG, _PIPE_ROUTES)
+    assert rc == 0, text
+    interim, final = _journals(events)
+    assert "**Continuation:**" in interim and "**Next:**" not in interim, _tail(interim)
+    assert "**Next:**" in final and "**Continuation:**" not in final, _tail(final)
+    # Финальные строки не изменились из-за перечитывания установленного образа.
+    assert _data_rows(interim) == _data_rows(final), (_data_rows(interim), _data_rows(final))
+    pipe_rows = [line for line in _data_rows(final) if "a|b" in line]
+    assert pipe_rows, final
+    assert final == (out / "update_log.md").read_text(encoding="utf-8")
+    # Тот же образ перечитывается десятью полями: допуск обязан был проверить его
+    # заранее, а не обнаружить нечитаемым после подтверждения курсора.
+    for line in pipe_rows:
+        assert len(W._BoundedReportMirror.split_row(line)) == 10, line
+
+
+@test
+def test_web_report_prior_exact_bytes_edge_cells_refuse_before_mutation(tmp: Path):
+    """AC-4 и B03-r10: точные байты мандата читаются фактическим читателем как десять полей.
+
+    `line.strip().strip("|")` убирает все подряд идущие `|`, поэтому пустое замыкающее
+    поле компактной строки терялось: байты мандата разбирались девятью полями, `cells[3]`
+    переставал быть `Query`, и правило длины `Query` сдвиг не видело. Снимаются ровно
+    внешние отбивки, поэтому пустое крайнее поле доходит до проверки числа полей. Отказ —
+    до сети, кэша, курсора и любой замены журнала; прежние байты целы.
+    """
+    W = _w()
+    assert len(_MANDATE_ROW.strip().strip("|").split("|")) == 9, \
+        "прежняя разборка обязана была маскировать сдвиг: проверка потеряла смысл"
+    assert len(W._BoundedReportMirror.split_row(_MANDATE_ROW)) == 10
+
+    cfg, routes = _cfg(1, 2), {SEED: _page_links("/a", "/b"), SEED + "a": _page_links(),
+                               SEED + "b": _page_links()}
+    # Девять полей с пустым ведущим: номер строки пишется всегда, поэтому пустой `#`
+    # означает сдвиг полей влево, а `previous()` прочитал бы `URL` вместо `Page ID`.
+    leading = "|" + "|".join(["", "1", "a" * 8, "-", "no", "0", "-",
+                              "a/index.md", "complete"]) + "|"
+    for kind, line in (("trailing-empty", _MANDATE_ROW), ("leading-empty", leading)):
+        for compact in (False, True):
+            argv = ("--apply", "--compact-report") if compact else ("--apply",)
+            root = tmp / f"{kind}-{compact}"
+            rc, out, text = _run(root, cfg, routes, argv=argv)
+            assert rc == 0, text
+            journal = out / "update_log.md"
+            fixture = (journal.read_bytes() + line.encode("utf-8") + b"\n")
+            journal.write_bytes(fixture)
+            outcome, cells = _reader_cells(out, root / "p")
+            assert outcome == "refused", (kind, compact, cells)
+            seen = W._BoundedReportMirror.split_row(line)
+            assert len(seen) == (10 if kind == "trailing-empty" else 9), seen
+            if kind == "leading-empty":
+                assert seen[0] == "" and len(seen[3]) <= W.REPORT_QUERY_MAX, \
+                    "сдвиг обязан оставаться невидимым для правила длины `Query`"
+            before = _state_bytes(root / "p")
+            asked: list = []
+            events, tracer = _trace_mutations()
+            with tracer:
+                rc, _, text = _run(root, cfg, _AskedRoutes(routes, asked), argv=argv)
+            assert rc == 2 and "report-row-unrepresentable" in text, (kind, compact, text)
+            assert "p/index.md" not in text and "a/index.md" not in text, \
+                "отказ раскрыл сохранённое значение"
+            assert not asked, f"отказ по пустому крайнему полю тронул сеть: {asked}"
+            assert not _journals(events), "отказ по пустому крайнему полю заменил журнал"
+            assert journal.read_bytes() == fixture, "отказ изменил прежний журнал"
+            assert _state_bytes(root / "p") == before, "отказ тронул кэш или курсор"
+
+
+@test
+def test_web_report_prior_exact_bytes_still_readable_shapes(tmp: Path):
+    """AC-4 и B03-r10: разборка внешних отбивок не задела штатные и прежние формы.
+
+    Девять полей с `Query` предельной длины, строка прежнего плоского журнала в пять
+    ячеек и адрес с `%7C` перечитываются как раньше и не считаются непредставимыми:
+    отказ только по сдвигу и по усечению. Проверка идёт через фактический читатель.
+    """
+    W = _w()
+    cfg, routes = _cfg(1, 2), {SEED: _page_links("/a", "/b"), SEED + "a": _page_links(),
+                               SEED + "b": _page_links()}
+    for compact in (False, True):
+        argv = ("--apply", "--compact-report") if compact else ("--apply",)
+        root = tmp / str(compact)
+        rc, out, text = _run(root, cfg, routes, argv=argv)
+        assert rc == 0, text
+        journal = out / "update_log.md"
+        rows = W.SiteMirror(str(out)).state_cells()
+        assert len(rows) == 3, rows
+        kept = list(rows[0])
+        kept[1], kept[2], kept[3] = "e" * 64, SEED + "a%7Cb", "a" * W.REPORT_QUERY_MAX
+        fixture = _prior_saved_rows_journal(journal.read_text(encoding="utf-8"), [kept])
+        fixture += b"| PRJ-A-1 | 2026-01-01 | Open | old.md | x |\n"
+        journal.write_bytes(fixture)
+        outcome, cells = _reader_cells(out, root / "p")
+        assert outcome == "cells", cells
+        assert len(cells) == 5, cells
+        assert cells[-1] == ["PRJ-A-1", "2026-01-01", "Open", "old.md", "x"], cells[-1]
+        assert cells[-2] == kept, (cells[-2], kept)
+        asked: list = []
+        events, tracer = _trace_mutations()
+        with tracer:
+            rc, _, text = _run(root, cfg, _AskedRoutes(routes, asked), argv=argv)
+        assert rc == 0 and "report-row-unrepresentable" not in text, (compact, text)
+        assert asked and _journals(events), (asked, [e[0] for e in events])
+        assert "%7C" in _journal(out), "адрес с `%7C` обязан остаться как есть"
+
+
+@test
+def test_web_report_absolute_limit_stops_run_and_keeps_exact_check(tmp: Path):
+    """AC-6 и B03-r10: абсолют останавливает обход, а точная сверка остаётся обязательной.
+
+    Достигнутый абсолют (`ABS_PAGES`) — остановка, а не отказ: журнал пишется двумя
+    атомарными заменами, промежуточный образ без `Next`, строки между образами не
+    меняются. Байтовый порог ниже фактического образа обязан отказать до всякой мутации:
+    остановка не отменяет допуск отчёта.
+    """
+    W = _w()
+    cfg = ("web:\n  schema: 2\n  pages:\n"
+           "    - url: https://site.example/\n      trusted: true\n      depth: 2\n"
+           "      width: 5\n")
+    routes = {"https://site.example/": _page_links("/a", "/b", "/c"),
+              "https://site.example/a": _page_links("/d"),
+              "https://site.example/b": _page_links(),
+              "https://site.example/c": _page_links(),
+              "https://site.example/d": _page_links()}
+    with patch.object(W, "ABS_PAGES", 1):
+        events, tracer = _trace_mutations()
+        with tracer:
+            rc, out, text = _run(tmp, cfg, routes)
+    assert rc == 0, text
+    assert "Stop: abs-pages" in text, text
+    assert "цикл seed завершён" not in text, text
+    journals = _journals(events)
+    assert len(journals) == 2, [name for name, _ in events]
+    interim, final = journals
+    assert "**Continuation:**" in interim and "**Next:**" not in interim, _tail(interim)
+    assert _data_rows(interim) == _data_rows(final), (_data_rows(interim), _data_rows(final))
+    assert final == (out / "update_log.md").read_text(encoding="utf-8")
+    assert _state_paths(tmp / "p")["cursor"].is_file(), "остановка не отказ: курсор обязан остаться"
+
+    before = _state_bytes(tmp / "p")
+    asked: list = []
+    events, tracer = _trace_mutations()
+    with patch.object(W, "ABS_PAGES", 1), \
+            patch.object(W, "REPORT_BYTES_MAX", max(len(j) for j in journals) - 1), tracer:
+        rc, _, text = _run(tmp, cfg, _AskedRoutes(routes, asked))
+    assert rc == 2 and "report-too-large" in text, text
+    assert not asked and not _journals(events), (asked, [e[0] for e in events])
+    assert _state_bytes(tmp / "p") == before, "отказ допуска тронул кэш или курсор"
+
+
 @test
 def test_web_report_prior_shift_refuses_before_dedup_and_stale_filter(tmp: Path):
     """Сдвиг полей отказывается до дедупликации по ID и до фильтра пропавшего файла.
