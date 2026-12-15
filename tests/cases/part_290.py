@@ -425,6 +425,44 @@ _PARTIAL_ROUTES = {"https://site.example/": _page_links("/a", "/self"),
 
 
 @test
+def test_web_report_previous_image_byte_boundaries(tmp: Path):
+    """Read a previous journal from disk and check real Stop/Continuation bytes."""
+    cfg, routes = _cfg(0, 0), {SEED: _page_links()}
+    for compact in (False, True):
+        argv = ("--apply", "--compact-report") if compact else ("--apply",)
+        root = tmp / str(compact)
+        rc, out, text = _run(root, cfg, routes, argv=argv)
+        assert rc == 0, text
+        journal = out / "update_log.md"
+        original = journal.read_bytes()
+        old_stop = b"**Stop:** -\n"
+        stopped = "**Stop:** report-budget\n**Continuation:** не подтверждено этим отчётом\n"
+        assert old_stop in original and b"**Next:**" not in original
+        padding = 20_000_000 - len(original.replace(old_stop, stopped.encode()))
+        for over in (1, 0):
+            # A persisted legacy URL makes the byte edge independent of the row limit.
+            previous = original.replace(SEED.encode(), SEED.encode() + b"x" * (padding + over))
+            journal.write_bytes(previous)
+            state = _state_bytes(root / "p")
+            asked = []
+            events, trace = _trace_mutations()
+            with trace:
+                rc, _, text = _run(root, cfg, routes, argv=argv, log=asked)
+            assert not asked, asked
+            if over:
+                assert rc == 2 and "report-too-large" in text, text
+                assert not events and journal.read_bytes() == previous
+                assert _state_bytes(root / "p") == state
+            else:
+                assert rc == 0 and "Stop: report-budget" in text, text
+                images = [data for name, data in events if name == journal.name]
+                expected = previous.replace(old_stop, stopped.encode())
+                assert len(expected) == 20_000_000
+                assert len(images) == 1 and images[0] == expected
+                assert journal.read_bytes() == expected and b"**Next:**" not in expected
+
+
+@test
 def test_web_report_final_image_byte_boundaries(tmp: Path):
     """Оба формата: больший образ ровно 20 МБ допускается, +1 Б не меняет журнал и state."""
     W = _w()

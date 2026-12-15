@@ -1682,6 +1682,10 @@ class ReportBudget:
         поэтому она отказ сразу (`problem`); перерасход объёма — только признак, его
         решает `final_check`.
         """
+        self._add_row(rec)
+        return self.check()
+
+    def _add_row(self, rec):
         cells = self.mirror.row_cells(rec)
         if self.unrepresentable(cells):
             self.problem = self.problem or "report-row-unrepresentable"
@@ -1693,7 +1697,6 @@ class ReportBudget:
             # значение до резерва (иначе принятая строка пропала бы из журнала).
             if key in self._reserves:
                 self._reserves[key] = self.rows[key]
-        return self.check()
 
     def reserve(self, *, url, rel_max=None, status_max=None, depth="", parent=""):
         """Верхняя граница строк и байтов одной единицы работы до её допуска.
@@ -1773,7 +1776,7 @@ class ReportBudget:
         self._reserves.clear()
         self._skip_reserve = self._head_reserve = 0
 
-    def load_previous(self):
+    def load_previous(self, run):
         """Начальный образ: строки прошлого журнала (`kept`/`stale` включительно).
 
         Непроверяемое чтение — `report-read-failed`: нулевая оценка прошлого отчёта
@@ -1781,16 +1784,28 @@ class ReportBudget:
         сразу: работа ещё не начиналась, мутаций нет.
         """
         try:
-            cells = self.mirror.previous()
+            for rec in self.mirror.previous().values():
+                self._add_row(rec)
+                if self.problem:
+                    return self.problem
+            if not self.check():
+                return ""
+            # Верхняя оценка не допускает новую работу. Проверяем реальные образы
+            # остановки: ни одной попытки seed, поэтому финальный хвост без Next.
+            # state_parts применяет то же слияние, порядок и нумерацию, что запись.
+            rows, merged = self.mirror.rows, self.mirror.merged
+            try:
+                head, table = self.mirror.state_parts()
+            finally:
+                self.mirror.rows, self.mirror.merged = rows, merged
         except OSError:
             self.problem = "report-read-failed"
             return self.problem
-        for rec in cells.values():
-            reason = self.add(rec)
-            if reason:
-                self.problem = reason
-                return self.problem
-        return ""
+        extra = _journal_extra("report-budget", 0)
+        tails = [_journal_tail(run, "", interim=interim) for interim in (True, False)]
+        if not self.final_check(head=head, extra=extra, table=table, skip_bytes=0, tails=tails):
+            run.stop = "report-budget"
+        return self.problem
 
     # ------------------------------------------------------------- образы
     def continuation_tail(self, requests=0, confirmed=0, robots=0, response="") -> list:
@@ -4087,6 +4102,8 @@ class TreeRun:
         cycle = False
         try:
             for off in range(n):
+                if self.stop:
+                    break
                 idx = (cursor + off) % n
                 entry = pages[idx]
                 self.budget.new_source(entry["limits"])
@@ -6314,11 +6331,16 @@ def _journal_tail(run, next_seed, *, continuation=False, interim=False):
     return tail
 
 
+def _journal_extra(stop, attachments):
+    extra = [f"**Attachments:** {attachments}"] if attachments else []
+    extra.append(f"**Stop:** {stop or '-'}")
+    return extra
+
+
 def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False,
                    interim=False):
     head, table = mirror.state_parts()
-    extra = [f"**Attachments:** {attachments}"] if attachments else []
-    extra.append(f"**Stop:** {stop or '-'}")
+    extra = _journal_extra(stop, attachments)
     tail = _journal_tail(run, next_seed, continuation=continuation, interim=interim)
     if run.report is not None:
         # До первой замены проверяем и промежуточный, и будущий финальный образ.
@@ -6838,7 +6860,7 @@ def _run_impl(a) -> int:
             # Превышение или непредставимая строка прежнего журнала прекращают работу с RC2.
             mirror.compact = bool(getattr(a, "compact_report", False))
             run.report = ReportBudget(mirror, compact=mirror.compact)
-            if run.report.load_previous():
+            if run.report.load_previous(run):
                 print(f"web_export: {run.report.report()}")
                 primary_rc = 2
                 return primary_rc
