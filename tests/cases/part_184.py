@@ -58,6 +58,107 @@ def _rows(conn, sql, params=()):
 
 
 @test
+def test_code_index_yaml_commented_sections(_t):
+    """Комментарии у секций YAML не заменяют путь ключа и не обрезают решётки в значениях."""
+    root = make_project(_t)
+    repo = CF.init(root / "Code" / "settings")
+    text = ('service: # настройки\n  http: #\n    port: 8080 # локальный\n'
+            '  name: "blue #1" # метка\nworker: # обработчик\n'
+            "  label: 'job #2' # имя\n  path: /a#b\nmode: test\n")
+    CF.commit(repo, "settings", "2026-01-01T00:00:00+00:00", files={"config/service.yaml": text})
+    _config(root, {"settings": {"url": CF.url_of(repo), "branch": "main", "provider": "generic"}})
+    _cli(root, "--index", "--apply")
+    with _db(root, "settings") as conn:
+        rows = _rows(conn, "SELECT key, default_value, line FROM configs "
+                           "WHERE file='config/service.yaml' ORDER BY line")
+        assert [(r["key"], r["default_value"], r["line"]) for r in rows] == [
+            ("service.http.port", "8080", 3), ("service.name", "blue #1", 4),
+            ("worker.label", "job #2", 6), ("worker.path", "/a#b", 7), ("mode", "test", 8)], rows
+
+
+@test
+def test_code_index_maven_coordinates_on_one_line(_t):
+    """Однострочные фрагменты POM сохраняют все координаты с исходными номерами строк."""
+    root = make_project(_t)
+    repo = CF.init(root / "Code" / "orders")
+    text = ("<project>\n<groupId>org.acme</groupId><artifactId>orders</artifactId>"
+            "<version>1.0</version>\n</project>\n")
+    CF.commit(repo, "coordinates", "2026-01-01T00:00:00+00:00", files={"pom.xml": text})
+    _config(root, {"orders": {"url": CF.url_of(repo), "branch": "main", "provider": "generic"}})
+    _cli(root, "--index", "--apply")
+    with _db(root, "orders") as conn:
+        rows = _rows(conn, "SELECT key, default_value, line FROM configs WHERE file='pom.xml' ORDER BY key")
+        assert [(r["key"], r["default_value"], r["line"]) for r in rows] == [
+            ("pom.artifactId", "orders", 2), ("pom.groupId", "org.acme", 2), ("pom.version", "1.0", 2)], rows
+
+
+@test
+def test_code_index_properties_hash_in_value(_t):
+    """В Java properties решётка внутри значения — данные, а не начало комментария."""
+    root = make_project(_t)
+    repo = CF.init(root / "Code" / "orders")
+    text = "# skipped=yes\n  ! old: no\nname=blue #1\nlabel : job #2 #3\nmode=on\n"
+    CF.commit(repo, "properties", "2026-01-01T00:00:00+00:00", files={"config/app.properties": text})
+    _config(root, {"orders": {"url": CF.url_of(repo), "branch": "main", "provider": "generic"}})
+    _cli(root, "--index", "--apply")
+    with _db(root, "orders") as conn:
+        rows = _rows(conn, "SELECT key, default_value, line FROM configs "
+                           "WHERE file='config/app.properties' ORDER BY line")
+        assert [(r["key"], r["default_value"], r["line"]) for r in rows] == [
+            ("name", "blue #1", 3), ("label", "job #2 #3", 4), ("mode", "on", 5)], rows
+
+
+@test
+def test_code_index_properties_whitespace_keys(_t):
+    """Пробел или табуляция отделяют значение свойства, ключ без значения не пропадает."""
+    root = make_project(_t)
+    repo = CF.init(root / "Code" / "orders")
+    text = "# skipped=yes\nservice.port 8080\nmode\tdev\nlabel   = blue #1\nempty\n"
+    CF.commit(repo, "settings", "2026-01-01T00:00:00+00:00", files={"config/app.properties": text})
+    _config(root, {"orders": {"url": CF.url_of(repo), "branch": "main", "provider": "generic"}})
+    _cli(root, "--index", "--apply")
+    with _db(root, "orders") as conn:
+        rows = _rows(conn, "SELECT key, default_value, line FROM configs "
+                           "WHERE file='config/app.properties' ORDER BY line")
+        assert [(r["key"], r["default_value"], r["line"]) for r in rows] == [
+            ("service.port", "8080", 2), ("mode", "dev", 3), ("label", "blue #1", 4), ("empty", "", 5)], rows
+
+
+@test
+def test_code_index_properties_continuation_lines(_t):
+    """Склеенное свойство указывает на первую строку и не создаёт лишних ключей из продолжения."""
+    root = make_project(_t)
+    repo = CF.init(root / "Code" / "orders")
+    text = "label blue \\\n  #1\nmode=on\npath=left\\\n  child=value\ncount 3\n"
+    CF.commit(repo, "continued", "2026-01-01T00:00:00+00:00", files={"config/app.properties": text})
+    _config(root, {"orders": {"url": CF.url_of(repo), "branch": "main", "provider": "generic"}})
+    _cli(root, "--index", "--apply")
+    with _db(root, "orders") as conn:
+        rows = _rows(conn, "SELECT key, default_value, line FROM configs "
+                           "WHERE file='config/app.properties' ORDER BY line")
+        assert [(r["key"], r["default_value"], r["line"]) for r in rows] == [
+            ("label", "blue #1", 1), ("mode", "on", 3), ("path", "leftchild=value", 4), ("count", "3", 6)], rows
+
+
+@test
+def test_code_index_properties_key_boundaries(_t):
+    """Неподдерживаемые имена не дают ложных ключей; те же символы в значениях допустимы."""
+    root = make_project(_t)
+    repo = CF.init(root / "Code" / "orders")
+    text = ("service/name=blue\nrate@region=5\nservice.port 8080\n"
+            "mail = user@example.org\npath /a/b\nrate@\nempty\n")
+    CF.commit(repo, "boundaries", "2026-01-01T00:00:00+00:00", files={"config/app.properties": text})
+    _config(root, {"orders": {"url": CF.url_of(repo), "branch": "main", "provider": "generic"}})
+    _cli(root, "--index", "--apply")
+    with _db(root, "orders") as conn:
+        rows = _rows(conn, "SELECT key, default_value, line FROM configs "
+                           "WHERE file='config/app.properties' ORDER BY line")
+        assert [(r["key"], r["default_value"], r["line"]) for r in rows] == [
+            ("service.port", "8080", 3), ("mail", "user@example.org", 4),
+            ("path", "/a/b", 5), ("empty", "", 7)], rows
+
+
+@test
 def test_code_index_java_contract(_t):
     """order-intake: маршруты, DTO, сущность, таблицы, топик, конфигурация и тесты."""
     root = make_project(_t)
