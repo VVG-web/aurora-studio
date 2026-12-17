@@ -22,22 +22,28 @@ query и любые значения вне фиксированного спи�
 выставляются безусловно. Пустой список замеров, отсутствующий или неполный профиль,
 неизмеренный wall или пик RSS, неотвергнутый контроль переполнения, отсутствующий
 контрольный хеш, неизвестная версия кандидата и незакрытые обязательные этапы
-(`sync`, `audit`, `paths`) дают `complete=false` и `rc=2`. Этапы вне этого стенда
-допускаются только заверением `--attest` с совпадающим SHA кандидата и положительными
-фактическими замерами: молча считать PASS без них нельзя.
+(`sync`, `sync-repeat`, `audit`, `paths`) дают `complete=false` и `rc=2`. Этапы вне этого стенда
+допускаются только заверением `--attest` для заранее выбранного `--run-id` (32 hex).
+Каждый этап указывает SHA, профиль, контрольный хеш фикстуры, ОС/ФС и замеры.
+Файл заверений содержит `schema_version: 1` и `stages`; у каждой записи этапа
+также `schema_version: 1`. Пометка `synthetic` допускается только со значением false.
+Первый синк и отдельный неизменный повтор подтверждают полноту независимо.
 """
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
+import math
 import os
 import platform
 import re
-import resource
+import shutil
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -67,7 +73,10 @@ G20_CONTROLS = (
 
 # Этапы, которые этот стенд не исполняет, но без которых сводка не полна (AC-3):
 # полный синк, аудит и обход путей. Каждый закрывается отдельным заверением с фактом.
-EXTERNAL_STAGES = ("sync", "audit", "paths")
+STAGE_LIMITS = {"sync": (7200, 1 << 30), "sync-repeat": (7200, 1 << 30),
+                "audit": (120, 500_000_000), "paths": (60, 200_000_000)}
+EXTERNAL_STAGES = tuple(STAGE_LIMITS)
+ATTESTATION_VERSION = 1
 
 # Страница до 4 КиБ полезного тела, вложение около 1 КиБ (§6).
 PAGE_BODY_BYTES = 4 * 1024
@@ -77,26 +86,66 @@ CHUNK_PAGES = 500
 
 # ----------------------------------------------------------------------- метрики
 def rss_from_maxrss(peak: int) -> int:
-    """`ru_maxrss` в байтах: Linux отдаёт кибибайты, macOS — байты, Windows — 0.
+    """`ru_maxrss` в байтах: Linux отдаёт кибибайты, macOS — байты.
 
-    Неизвестное значение возвращает 0, а не подставную оценку: отсутствие метрики должно
-    быть видно в сводке.
+    Отрицательное, нецелое или логическое значение — отсутствие метрики (`None`), а не
+    подставная оценка: ноль или выдуманное число обязательно видно в сводке как
+    неизмеренный замер.
     """
+    if not isinstance(peak, int) or isinstance(peak, bool) or peak < 0:
+        return None
     if platform.system() == "Linux":
-        return int(peak) * 1024
+        return peak * 1024
     if platform.system() == "Darwin":
-        return int(peak)
+        return peak
     return 0
 
 
+def windows_peak(handle: int) -> int:
+    """PeakWorkingSetSize по ещё открытому дескриптору, в байтах."""
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", ctypes.c_uint32), ("faults", ctypes.c_uint32), ("peak", ctypes.c_size_t),
+                    ("rest", ctypes.c_size_t * 7)]
+
+    read = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+    read.argtypes = [ctypes.c_void_p, ctypes.POINTER(Counters), ctypes.c_uint32]
+    read.restype = ctypes.c_int
+    counters = Counters(cb=ctypes.sizeof(Counters))
+    if not read(handle, ctypes.byref(counters), counters.cb):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return counters.peak
+
+
 def rss_bytes() -> int:
-    """Пик RSS текущего процесса в байтах."""
+    """Пик RSS текущего процесса в байтах; неизвестный — `None`, а не ноль.
+
+    На обеих платформах отказ источника (нет `resource`, WinAPI вернул ошибку) — явная
+    неполнота замера, а не тихий ноль: сводка обязана это увидеть (AC-5).
+    """
+    if os.name == "nt":
+        try:
+            return windows_peak(-1)  # псевдодескриптор GetCurrentProcess()
+        except OSError:
+            return None
+    try:
+        import resource
+    except ImportError:
+        return None
     return rss_from_maxrss(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 
 
 def free_bytes(path: Path) -> int:
-    """Свободные байты тома: до старта и после, чтобы увидеть фактическое занятие."""
-    return os.statvfs(str(path)).f_bavail * os.statvfs(str(path)).f_frsize
+    """Свободные байты тома: до старта и после, чтобы увидеть фактическое занятие.
+
+    Ошибку тома (`OSError`, ENOSPC и прочее) не проглатываем: допуск по диску обязан
+    видеть сбой измерения, а не считать его отсутствием (AC-7). Отрицательный или
+    логический «ответ» тома — тоже отсутствие измерения: промолчать о нём нельзя,
+    поэтому он превращается в `ValueError`, а сводка остаётся неполной.
+    """
+    free = shutil.disk_usage(path).free
+    if not isinstance(free, int) or isinstance(free, bool) or free < 0:
+        raise ValueError(f"недопустимое свободное место тома: {free!r}")
+    return free
 
 
 class Meter:
@@ -116,7 +165,11 @@ class Meter:
 
     def __exit__(self, *exc):
         self.wall = round(time.monotonic() - self._start, 3)
-        self.rss = max(self._rss, rss_bytes())
+        # Оба значения проверяются до максимума: один испорченный источник не должен
+        # маскироваться хорошим вторым (AC-5).
+        finish = rss_bytes()
+        start = self._rss
+        self.rss = max(start, finish) if all(map(_measured_rss, (start, finish))) else None
         return False
 
     def as_dict(self) -> dict:
@@ -159,17 +212,43 @@ def g20_records(*, query: str = "", status: str = "new", trusted: bool = False):
                    "rel": f"{root}/{slug}/index.md", "status": status}
 
 
+def volume_format(path: Path) -> str:
+    """Проверяем сам том scratch, а не принимаем тип ФС из внешнего отчёта."""
+    if os.name == "nt":
+        import ctypes as C
+        root, fs = C.create_unicode_buffer(32768), C.create_unicode_buffer(32)
+        k = C.windll.kernel32
+        if (k.GetVolumePathNameW(C.c_wchar_p(str(path.resolve())), root, len(root))
+                and k.GetDriveTypeW(root) == 3
+                and k.GetVolumeInformationW(root, None, 0, None, None, None, fs, len(fs))):
+            return fs.value
+    elif sys.platform == "darwin":
+        import plistlib
+        import subprocess
+        try:
+            df = subprocess.check_output(["/bin/df", "-P", str(path.resolve())], timeout=10)
+            device = df.splitlines()[1].split()[0]
+            if re.fullmatch(rb"/dev/disk[0-9]+(?:s[0-9]+)*", device):
+                data = subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", device], timeout=10)
+                return plistlib.loads(data).get("FilesystemType", "").upper()
+        except (OSError, IndexError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
+            pass
+    return ""
+
+
 def profile_pages(profile: str):
-    """Поток страниц профиля: `pages` корней по `assets` вложений, порциями без дерева.
+    """Поток корней и дочерних страниц по геометрии G-20, без дерева в памяти.
 
     Имена синтетические и относительные: реальных путей, хостов и query в фикстуре нет.
     """
     pages, assets = PROFILES[profile]
-    body = "Синтетическое тело страницы. " * (PAGE_BODY_BYTES // 28 + 1)
+    body = "Я" * (PAGE_BODY_BYTES // 2)
+    children = slug_pairs()[:G20_WIDTH]
     for n in range(pages):
-        slug = f"s{n:0{len(str(pages - 1))}d}"
+        root, child = divmod(n, G20_WIDTH + 1)
+        slug = f"p{root:03d}" + (f"/{children[child - 1]}" if child else "")
         yield {"rel": f"{slug}/index.md", "url": f"{G20_HOST}/{slug}",
-               "body": body[:PAGE_BODY_BYTES],
+               "body": body,
                "assets": [f"{slug}/_files/a{i}.bin" for i in range(assets)]}
 
 
@@ -177,24 +256,29 @@ def generate_fixture(profile: str, scratch: Path) -> dict:
     """Записать фикстуру профиля порциями и вернуть фактические числа с контрольным хешем.
 
     Генератор не держит в памяти ни список путей, ни содержимое вложений: каждая страница
-    пишется сразу после генерации, хеш считается по мере записи.
+    пишется сразу после генерации, хеш считается по мере записи. Допуск по тому вынесен
+    в `oracle_fixture` до вызова этого генератора (AC-7): при нехватке места запись
+    не начинается вовсе.
     """
     root = scratch / "fixture"
     root.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
+    payload = b"\0" * ASSET_BYTES
     with Meter("generate_fixture") as meter:
         for page in profile_pages(profile):
-            folder = root / page["rel"]
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / "index.md").write_text(page["body"], encoding="utf-8")
+            index = root / page["rel"]
+            (index.parent / "_files").mkdir(parents=True)
+            data = page["body"].encode("utf-8")
+            index.write_bytes(data)
             digest.update(page["rel"].encode("utf-8"))
+            digest.update(data)
             for asset in page["assets"]:
                 target = root / asset
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(b"\0" * ASSET_BYTES)
+                target.write_bytes(payload)
                 digest.update(asset.encode("utf-8"))
+                digest.update(payload)
             meter.rows += 1
-            meter.bytes += len(page["body"]) + len(page["assets"]) * ASSET_BYTES
+            meter.bytes += len(data) + len(page["assets"]) * ASSET_BYTES
     return {**meter.as_dict(), "profile": profile, "assets": meter.rows * PROFILES[profile][1],
             "control_sha256": digest.hexdigest(),
             "files_on_disk": sum(1 for _ in root.rglob("*") if _.is_file())}
@@ -247,12 +331,45 @@ def oracle_g20() -> dict:
                       for compact in (False, True)]}
 
 
+# Запас сверх полезного тела фикстуры: метаданные ФС, округление блоков и каталоги.
+# Допуск по диску (AC-7) сравнивает с ним подтверждённый запас тома до любой записи.
+FIXTURE_MARGIN_BYTES = 1024 * 1024
+
+
+class FixtureDiskLow(ValueError):
+    """Measured free space is below the fixture admission threshold."""
+
+
+def fixture_required_bytes(profile: str) -> int:
+    """Сколько байт обязан подтвердить том до генерации профиля.
+
+    Число выводится из геометрии профиля (страницы и вложения), а не подбирается под
+    результат: порог обязан быть предсказуемым, чтобы граница «ровно хватает / не
+    хватает на байт» была проверяемой.
+    """
+    pages, assets = PROFILES[profile]
+    return pages * (PAGE_BODY_BYTES + assets * ASSET_BYTES) + FIXTURE_MARGIN_BYTES
+
+
 def oracle_fixture(profile: str, scratch: Path) -> dict:
-    """Метрики генерации профиля: wall, RSS, байты, число файлов, свободное место тома."""
-    before = free_bytes(scratch)
+    """Метрики генерации профиля: wall, RSS, байты, число файлов, свободное место тома.
+
+    Допуск по тому (AC-7) выносится ДО генерации и любой записи: том обязан подтвердить
+    запас профиля, иначе `ValueError` и ни одного созданного файла.
+    """
+    volume_path = scratch
+    while not volume_path.exists() and volume_path != volume_path.parent:
+        volume_path = volume_path.parent
+    filesystem = volume_format(volume_path)
+    before = free_bytes(volume_path)
+    required = fixture_required_bytes(profile)
+    if before < required:
+        raise FixtureDiskLow(f"disk-low: {before} < {required} bytes")
+    scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     result = generate_fixture(profile, scratch)
     result["volume_free_before_bytes"] = before
     result["volume_free_after_bytes"] = free_bytes(scratch)
+    result["filesystem"] = filesystem
     result["oracle"] = "fixture"
     result["profile"] = profile
     return result
@@ -264,8 +381,8 @@ SAFE_FIELDS = {"oracle", "profile", "name", "control", "format", "wall_s", "rss_
                "rows", "bytes", "rows_max", "bytes_max", "upper_estimate_bytes",
                "rows_generated", "rows_admitted", "form_continuation_bytes", "form_next_bytes", "fits",
                "reason", "assets", "control_sha256", "files_on_disk", "cases",
-               "volume_free_before_bytes", "volume_free_after_bytes", "host_class",
-               "platform", "python", "candidate_sha", "rc", "complete", "gate_wall_s",
+               "volume_free_before_bytes", "volume_free_after_bytes", "host_class", "filesystem",
+               "platform", "candidate_sha", "rc", "complete", "gate_wall_s", "gate_rss_peak_bytes",
                "stages", "defects", "attested"}
 
 # Учебные метки реального пути, хоста и query: сводка с ними не считается безопасной.
@@ -289,10 +406,28 @@ ENUM_FIELDS = {
     "control": {control["name"] for control in G20_CONTROLS},
     "format": {"compact", "plain"},
     "profile": set(PROFILES),
-    "platform": {"Linux", "Darwin", "Windows"},
+    "platform": {"Darwin", "Windows"},
+    "filesystem": {"APFS", "NTFS", ""},
     "host_class": {"local"},
 }
 SHA_FIELDS = {"candidate_sha": 40, "control_sha256": 64}
+
+# Имя замера и причины отказа — из закрытых списков: схема по значениям обязана
+# отвергать имя вне списка и причину вне фиксированного перечня, а не пропускать их
+# как «обезличенные строки» (AC-2, независимое ревью G-r1).
+MEASURE_NAMES = {"gate", "generate_fixture"} | {
+    f"{control['name']}/{'compact' if compact else 'plain'}"
+    for control in G20_CONTROLS for compact in (False, True)
+}
+DEFECT_REASONS = {
+    "stage-missing", "duplicate-oracle", "g20-incomplete", "g20-unmeasured",
+    "g20-positive-refused", "g20-rows-short", "g20-overflow-accepted",
+    "g20-over-budget", "fixture-incomplete", "fixture-files-short",
+    "fixture-unhashed", "fixture-unmeasured", "fixture-volume-unmeasured",
+    "fixture-volume-inconsistent", "fixture-disk-low", "gate-unmeasured", "candidate-unknown",
+    "summary-unsafe", "incomplete",
+} | {f"stage-{stage}-missing" for stage in EXTERNAL_STAGES}
+REFUSAL_REASONS = {"report-too-large", "report-read-failed", "report-row-unrepresentable"}
 
 
 def _schema_ok(node) -> bool:
@@ -305,11 +440,19 @@ def _schema_ok(node) -> bool:
             if key in SHA_FIELDS:
                 if not re.fullmatch(f"[0-9a-f]{{{SHA_FIELDS[key]}}}", str(value or "")):
                     return False
-            if key == "python" and not re.fullmatch(r"\d+\.\d+\.\d+(?:[ab]\d+)?", str(value or "")):
-                # Только версия интерпретатора: имя раннера или путь к локальному venv
-                # — не обезличенная версия, а метка рабочего окружения.
+            if key in NUMERIC_FIELDS:
+                # Строго конечное неотрицательное число и не логическое: `True` — не замер,
+                # bool-подкласс int иначе прошёл бы как «положительное значение» (AC-2).
+                valid = _nonneg_number if key in {"wall_s", "gate_wall_s"} else _nonneg_int
+                if not valid(value):
+                    return False
+            if key == "name" and value not in MEASURE_NAMES:
                 return False
-            if key in NUMERIC_FIELDS and not isinstance(value, (int, float, dict, list)):
+            if key == "defects":
+                if isinstance(value, list) and any(reason not in DEFECT_REASONS for reason in value):
+                    return False
+            if key == "reason" and isinstance(value, str) and value \
+                    and value not in REFUSAL_REASONS:
                 return False
             if not _schema_ok(value):
                 return False
@@ -322,7 +465,8 @@ def _schema_ok(node) -> bool:
 NUMERIC_FIELDS = {"wall_s", "rss_peak_bytes", "rows", "bytes", "rows_max", "bytes_max",
                   "upper_estimate_bytes", "rows_generated", "rows_admitted",
                   "form_continuation_bytes", "form_next_bytes", "assets", "files_on_disk",
-                  "volume_free_before_bytes", "volume_free_after_bytes", "gate_wall_s"}
+                  "volume_free_before_bytes", "volume_free_after_bytes", "gate_wall_s",
+                  "gate_rss_peak_bytes"}
 
 
 def gate_artifact_safe(summary: dict, allowed=None) -> tuple:
@@ -380,16 +524,52 @@ def candidate_sha() -> str:
     return _CANDIDATE_SHA[0]
 
 
-def _self_attestation() -> dict:
-    """Заверения внешних этапов для самопроверки: тот же SHA и положительные замеры.
+def _patch_rss(value):
+    """Подменить источник RSS на константу: self-test не должен зависеть от платформы.
 
-    Нужны, чтобы `self_test` проверял положительный путь полноты, а не только отказ.
+    На машинах без `resource` (или при отказе WinAPI) реальный источник даёт `None`, и
+    честная сводка становится неполной. Здесь проверяется логика полноты, а не доступность
+    метрики, поэтому замер подменяется положительной константой.
     """
-    closed = {"rc": 0, "candidate_sha": candidate_sha(), "wall_s": 1.0, "rss_peak_bytes": 1024}
-    return {stage: dict(closed) for stage in EXTERNAL_STAGES}
+    import contextlib
+
+    @contextlib.contextmanager
+    def _apply():
+        original = globals()["rss_bytes"]
+        globals()["rss_bytes"] = lambda: value
+        try:
+            yield
+        finally:
+            globals()["rss_bytes"] = original
+
+    return _apply()
 
 
-def summary_defects(results: list, *, stages: dict | None = None) -> list:
+def _self_attestation(fixture: dict, run_id: str) -> dict:
+    """Только положительный контроль самопроверки; CLI никогда не дополняет файл."""
+    system = platform.system()
+    profile = fixture["profile"]
+    pages, count = PROFILES[profile]
+    stages = {}
+    for stage in EXTERNAL_STAGES:
+        row = dict(schema_version=ATTESTATION_VERSION, stage=stage, rc=0,
+                   candidate_sha=candidate_sha(), wall_s=1.0,
+                   rss_peak_bytes=1024, profile=profile, control_sha256=fixture["control_sha256"],
+                   platform=system, filesystem=fixture["filesystem"],
+                   run_id=run_id, pages=pages, assets=pages * count, complete=True)
+        if stage in ("sync", "sync-repeat"):
+            row.update(seed_cycle_complete=True, stop=None, report_run_id=run_id,
+                       report_stage=stage, report_pages=pages, report_assets=pages * count,
+                       unchanged=stage == "sync-repeat")
+        elif stage == "paths":
+            row.update(full_site_admitted=True, walk_completed=True, partial=False, unreadable=False, refused="")
+        elif stage == "audit":
+            row.update(audit_heads=pages, tree_walks=1, control_findings_verified=True)
+        stages[stage] = row
+    return stages
+
+
+def summary_defects(results: list, *, stages: dict | None = None, run_id: str = "") -> list:
     """Причины, по которым сводка не полна. Пусто — только при закрытых этапах и факте замеров.
 
     Признаки независимы друг от друга и не выводятся из `rc`: пустой список замеров,
@@ -405,6 +585,8 @@ def summary_defects(results: list, *, stages: dict | None = None) -> list:
         if not isinstance(result, dict) or result.get("oracle") not in {"g20", "fixture"}:
             defects.append("stage-missing")
             continue
+        if result["oracle"] in by_oracle:
+            defects.append("duplicate-oracle")
         by_oracle.setdefault(result["oracle"], result)
     if not results:
         defects.append("stage-missing")
@@ -420,7 +602,7 @@ def summary_defects(results: list, *, stages: dict | None = None) -> list:
         defects.append("stage-missing")
 
     for stage in EXTERNAL_STAGES:
-        if not stage_closed(stages.get(stage)):
+        if not stage_closed(stage, stages.get(stage), by_oracle.get("fixture", {}), run_id):
             defects.append(f"stage-{stage}-missing")
     return sorted(set(defects))
 
@@ -431,12 +613,20 @@ def _nonneg_int(value) -> bool:
 
 def _nonneg_number(value) -> bool:
     return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and value >= 0 and value == value)
+            and value >= 0 and (isinstance(value, int) or math.isfinite(value)))
 
 
 def _measured(value) -> bool:
     """Замер обязан быть положительным: ноль — отсутствие метрики, а не результат."""
     return _nonneg_number(value) and value > 0
+
+
+def _measured_rss(value) -> bool:
+    return _nonneg_int(value) and value > 0
+
+
+def _exact_int(value, expected: int) -> bool:
+    return type(value) is int and value == expected
 
 
 def _g20_defects(oracle: dict) -> list:
@@ -446,23 +636,27 @@ def _g20_defects(oracle: dict) -> list:
     if not isinstance(cases, list) or len(cases) != len(G20_CONTROLS) * 2:
         return ["g20-incomplete"]
     rows_max, bytes_max = oracle.get("rows_max"), oracle.get("bytes_max")
-    if not _measured(rows_max) or not _measured(bytes_max):
-        defects.append("g20-incomplete")
+    if rows_max != 100_000 or bytes_max != 20_000_000:
+        return ["g20-incomplete"]
+    controls = {(control["name"], fmt) for control in G20_CONTROLS for fmt in ("compact", "plain")}
+    if any(not isinstance(case, dict) for case in cases) or {
+            (case.get("control"), case.get("format")) for case in cases} != controls:
+        return ["g20-incomplete"]
     for case in cases:
-        if not _measured(case.get("wall_s")) or not _measured(case.get("rss_peak_bytes")):
+        if not _measured(case.get("wall_s")) or not _measured_rss(case.get("rss_peak_bytes")):
             defects.append("g20-unmeasured")
         positive = case.get("control") == "g20_clean" and case.get("format") == "compact"
         if positive:
-            if not case.get("fits"):
+            if case.get("fits") is not True:
                 defects.append("g20-positive-refused")
-            if case.get("rows_admitted") != case.get("rows_generated"):
+            if case.get("rows_admitted") != rows_max or case.get("rows_generated") != rows_max:
                 defects.append("g20-rows-short")
             forms = (case.get("form_continuation_bytes"), case.get("form_next_bytes"))
             if not all(_measured(value) for value in forms):
                 defects.append("g20-unmeasured")
             elif max(forms) > bytes_max or max(forms) > G20_UPPER_ESTIMATE:
                 defects.append("g20-over-budget")
-        elif case.get("control") == "g20_overflow" and case.get("fits"):
+        elif case.get("control") == "g20_overflow" and case.get("fits") is not False:
             # Контроль переполнения обязан отвергаться: иначе порог не проверялся.
             defects.append("g20-overflow-accepted")
     return defects
@@ -481,11 +675,11 @@ def _fixture_defects(oracle: dict) -> list:
         defects.append("fixture-files-short")
     if not re.fullmatch(r"[0-9a-f]{64}", str(oracle.get("control_sha256") or "")):
         defects.append("fixture-unhashed")
-    if not _measured(oracle.get("wall_s")) or not _measured(oracle.get("rss_peak_bytes")):
+    if not _measured(oracle.get("wall_s")) or not _measured_rss(oracle.get("rss_peak_bytes")):
         defects.append("fixture-unmeasured")
     free_before = oracle.get("volume_free_before_bytes")
     free_after = oracle.get("volume_free_after_bytes")
-    if not _measured(free_before) or not _nonneg_int(free_after):
+    if not _nonneg_int(free_before) or not _nonneg_int(free_after):
         # Занятие тома обязано быть измерено до и после: без обоих снимков пик не подтверждён.
         # Равенство снимков допустимо: ФС может отложить выделение блоков или dedup-нуть
         # нули, поэтому отрицательная дельта — признак неполноты, а не нулевая.
@@ -493,45 +687,92 @@ def _fixture_defects(oracle: dict) -> list:
     elif free_after > free_before:
         # Генерация не может освободить место: снимки перепутаны или том менялся.
         defects.append("fixture-volume-inconsistent")
+    elif free_before < fixture_required_bytes(profile):
+        defects.append("fixture-disk-low")
     return defects
 
 
-def stage_closed(attestation) -> bool:
-    """Закрыт ли этап вне этого стенда: только заверением с тем же SHA и положительными числами."""
-    if not isinstance(attestation, dict) or attestation.get("rc") != 0:
+def stage_closed(stage: str, attestation, fixture: dict, run_id: str) -> bool:
+    """Ожидаемый запуск задаёт оператор отдельно, рецепт — текущая генерация, не отчёт."""
+    profile = fixture.get("profile")
+    if (not _supported_attestation(attestation) or stage not in STAGE_LIMITS or profile not in PROFILES
+            or not re.fullmatch("[0-9a-f]{32}", run_id)):
         return False
-    if attestation.get("candidate_sha") != candidate_sha():
+    system = platform.system()
+    fs = {"Darwin": "APFS", "Windows": "NTFS"}.get(system)
+    if (not fs or fixture.get("filesystem") != fs or not candidate_sha()
+            or not fixture.get("control_sha256")):
         return False
-    return all(_measured(attestation.get(field)) for field in ("wall_s", "rss_peak_bytes"))
+    expected = dict(candidate_sha=candidate_sha(), platform=system, filesystem=fs, run_id=run_id,
+                    stage=stage, profile=profile, control_sha256=fixture["control_sha256"])
+    if any(attestation.get(key) != value for key, value in expected.items()):
+        return False
+    pages, count = PROFILES[profile]
+    for field, expected_count in (("rc", 0), ("pages", pages), ("assets", pages * count)):
+        if not _exact_int(attestation.get(field), expected_count):
+            return False
+    if attestation.get("complete") is not True or attestation.get("stop") not in (None, ""):
+        return False
+    wall, rss = attestation.get("wall_s"), attestation.get("rss_peak_bytes")
+    wall_limit, rss_limit = STAGE_LIMITS[stage]
+    if not (_measured(wall) and wall <= wall_limit and _measured_rss(rss) and rss <= rss_limit):
+        return False
+    if stage in ("sync", "sync-repeat"):
+        return (attestation.get("seed_cycle_complete") is True
+                and "stop" in attestation and attestation["stop"] in (None, "")
+                and attestation.get("report_run_id") == run_id
+                and attestation.get("report_stage") == stage
+                and _exact_int(attestation.get("report_pages"), pages)
+                and _exact_int(attestation.get("report_assets"), pages * count)
+                and (stage != "sync-repeat" or attestation.get("unchanged") is True))
+    if stage == "paths":
+        return (attestation.get("full_site_admitted") is True and attestation.get("walk_completed") is True
+                and attestation.get("partial") is False and attestation.get("unreadable") is False
+                and attestation.get("refused") == "")
+    return (stage == "audit" and _exact_int(attestation.get("audit_heads"), pages)
+            and _exact_int(attestation.get("tree_walks"), 1)
+            and attestation.get("control_findings_verified") is True)
+
+
+def _supported_attestation(data) -> bool:
+    return (isinstance(data, dict) and _exact_int(data.get("schema_version"), ATTESTATION_VERSION)
+            and data.get("synthetic", False) is False)
 
 
 def load_attestations(path: str) -> dict:
-    """Читает заверения внешних этапов из приватного файла; повреждённый файл — пустой словарь."""
+    """Validate the private envelope before exposing unchanged stage records."""
     if not path:
         return {}
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    stages = data.get("stages") if isinstance(data, dict) else None
-    return stages if isinstance(stages, dict) else {}
+    if not _supported_attestation(data):
+        return {}
+    stages = data.get("stages")
+    if not isinstance(stages, dict) or not all(map(_supported_attestation, stages.values())):
+        return {}
+    return stages
 
 
-def build_summary(results: list, *, stages: dict | None = None, gate_wall_s: float = 0.0) -> dict:
+def build_summary(results: list, *, stages: dict | None = None, run_id: str = "",
+                  gate_wall_s: float = 0.0, gate_rss_peak_bytes: int | None = None) -> dict:
     """Сводка fail-closed: `complete` и `rc` выводятся из фактов, а не выставляются всегда.
 
     Отдельно проверяется допустимость самой сводки: если она не проходит `gate_artifact_safe`,
     `complete` тоже ложь — приватность и полнота не могут независиметь друг от друга.
     """
+    defects = summary_defects(results, stages=stages, run_id=run_id)
     summary = {"oracle": "summary", "platform": platform.system(),
-               "python": platform.python_version(), "host_class": "local",
+               "host_class": "local",
                "candidate_sha": candidate_sha(), "cases": results,
                "gate_wall_s": gate_wall_s,
                "stages": [stage for stage in EXTERNAL_STAGES
-                          if stage_closed((stages or {}).get(stage))],
+                          if f"stage-{stage}-missing" not in defects],
                "attested": bool(stages)}
-    defects = summary_defects(results, stages=stages)
-    if not _measured(gate_wall_s):
+    if _measured_rss(gate_rss_peak_bytes):
+        summary["gate_rss_peak_bytes"] = gate_rss_peak_bytes
+    if not _measured(gate_wall_s) or not _measured_rss(gate_rss_peak_bytes):
         defects = sorted(set(defects) | {"gate-unmeasured"})
     if not summary["candidate_sha"]:
         defects = sorted(set(defects) | {"candidate-unknown"})
@@ -568,16 +809,25 @@ def self_test() -> int:
     assert not empty["complete"] and empty["rc"] == 2, empty
     synthetic = build_summary([{"oracle": "g20", "cases": []}])
     assert not synthetic["complete"] and synthetic["rc"] == 2, synthetic
-    partial = build_summary([oracle_fixture("1k", Path(tempfile.mkdtemp(prefix="aurora-perf-")))],
-                            stages=_self_attestation(), gate_wall_s=1.0)
+    run_id = os.urandom(16).hex()
+    with tempfile.TemporaryDirectory(prefix="aurora-perf-") as scratch:
+        # Замер RSS подменяется положительной константой: self-test обязан проходить и там,
+        # где реальный источник недоступен (нет `resource`, WinAPI вернул ошибку) — там он
+        # честно даёт `fixture-unmeasured`, а не ложный PASS.
+        with _patch_rss(1024 * 1024):
+            fixture = oracle_fixture("1k", Path(scratch))
+    stages = _self_attestation(fixture, run_id)
+    with _patch_rss(1024 * 1024):
+        partial = build_summary([fixture], stages=stages, run_id=run_id, gate_wall_s=1.0,
+                                gate_rss_peak_bytes=1024 * 1024)
     ok, reason = gate_artifact_safe(partial)
     assert ok, f"своя сводка не прошла проверку: {reason}"
     assert not partial["complete"] and "stage-missing" in partial["defects"], partial
 
     # Положительный путь полноты: оба оракула, закрытые этапы, измеренный wall гейта.
-    full = build_summary([oracle_g20(),
-                          oracle_fixture("1k", Path(tempfile.mkdtemp(prefix="aurora-perf-")))],
-                         stages=_self_attestation(), gate_wall_s=1.0)
+    with _patch_rss(1024 * 1024):
+        full = build_summary([oracle_g20(), fixture], stages=stages, run_id=run_id,
+                             gate_wall_s=1.0, gate_rss_peak_bytes=1024 * 1024)
     ok, reason = gate_artifact_safe(full)
     assert ok, f"полная сводка не прошла проверку: {reason}"
     assert full["complete"] and full["rc"] == 0, full["defects"]
@@ -594,32 +844,41 @@ def main(argv=None) -> int:
     parser.add_argument("--self-test", action="store_true",
                         help="проверить gate_artifact_safe на положительной и отрицательной сводке")
     parser.add_argument("--attest", default="",
-                        help="приватный файл заверений этапов sync/audit/paths с фактическими замерами")
+                        help="приватный файл заверений sync, sync-repeat, audit, paths")
+    parser.add_argument("--run-id", default="", help="заранее назначенный ID прогона (32 символа hex)")
     args = parser.parse_args(argv)
 
     if args.self_test:
         return self_test()
 
-    scratch = Path(args.scratch) if args.scratch else Path(tempfile.mkdtemp(prefix="aurora-perf-"))
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch = Path(args.scratch) if args.scratch else Path(tempfile.gettempdir()) / f"aurora-perf-{uuid.uuid4().hex}"
 
     results = []
     with Meter("gate") as gate:
         if args.oracle in ("g20", "all"):
             results.append(oracle_g20())
         if args.oracle in ("fixture", "all"):
-            results.append(oracle_fixture(args.profile, scratch))
+            try:
+                results.append(oracle_fixture(args.profile, scratch))
+            except FixtureDiskLow as exc:
+                print(f"web_100k: fixture incomplete ({exc})", file=sys.stderr)
+                return 2
+            except (OSError, ValueError) as exc:
+                print(f"web_100k: fixture incomplete ({type(exc).__name__})", file=sys.stderr)
+                return 2
     summary = build_summary(results, stages=load_attestations(args.attest),
-                            gate_wall_s=gate.wall)
+                            run_id=args.run_id, gate_wall_s=gate.wall, gate_rss_peak_bytes=gate.rss)
 
+    scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     raw = scratch / "measurements.json"
-    raw.write_text(json.dumps({"gate": summary, "scratch": str(scratch)},
+    raw.write_text(json.dumps({"gate": summary, "scratch": str(scratch), "python": platform.python_version(),
+                               "run_id": args.run_id},
                               ensure_ascii=False, indent=1), encoding="utf-8")
     safe, reason = gate_artifact_safe(summary)
-    print(json.dumps(summary, ensure_ascii=False, indent=1))
     if not safe:
         print(f"web_100k: сводка не проходит gate_artifact_safe: {reason}", file=sys.stderr)
         return 2
+    print(json.dumps(summary, ensure_ascii=False, indent=1))
     if not summary["complete"]:
         print(f"web_100k: сводка не полна: {', '.join(summary['defects'])}", file=sys.stderr)
         return summary["rc"]
