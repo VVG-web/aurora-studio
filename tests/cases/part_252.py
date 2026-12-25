@@ -18,9 +18,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import nullcontext
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import SkipTest
 from unittest.mock import patch
 
 from harness import KIT, SCRIPTS, assert_private_mode, run_node, set_home, test
@@ -1137,6 +1139,11 @@ def _inventory_unknown(ck) -> dict:
     return {item[0]: "unknown" for item in ck.INVENTORY_IDS}
 
 
+def _require_macos_inventory_fixture():
+    if sys.platform != "darwin":
+        raise SkipTest("inventory filesystem fixture requires macOS")
+
+
 def _raw_call(srv, target: str, token: str):
     """Сырая стартовая строка: HTTPConnection нормализует часть форм, а нам нужны байты."""
     with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=20) as sock:
@@ -1163,6 +1170,7 @@ def _raw_call(srv, target: str, token: str):
 @test
 def test_inventory_v18_backend_wire_shape_order_and_locale(tmp: Path):
     """Только 200 no-store, ровно schema:1 и шесть ID в порядке таблицы; RU и EN совпадают."""
+    _require_macos_inventory_fixture()
     kit = _kit(tmp)
     root = _inventory_root(tmp)
     (root / "usr" / "local" / "bin" / "codex").write_text("x", encoding="utf-8")
@@ -1193,14 +1201,14 @@ def test_inventory_v18_backend_wire_shape_order_and_locale(tmp: Path):
 
 
 @test
-def test_inventory_v18_backend_session_only_slot_and_non_macos(tmp: Path):
-    """Без сессии и с чужим kind сканер не вызывается; занятый слот и не-macOS дают шесть unknown."""
+def test_inventory_v18_backend_session_only_and_slot(tmp: Path):
+    """Без сессии и с чужим kind сканер не вызывается; занятый слот даёт шесть unknown."""
     kit = _kit(tmp)
     root = _inventory_root(tmp)
     (root / "usr" / "local" / "bin" / "codex").write_text("x", encoding="utf-8")
     ck, srv, close = _panel(tmp, kit, tmp)
     call = _call(srv)
-    old_anchor, old_states, old_scan = ck.INVENTORY_ANCHOR, ck._inventory_states, ck._inventory_scan
+    old_anchor, old_states = ck.INVENTORY_ANCHOR, ck._inventory_states
     ck.INVENTORY_ANCHOR = str(root)
     calls = []
     ck._inventory_states = lambda: (calls.append(1) or _inventory_unknown(ck))
@@ -1238,17 +1246,29 @@ def test_inventory_v18_backend_session_only_slot_and_non_macos(tmp: Path):
         finally:
             ck._INVENTORY_SLOT.release()
 
-        calls.clear()
-        ck._inventory_scan = lambda: (calls.append(1) or _inventory_unknown(ck))
-        with patch.object(ck, "_inventory_supported", return_value=False):
-            status, _h, raw = call("GET", "/api/harness-inventory/v1",
-                                   _headers("", ck.TOKEN))
-            assert status == 200 and calls == [], (status, raw, calls)
-            assert [row["state"] for row in _json(raw)["clients"]] == ["unknown"] * 6
     finally:
         ck._inventory_states = old_states
-        ck._inventory_scan = old_scan
         ck.INVENTORY_ANCHOR = old_anchor
+        close()
+
+
+@test
+def test_inventory_v18_backend_non_macos_fallback(tmp: Path):
+    """Вне macOS настоящий platform gate даёт шесть unknown без вызова сканера."""
+    ck, srv, close = _panel(tmp, _kit(tmp), tmp)
+    try:
+        # On macOS exercise the same fallback synthetically. Other platforms
+        # must exercise the real platform gate without replacing it.
+        unsupported = (patch.object(ck, "_inventory_supported", return_value=False)
+                       if sys.platform == "darwin" else nullcontext())
+        with unsupported, patch.object(ck, "_inventory_scan") as scan:
+            status, headers, raw = _call(srv)("GET", "/api/harness-inventory/v1",
+                                              _headers("", ck.TOKEN))
+            scan.assert_not_called()
+        clients = [{"id": item[0], "state": "unknown"} for item in ck.INVENTORY_IDS]
+        assert status == 200 and headers.get("cache-control") == "no-store", (status, headers)
+        assert len(clients) == 6 and _json(raw) == {"schema": 1, "clients": clients}, raw
+    finally:
         close()
 
 
@@ -1309,6 +1329,7 @@ def test_inventory_v18_backend_exact_raw_target_matrix(tmp: Path):
 @test
 def test_inventory_v18_backend_fixture_found_not_found_and_no_follow(tmp: Path):
     """Точное имя и тип; ссылка/битая ссылка/не тот тип/цепочка и подмена дают unknown."""
+    _require_macos_inventory_fixture()
     ck = importlib.import_module("aurora_cockpit")
     root = _inventory_root(tmp)
     bindir = root / "usr" / "local" / "bin"
@@ -1428,6 +1449,7 @@ class _InvIter:
 @test
 def test_inventory_v18_backend_budget_eof_512_and_duplicate(tmp: Path):
     """511+EOF допустим; 512 без EOF — unknown без 513-го next; дубликат не даёт второго stat."""
+    _require_macos_inventory_fixture()
     ck = importlib.import_module("aurora_cockpit")
     root = _inventory_root(tmp)
     (root / "usr" / "local" / "bin" / "codex").write_text("x", encoding="utf-8")
@@ -1471,6 +1493,7 @@ def test_inventory_v18_backend_budget_eof_512_and_duplicate(tmp: Path):
 @test
 def test_inventory_v18_backend_cleanup_errors_and_independent_branches(tmp: Path):
     """Сбой cleanup даёт unknown, не отменяет остальные close и освобождает слот."""
+    _require_macos_inventory_fixture()
     ck = importlib.import_module("aurora_cockpit")
     root = _inventory_root(tmp)
     (root / "usr" / "local" / "bin" / "codex").write_text("x", encoding="utf-8")
