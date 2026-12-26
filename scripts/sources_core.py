@@ -30,7 +30,8 @@ import sys
 import tempfile
 import time
 
-from aurora_common import (WEB_PRUNE_QUARANTINE, WEB_PUBLICATION_PENDING, allow_cleartext, cleartext_secret_problem,
+from aurora_common import (HEAD_SPLIT_RE, WEB_PRUNE_QUARANTINE, WEB_PUBLICATION_PENDING, WEB_SOURCE_KINDS,
+                           allow_cleartext, cleartext_secret_problem, head_broken, head_kinds, head_pairs,
                            head_scalar, real_inside, root_link_escapes, EgressRefused, is_loopback_host, safe_urlopen, same_origin,
                            split_frontmatter, url_origin, yaml_scalar, yaml_word)
 import unicodedata
@@ -767,6 +768,28 @@ class RestApi:
 
 # ------------------------------------------------------------------ зеркало
 
+def _diagnostic_head(text: str) -> tuple:
+    """(шапка | None, состояние) по уже прочитанному тексту `index.md` диагностики.
+
+    Локальный разбор `SiteMirror.page_record(diagnostic=True)`: общий `file_head`
+    читает файл сам и ошибку чтения превращает в пустую шапку, а диагностика
+    держит дескриптор у `_diagnostic_file` и передаёт `OSError` вызывающему коду.
+    Состояния и смысл — как у `file_head`: `ok`; `none` — шапки нет; `open` —
+    закрывающей черты нет в пределах потолка; `split` — веб-зеркало с полями
+    сразу за чертой; `quote` — `title`/`breadcrumbs` без закрывающей кавычки.
+    """
+    if not text.startswith("---"):
+        return None, "none"
+    head, rest = split_frontmatter(text)
+    if head is None:
+        return text[3:], "open"
+    if any(k in WEB_SOURCE_KINDS for k in head_kinds(head_pairs(head))) and HEAD_SPLIT_RE.match(rest):
+        return head, "split"
+    if head_broken(head):
+        return head, "quote"
+    return head, "ok"
+
+
 # Папка со схемами страницы: `<имя страницы>_assets/…` — содержимое зеркала, но не запись
 # состояния. Совпадает и в корне, и на любой глубине.
 ASSET_DIR_RE = re.compile(r"(^|/)[^/]+_assets/")
@@ -1442,7 +1465,6 @@ class SiteMirror(Mirror):
             # Общий head_text превращает ошибку чтения в пустую шапку.
             # Для диагностики сохраняем его окно и хвост, но передаём OSError
             # вызывающему коду. Дескриптор остаётся у _diagnostic_file.
-            from aurora_common import file_head_text
             with self._diagnostic_file(rel) as fd, \
                     open(fd, encoding="utf-8", errors="ignore", closefd=False) as stream:
                 text = stream.read(4000)
@@ -1453,7 +1475,7 @@ class SiteMirror(Mirror):
                         end = text.find("\n---", 3)
                     if end != -1 and len(text) - end < 600:
                         text += stream.read(600)
-                head, state = file_head_text(text)
+                head, state = _diagnostic_head(text)
         else:
             full = real_inside(self.out, "./" + rel if os.sep == "/" and rel.startswith("\\") else rel)
             if not full:
