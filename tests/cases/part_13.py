@@ -162,7 +162,11 @@ def test_the_panel_offers_the_kit_update_itself(tmp: Path):
     check = ui[ui.index("async function checkKitUpdate("):]
     assert 'setBadge("about"' in check and "aurora-kit-told" in check and "aurora-kit-updated" in check, \
         "новая версия не отмечена в меню, или напоминание повторяется, или итог обновления теряется"
-    ctx = ui[ui.index("function moduleCtx("):ui.index("function moduleCtx(") + 1200]
+    # Тело раздела ограничено следующим объявлением функции, а не фиксированной длиной окна:
+    # в объединённом дереве предшествующий код вырос, и 1200 символов обрезали бы тело.
+    ctx_start = ui.index("function moduleCtx(")
+    ctx_end = re.search(r"\nfunction \w+\(", ui[ctx_start + 10:]).start() + ctx_start + 10
+    ctx = ui[ctx_start:ctx_end]
     assert "restartPanel" in ctx, "раздел не может перезапустить панель после обновления"
     about = (KIT / "cockpit/modules/about/view.js").read_text(encoding="utf-8")
     assert '"/api/kit/update"' in about and "ctx.restartPanel(" in about, \
