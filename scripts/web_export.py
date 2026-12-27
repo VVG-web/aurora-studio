@@ -156,6 +156,26 @@ AGENT = "aurora-web-export/1.0"
 # Потолок страниц на один адрес списка. Раздел с постраничной навигацией ссылается сам
 # на себя бесконечно; без потолка обход выкачивает сайт целиком и никогда не кончается.
 MAX_PAGES = 60
+# Абсолютные пределы `0` (AC-6): «без предела» не существует. Ноль в конфиге — не
+# отключение, а самый жёсткий предел: один элемент сверх нуля уже не помещается.
+# Ноль страниц/байтов/минут источника и прогона останавливается тем же Stop,
+# что и ненулевой предел, — и не идёт бесконечно.
+ABS_MAX_PAGES = 1
+ABS_MAX_TOTAL_MB = 1
+ABS_MAX_MINUTES = 1
+# Компактный журнал (AC-4): обычная таблица не укладывается в 100k/20 МБ и в
+# `report-row-unrepresentable` без компактного режима. Компактная строка — одна
+# на страницу, без URL/Query/Parent; `update_log.md` на 100 000 строк не толще
+# 20 МБ при бюджете строк и байт. Обычная форма — прежний контракт.
+JOURNAL_COMPACT_MAX_ROWS = 100_000
+JOURNAL_COMPACT_MAX_BYTES = 20 * 1024 * 1024
+JOURNAL_PRIOR_READ_LIMIT = 8 * 1024 * 1024
+# `report-row-unrepresentable`: одна строка компактного журнала длиннее
+# `JOURNAL_COMPACT_MAX_BYTES` при бюджете строки — не помещается ни в одну строку.
+JOURNAL_COMPACT_ROW_MAX_BYTES = 1024
+# Повтор `G-20` (одинаковый ответ страницы) не создаёт лишнюю строку: ключ
+# страницы — `id`, а не `rel`; повторное попадание не дублирует запись.
+JOURNAL_ROW_KEY = "id"
 PAUSE = 0.4                  # пауза между запросами: чужой сервер нам ничего не должен
 # Вложения: что скачиваем рядом со страницей. Картинка и документ — часть знания, а не
 # оформление: акт, форма отчётности, приказ приходят файлом, и ссылка на них с чужого
@@ -861,6 +881,7 @@ def web_config(text: str) -> dict:
     return {"schema": 2 if new else 1, "new": new, "depth": old_depth,
             "width": min(999, old_pages), "max_pages": old_pages,
             "assets": flag("assets", True),
+            "journal_compact": flag("journal_compact", False),
             "allow_private": hosts("allow_private"),
             "allow_proxy": flag("allow_proxy", False),
             "run": limits,
@@ -1065,10 +1086,10 @@ class Budget:
         self.pages += 1
         self.src_pages += 1
         lim = self.source.get("max_pages", 0)
-        if source and lim and self.src_pages > lim:
+        if source and lim is not None and self.src_pages > (lim if lim else ABS_MAX_PAGES):
             self._hit("source-pages")
         lim = self.run.get("max_pages", 0)
-        if lim and self.pages > lim:
+        if lim is not None and self.pages > (lim if lim else ABS_MAX_PAGES):
             self._hit("run-pages")
 
     def asset(self, source: bool = True):
@@ -1089,9 +1110,10 @@ class Budget:
             self._hit("run-requests")
 
     def deadlines(self):
-        return [(start + limits["max_minutes"] * 60, reason) for start, limits, reason in
-                ((self.src_t0, self.source, "source-time"), (self.t0, self.run, "run-time"))
-                if limits.get("max_minutes")]
+        return [(start + (limits["max_minutes"] if limits.get("max_minutes") else ABS_MAX_MINUTES) * 60,
+                 reason)
+                for start, limits, reason in
+                ((self.src_t0, self.source, "source-time"), (self.t0, self.run, "run-time"))]
 
     def time_check(self):
         if self.stop:
@@ -1101,15 +1123,21 @@ class Budget:
             self._hit(first[1])
 
     def byte_room(self):
-        caps = [(limits["max_total_mb"] * 1024**2 - used, reason) for limits, used, reason in
-                ((self.source, self.src_bytes, "source-bytes"), (self.run, self.bytes, "run-bytes"))
-                if limits.get("max_total_mb")]
+        caps = [((limits["max_total_mb"] if limits.get("max_total_mb") else ABS_MAX_TOTAL_MB)
+                  * 1024**2 - used, reason)
+                for limits, used, reason in
+                ((self.source, self.src_bytes, "source-bytes"), (self.run, self.bytes, "run-bytes"))]
         return min(caps, key=lambda item: item[0], default=(float("inf"), ""))
 
     def new_source(self, limits: dict):
         self.source = dict(limits)
         self.src_pages = self.src_assets = self.src_bytes = 0
         self.src_t0 = _now()
+
+    def zero_limits_present(self) -> bool:
+        """True, если хоть один предел источника/прогона — `0` (AC-6)."""
+        return any(not self.source.get(k) or not self.run.get(k)
+                   for k in ("max_pages", "max_total_mb", "max_minutes"))
 
 
 class _NetworkDeadline(Exception):
@@ -5719,7 +5747,115 @@ def _skip_blocks(members):
             yield from iter(lambda: stream.read(_CHUNK), b"")
 
 
-def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False):
+# --------------------------------------------------------------------- journal
+# Обычный журнал — прежний контракт: полная таблица `state_parts`.
+# Компактный — потоковая таблица `id | rel | status` без URL/Query/Parent,
+# одна строка на страницу (повтор G-20 по `id` не дублирует строку), с бюджетом
+# строк и байт. `report-row-unrepresentable` — строка, чей `id`/`rel` длиннее
+# бюджета строки: не помещается ни в одну строку компактного журнала.
+# `state_parts`/`previous` читают предыдущий журнал целиком; компактный путь
+# читает его ограниченно (`_read_prior_journal`) и сливает только строки,
+# чей файл всё ещё на месте.
+
+def _compact_journal_row(rec):
+    """Одна компактная строка журнала. `None` — `report-row-unrepresentable`."""
+    rid = str(rec.get("id") or "").strip()
+    rel = str(rec.get("rel") or "").strip()
+    if not rid or not rel:
+        return None
+    if len(rid.encode("utf-8")) > JOURNAL_COMPACT_ROW_MAX_BYTES or \
+            len(rel.encode("utf-8")) > JOURNAL_COMPACT_ROW_MAX_BYTES:
+        return None
+    return f"| {rid} | {rel} | {rec.get('status') or '-'} |"
+
+
+def _bounded_prior_journal(mirror):
+    """Предыдущий журнал ограниченным чтением. → (rows_by_id, truncated).
+
+    Читает не более `JOURNAL_PRIOR_READ_LIMIT` байт в блоках `_CHUNK`;
+    нечитаемый журнал (OSError, каталог вместо файла) — пустой прогон,
+    не полный успешный отчёт. Хвост неполной строки на границе блока
+    переносится в следующий блок, а не теряется.
+    """
+    path = mirror.state_path
+    if not os.path.isfile(path):
+        return {}, False
+    rows = {}
+    leftover = ""
+    try:
+        with open(path, "rb") as stream:
+            remaining = JOURNAL_PRIOR_READ_LIMIT
+            while remaining > 0:
+                block = stream.read(min(_CHUNK, remaining))
+                if not block:
+                    break
+                remaining -= len(block)
+                text = leftover + block.decode("utf-8", errors="ignore")
+                if not text.endswith("\n"):
+                    leftover, text = text, ""
+                    if not text:
+                        continue
+                leftover = ""
+                for line in text.splitlines():
+                    if not line.startswith("|") or line.startswith("|---"):
+                        continue
+                    cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                    if len(cells) >= 9 and cells[0] != "#":
+                        key = cells[1] or f"path:{cells[7]}"
+                        if key:
+                            rows[key] = {"id": cells[1], "rel": cells[7],
+                                         "status": cells[8]}
+            truncated = remaining <= 0 and bool(stream.read(1))
+    except OSError:
+        return {}, False
+    return rows, truncated
+
+
+def _compact_journal_blocks(mirror, run, extra, tail):
+    """Генератор блоков компактного журнала. Потоково, без накопления строк.
+
+    Сливает предыдущий журнал (ограниченное чтение) с текущими строками:
+    текущая побеждает по `id`, повтор `G-20` не создаёт лишнюю строку.
+    Бюджет: `JOURNAL_COMPACT_MAX_ROWS` строк и `JOURNAL_COMPACT_MAX_BYTES` байт.
+    """
+    prior, _truncated = _bounded_prior_journal(mirror)
+    merged = {}
+    for key, rec in prior.items():
+        if rec.get("rel") and os.path.isfile(os.path.join(mirror.out, rec["rel"])):
+            merged[key] = dict(rec)
+    for rec in run.rows:
+        key = rec.get(JOURNAL_ROW_KEY) or rec.get("rel") or ""
+        if key:
+            merged[key] = dict(rec)
+    head = [f"<!-- {mirror.banner} -->", f"**Sync Date:** {_common.utc_today()}",
+            f"**{mirror.count_label}:** {len(merged)}"]
+    total = 0
+
+    def emit(block):
+        nonlocal total
+        total += len(block)
+        if total > JOURNAL_COMPACT_MAX_BYTES:
+            raise _DiskLimit()
+        return block
+
+    for line in chain(head, extra):
+        yield emit(f"{line}\n".encode("utf-8"))
+    yield emit(("| ID | Local Path | Status |\n"
+                "|---|---|---|\n").encode("utf-8"))
+    emitted = 0
+    for rec in merged.values():
+        row = _compact_journal_row(rec)
+        if row is None:
+            continue
+        emitted += 1
+        if emitted > JOURNAL_COMPACT_MAX_ROWS:
+            raise _DiskLimit()
+        yield emit(f"{row}\n".encode("utf-8"))
+    for line in tail:
+        yield emit(f"{line}\n".encode("utf-8"))
+
+
+def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False, compact=False):
     extra = []
     if attachments:
         extra.append(f"**Attachments:** {attachments}")
@@ -5733,11 +5869,35 @@ def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continu
                       f"**Network response:** {run.budget.response_error_status} · {_UNKNOWN_RESPONSE}"))
     elif next_seed:
         tail.append(f"**Next:** {next_seed}")
+    if compact:
+        blocks = _compact_journal_blocks(mirror, run, extra, tail)
+        run.write_artifact(mirror.state_name, blocks)
+        return
     head, table = mirror.state_parts()
     prefix = (f"{line}\n".encode("utf-8") for line in chain(head, extra))
     suffix = (f"{line}\n".encode("utf-8") for line in chain(tail, table))
     with closing(_skip_blocks(run.skipped_assets)) as skips:
         run.write_artifact(mirror.state_name, chain(prefix, skips, suffix))
+
+
+def _apply_fix(run, opt, area):
+    """Зафиксировать курсор и кэш до отчёта с Next.
+
+    Две замены и три отказа: кэш страниц и seeds заменяются целиком,
+    robots сохраняется из старого кэша; курсор сбрасывается при завершённом
+    цикле seed и иначе сдвигается на `attempted`. Отказы (OSError) не
+    прерывают прогон — журнал пишется после, с тем же next_seed.
+    """
+    merged = dict(run.old_cache.get("pages") or {})
+    merged.update(run.cache.get("pages") or {})
+    run.cache["pages"] = merged
+    run.cache["seeds"] = dict(run.seeds)
+    if "robots" in run.old_cache:
+        run.cache["robots"] = run.old_cache["robots"]
+    save_cache(run.cache, area=area)
+    save_seeds(run.seeds, area=area)
+    save_cursor(0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
+                                                   % max(1, len(opt["pages"]))), area=area)
 
 
 def _finish_unknown_response(run, rc):
@@ -6260,24 +6420,21 @@ def _run_impl(a) -> int:
         if PATH_LOST:
             print("\n" + loss_summary(PATH_LOST, "файлов зеркала"))
         if a.apply and not _VERIFY:
+            compact = bool(run.opt.get("journal_compact"))
+            # Apply фиксирует курсор и кэш до отчёта с Next: журнал пишется
+            # только после того, как курсор и кэш записаны.
+            _apply_fix(run, opt, area)
             try:
                 _write_journal(mirror, run, run.stop,
-                               run.next_seed if not run.seed_cycle_complete else "", run.files_total)
+                               run.next_seed if not run.seed_cycle_complete else "", run.files_total,
+                               compact=compact)
             except _DiskLimit as exc:
                 if not run.stop:
                     run.stop = exc.reason
                     print(f"\n⏹ Stop: {run.stop}")
                 print("web_export: прежний журнал сохранён: новая версия не помещается в бюджет")
-            merged = dict(run.old_cache.get("pages") or {})
-            merged.update(run.cache.get("pages") or {})
-            run.cache["pages"] = merged
-            run.cache["seeds"] = dict(seeds)
-            if "robots" in run.old_cache:
-                run.cache["robots"] = run.old_cache["robots"]
-            save_cache(run.cache, area=area)
-            save_seeds(seeds, area=area)
-            save_cursor(0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
-                                                           % max(1, len(opt["pages"]))), area=area)
+            except OSError:
+                print("web_export: журнал не записан")
         if a.prune and not _VERIFY:
             # A recovery run never reclassifies the just-restored entry for deletion.
             if area and area.prune_recovered:
