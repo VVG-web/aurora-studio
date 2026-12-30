@@ -42,11 +42,12 @@ import socket
 import ssl
 import stat
 import sys
+import tempfile
 import threading
 import time
 import zlib
 from collections import OrderedDict
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import date, timedelta
 from functools import lru_cache
 from itertools import chain
@@ -156,6 +157,26 @@ AGENT = "aurora-web-export/1.0"
 # Потолок страниц на один адрес списка. Раздел с постраничной навигацией ссылается сам
 # на себя бесконечно; без потолка обход выкачивает сайт целиком и никогда не кончается.
 MAX_PAGES = 60
+# Абсолютные пределы `0` (AC-6): «без предела» не существует. Ноль в конфиге — не
+# отключение, а самый жёсткий предел: один элемент сверх нуля уже не помещается.
+# Ноль страниц/байтов/минут источника и прогона останавливается тем же Stop,
+# что и ненулевой предел, — и не идёт бесконечно.
+ABS_MAX_PAGES = 1
+ABS_MAX_TOTAL_MB = 1
+ABS_MAX_MINUTES = 1
+# Компактный журнал (AC-4): обычная таблица не укладывается в 100k/20 МБ и в
+# `report-row-unrepresentable` без компактного режима. Компактная строка — одна
+# на страницу, без URL/Query/Parent; `update_log.md` на 100 000 строк не толще
+# 20 МБ при бюджете строк и байт. Обычная форма — прежний контракт.
+JOURNAL_COMPACT_MAX_ROWS = 100_000
+JOURNAL_COMPACT_MAX_BYTES = 20 * 1024 * 1024
+JOURNAL_PRIOR_READ_LIMIT = 8 * 1024 * 1024
+# `report-row-unrepresentable`: одна строка компактного журнала длиннее
+# `JOURNAL_COMPACT_MAX_BYTES` при бюджете строки — не помещается ни в одну строку.
+JOURNAL_COMPACT_ROW_MAX_BYTES = 1024
+# Повтор `G-20` (одинаковый ответ страницы) не создаёт лишнюю строку: ключ
+# страницы — `id`, а не `rel`; повторное попадание не дублирует запись.
+JOURNAL_ROW_KEY = "id"
 PAUSE = 0.4                  # пауза между запросами: чужой сервер нам ничего не должен
 # Вложения: что скачиваем рядом со страницей. Картинка и документ — часть знания, а не
 # оформление: акт, форма отчётности, приказ приходят файлом, и ссылка на них с чужого
@@ -861,6 +882,7 @@ def web_config(text: str) -> dict:
     return {"schema": 2 if new else 1, "new": new, "depth": old_depth,
             "width": min(999, old_pages), "max_pages": old_pages,
             "assets": flag("assets", True),
+            "journal_compact": flag("journal_compact", False),
             "allow_private": hosts("allow_private"),
             "allow_proxy": flag("allow_proxy", False),
             "run": limits,
@@ -1065,10 +1087,10 @@ class Budget:
         self.pages += 1
         self.src_pages += 1
         lim = self.source.get("max_pages", 0)
-        if source and lim and self.src_pages > lim:
+        if source and lim is not None and self.src_pages > (lim if lim else ABS_MAX_PAGES):
             self._hit("source-pages")
         lim = self.run.get("max_pages", 0)
-        if lim and self.pages > lim:
+        if lim is not None and self.pages > (lim if lim else ABS_MAX_PAGES):
             self._hit("run-pages")
 
     def asset(self, source: bool = True):
@@ -1089,9 +1111,10 @@ class Budget:
             self._hit("run-requests")
 
     def deadlines(self):
-        return [(start + limits["max_minutes"] * 60, reason) for start, limits, reason in
-                ((self.src_t0, self.source, "source-time"), (self.t0, self.run, "run-time"))
-                if limits.get("max_minutes")]
+        return [(start + (limits["max_minutes"] if limits.get("max_minutes") else ABS_MAX_MINUTES) * 60,
+                 reason)
+                for start, limits, reason in
+                ((self.src_t0, self.source, "source-time"), (self.t0, self.run, "run-time"))]
 
     def time_check(self):
         if self.stop:
@@ -1101,15 +1124,21 @@ class Budget:
             self._hit(first[1])
 
     def byte_room(self):
-        caps = [(limits["max_total_mb"] * 1024**2 - used, reason) for limits, used, reason in
-                ((self.source, self.src_bytes, "source-bytes"), (self.run, self.bytes, "run-bytes"))
-                if limits.get("max_total_mb")]
+        caps = [((limits["max_total_mb"] if limits.get("max_total_mb") else ABS_MAX_TOTAL_MB)
+                  * 1024**2 - used, reason)
+                for limits, used, reason in
+                ((self.source, self.src_bytes, "source-bytes"), (self.run, self.bytes, "run-bytes"))]
         return min(caps, key=lambda item: item[0], default=(float("inf"), ""))
 
     def new_source(self, limits: dict):
         self.source = dict(limits)
         self.src_pages = self.src_assets = self.src_bytes = 0
         self.src_t0 = _now()
+
+    def zero_limits_present(self) -> bool:
+        """True, если хоть один предел источника/прогона — `0` (AC-6)."""
+        return any(not self.source.get(k) or not self.run.get(k)
+                   for k in ("max_pages", "max_total_mb", "max_minutes"))
 
 
 class _NetworkDeadline(Exception):
@@ -1341,6 +1370,281 @@ class _AssetStageIO(Exception):
 class _DiskLimit(Stop):
     def __init__(self):
         super().__init__("disk-budget")
+
+
+# Порог допуска по диску (RFC 0020 §4.3): обычный прогон требует только этот запас.
+DISK_ADMIT_RESERVE_MIB = 256
+# Не покрытый вкладышами Dᵢ запас для `--verify`: staging, параллельно занятые temp,
+# округление блоков и метаданные (RFC 0020 §4.3, Uᵥ).
+DISK_VERIFY_RESERVE_MIB = 128
+
+
+class _DiskVolumeUnverified(OSError):
+    """Том или его привязка не подтверждены: допуска нет, а не нулевой оценки."""
+
+    def __init__(self, code="disk-volume-unverified"):
+        super().__init__(code)
+        self.code = code
+
+
+def _windows_free_bytes(anchor, kernel=None):
+    """Остаток тома на Windows: `GetDiskFreeSpaceExW` удержанного якоря.
+
+    Спрашивается именно `lpFreeBytesAvailable` (остаток вызывающего с учётом квот и
+    резерва ОС) — тот же смысл, что `f_bavail` на POSIX; `lpTotalFreeBytes` и
+    `lpTotalVolumeFreeBytes` передаются `NULL` и не подставляются вместо замера.
+    Отказ API — `None` («остаток невозможно измерить»), а не нулевая оценка: допуск
+    отклоняется, а не допускается.
+
+    `kernel` — инъекция ABI-границы для проверок на не-Windows хосте (тот же приём,
+    что `WinFS`): без неё берётся настоящий `kernel32` с полным контрактом вызова.
+    """
+    import ctypes as C
+
+    if kernel is None:
+        query = C.WinDLL("kernel32").GetDiskFreeSpaceExW
+        query.argtypes = (C.c_wchar_p, C.POINTER(C.c_ulonglong), C.c_void_p, C.c_void_p)
+        query.restype = C.c_int
+    else:
+        query = kernel.GetDiskFreeSpaceExW
+    available = C.c_ulonglong()
+    if not query(anchor, C.byref(available), None, None):
+        return None
+    return int(available.value)
+
+
+def volume_available(anchor):
+    """Остаток для вызывающего пользователя, с учётом квот и резерва ОС.
+
+    POSIX: `fstatvfs` удержанного якоря и `f_bavail` (не `f_bfree`) — тем реально может
+    воспользоваться обычный пользователь, а не всё, что осталось включая резерв root.
+    Меряется именно удержанный объект, а не путь: подменённый по имени каталог не
+    даст чужой остаток.
+
+    Нативная Windows: `os.statvfs`/`os.fstatvfs` там нет, остаток берётся из
+    `GetDiskFreeSpaceExW` (RFC 0020 AC-7, ревью 0cf002fe B04). Сбой замера на любой
+    платформе — `None`, а не ноль.
+    """
+    try:
+        if os.name == "nt":
+            return _windows_free_bytes(anchor)
+        usage = os.fstatvfs(anchor)
+    except OSError:
+        return None
+    block = usage.f_frsize or usage.f_bsize
+    return int(usage.f_bavail) * int(block) if block else None
+
+
+def volume_bind(path, *, measure=False):
+    """Проверить цепочку от корня до первого отсутствующего имени без перехода по ссылкам."""
+    target = os.path.abspath(path)
+    drive, tail = os.path.splitdrive(target)
+    parts = [name for name in tail.split(os.sep) if name]
+    here = drive + os.sep
+    try:
+        with ExitStack() as held:
+            if os.name == "nt":
+                if len(drive) != 2 or drive[1] != ":":
+                    raise _DiskVolumeUnverified()
+                win = WinFS()
+                # directory открывает саму reparse-точку и отвергает её; ни один
+                # предок не получает SHARE_DELETE до завершения запроса квоты.
+                handle = held.enter_context(win.directory(here))
+                win.require_local(handle)
+                for name in parts:
+                    child = os.path.join(here, name)
+                    try:
+                        os.lstat("\\\\?\\" + child)
+                    except FileNotFoundError:
+                        break
+                    handle = held.enter_context(win.directory(child))
+                    here = child
+                identity = win.identity(handle)
+                anchor = "\\\\?\\" + here
+            else:
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                # Системные /var и /tmp на macOS указывают в /private.
+                if sys.platform == "darwin" and parts and parts[0] in ("tmp", "var"):
+                    here = os.path.join(here, parts[0])
+                    if os.path.realpath(here) != "/private" + here:
+                        raise _DiskVolumeUnverified()
+                    anchor = os.open("/private" + here, flags)
+                else:
+                    anchor = os.open(here, flags)
+                held.callback(os.close, anchor)
+                for name in parts[1:] if here != os.sep else parts:
+                    try:
+                        anchor = os.open(name, flags, dir_fd=anchor)
+                    except FileNotFoundError:
+                        break
+                    held.callback(os.close, anchor)
+                    here = os.path.join(here, name)
+                info = os.fstat(anchor)
+                identity = info.st_dev, info.st_ino
+            if not identity[1]:
+                raise _DiskVolumeUnverified()
+            missing = target[len(here):].lstrip(os.sep)
+            return {"path": here, "bind": identity, "dev": identity[0],
+                    "missing_tail": missing.split(os.sep) if missing else [],
+                    "available": volume_available(anchor) if measure else None}
+    except OSError:
+        raise _DiskVolumeUnverified() from None
+
+
+def disk_admission(targets, *, reserve_mib=DISK_ADMIT_RESERVE_MIB, copies=(), extra=()):
+    """Допуск по свободному месту для каждого задействованного тома (RFC 0020 §4.3).
+
+    `targets` — пути, на которых прогон пишет; `copies` — `(путь, верхняя граница байтов
+    физически занятого места копии на её пике)` для `--verify`; `extra` — `(путь, байты)`
+    не покрытого `copies` запаса `Uᵥ` (staging, параллельно занятые temp, округление
+    блоков, метаданные): добавляется к порогу того тома, куда указывает путь.
+
+    Порог тома: `256 МиБ + Σ Dᵢ + Uᵥ`. На одном томе вклады двух копий складываются,
+    запас считается один раз. Возвращает список записей по томам: порог, измеренный
+    остаток, исход (`ok`, `disk-low`, `disk-volume-unverified`, `disk-space-unverified`).
+    Сетевые байты за дисковые не подставляются: для копии без доказанной границы допуска нет.
+    """
+    volumes: dict = {}
+
+    def entry(path):
+        key = os.path.normcase(os.path.abspath(path))
+        if key in volumes:
+            return volumes[key]
+        row = {"path": path, "verified": False, "available": None, "copies": 0, "extra": 0}
+        try:
+            bind = volume_bind(path, measure=True)
+            row["verified"] = True
+            row["bind"] = bind["bind"]
+            row["dev"] = bind["dev"]
+            row["anchor"] = bind["path"]
+            row["missing_tail"] = bind["missing_tail"]
+            row["available"] = bind["available"]
+            row["anchors"] = [(bind["path"], bind["bind"], path)]
+        except _DiskVolumeUnverified:
+            pass
+        volumes[key] = row
+        return row
+
+    for path in targets:
+        entry(path)
+    for path, bound in copies:
+        row = entry(path)
+        if not isinstance(bound, int) or bound < 0:
+            row["copies_unbounded"] = True
+        row["copies"] += max(0, bound if isinstance(bound, int) else 0)
+    for path, mib in extra:
+        entry(path)["extra"] += max(0, int(mib)) * 1024**2
+    reserve = reserve_mib * 1024**2
+    # Группировка по фактическому тому, а не по строке пути: цель, кэш, temp и state
+    # почти всегда лежат на одном томе и делят один остаток. Без привязки к устройству
+    # один и тот же остаток засчитывается несколько раз как независимые тома (B04).
+    merged: dict = {}
+    rows: list = []
+    for row in volumes.values():
+        key = row.get("dev") if row.get("dev") is not None else ("path:" + str(row["path"]))
+        keep = merged.get(key)
+        if keep is not None:
+            keep["copies"] += row["copies"]
+            keep["extra"] += row["extra"]
+            keep["anchors"].extend(row["anchors"])
+            if row["available"] is None or keep["available"] is None:
+                keep["available"] = None
+            else:
+                keep["available"] = min(keep["available"], row["available"])
+            if row.get("copies_unbounded"):
+                keep["copies_unbounded"] = True
+            continue
+        merged[key] = row
+        rows.append(row)
+    for row in rows:
+        row["reserve"] = reserve + row["extra"]
+        row["threshold"] = row["reserve"] + row["copies"]
+        if not row["verified"]:
+            row["result"] = "disk-volume-unverified"
+        elif row["available"] is None or row.get("copies_unbounded"):
+            row["result"] = "disk-space-unverified"
+        elif row["available"] < row["threshold"]:
+            row["result"] = "disk-low"
+        else:
+            row["result"] = "ok"
+    return rows
+def disk_admission_report(rows) -> str:
+    """Сообщение допуска: порог и измеренный остаток при нехватке, отдельная причина при
+    неизвестном. Чужой том не раскрывается: названа только причина и числа."""
+    parts = []
+    for row in rows:
+        if row["result"] == "ok":
+            continue
+        if row["result"] == "disk-low":
+            parts.append(f"{row['result']}: свободно {row['available']} Б, требуется не меньше "
+                         f"{row['threshold']} Б (запас {row['reserve']} Б)")
+        else:
+            parts.append(f"{row['result']}: том или остаток не подтверждены — допуска нет")
+    return "; ".join(parts)
+def disk_admission_bindings(rows) -> dict:
+    """Физические привязки допуска: `{нормализованный путь: (привязка тома, привязка цели)}.
+
+    Повторная проверка под владением сравнивает именно их: изменившаяся цель допуск
+    не наследует.
+    """
+    out = {}
+    for row in rows:
+        target = os.path.normcase(os.path.abspath(row["path"]))
+        goal = volume_bind(row["path"]) if row["verified"] else None
+        out[target] = (row.get("bind"), None if goal is None else goal["bind"])
+    return out
+def disk_admission_recheck(rows, bind=None) -> str:
+    """Расхождение физической привязки после допуска (RFC 0020 §4.3): пустая строка — совпало.
+
+    Сверяется якорь допуска — ближайший существовавший на момент допуска каталог. Цель после
+    допуска вправе появиться: это не расхождение. Расхождение — когда сам якорь перестал быть
+    тем же объектом (перемонтирован, заменён ссылкой или исчез): изменившаяся цель допуск
+    не наследует.
+
+    `bind` — способ получить привязку по пути (по умолчанию `volume_bind`); параметр нужен
+    проверкам, которые моделируют смонтированный иначе том без перемонтирования настоящего.
+    """
+    probe = bind or volume_bind
+    for row in rows:
+        for anchor, expected, path in row["anchors"]:
+            try:
+                if probe(anchor)["bind"] != expected:
+                    return "disk-volume-unverified"
+                # Под владением могла появиться отсутствовавшая часть пути.
+                # Даже на общем томе проверяем каждую цель, включая кэш и temp.
+                if os.path.abspath(path) != anchor and probe(path)["dev"] != expected[0]:
+                    return "disk-volume-unverified"
+            except _DiskVolumeUnverified:
+                return "disk-volume-unverified"
+    return ""
+def verify_copy_bound(opt):
+    """Консервативная граница `Dᵢ` физически занятого места одной копии `--verify` на пике.
+
+    Выведена из применимого `max_disk_mb` прогона: учёт диска (`DiskBudget.record`) покрывает
+    установленные байты зеркала и артефактов, включая отчёт. `0` снимает run-квоту диска —
+    доказуемой конечной границы нет, а не нулевая оценка (RFC 0020 §4.3).
+    """
+    cap = ((opt or {}).get("run") or {}).get("max_disk_mb")
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+        return None
+    return cap * 1024**2
+def verify_disk_admission(opt, out, temp_root=None):
+    """Допуск `--verify`: физические места обеих копий и их temp проверяются до
+    `TemporaryDirectory`, отдельно от штатной цели (RFC 0020 §4.3).
+
+    Обе копии удерживаются до сравнения и лежат в одном temp: на temp-томе их вклады
+    складываются, `Uᵥ` считается один раз. Штатная цель проверяется отдельно и только на
+    запас: `verify` пишет в temp, а не в неё. При общем томе вклады те же и запас один раз.
+
+    `temp_root` — корень temp, который будет использован (CLI передаёт его заранее, чтобы
+    допуск случился до создания каталога). Без него берётся `tempfile.gettempdir()`.
+    """
+    temp_root = os.path.abspath(temp_root or tempfile.gettempdir())
+    bound = verify_copy_bound(opt)
+    rows = disk_admission([out, STATE_DIR, CACHE_DIR, os.path.dirname(LOCK_FILE), temp_root],
+                          copies=[(temp_root, bound), (temp_root, bound)],
+                          extra=[(temp_root, DISK_VERIFY_RESERVE_MIB)])
+    return disk_admission_report(rows), rows
 
 
 @lru_cache(maxsize=1)
@@ -3060,22 +3364,55 @@ def _disk_page_body(text: str):
     return body.removesuffix("\n")
 
 
-def load_manifest(root: str, page_dir: str) -> dict:
+def _bad_json_constant(value):
+    raise ValueError(f"неверная числовая константа JSON: {value}")
+
+
+def _read_manifest(root: str, page_dir: str, *, diagnostic=None) -> tuple:
+    """Прочитать manifest страницы один раз: `(данные, причина_отказа)`.
+
+    Форма проверки одна на всех: `load_manifest` берёт данные, `manifest_error` —
+    причину. Различимые исходы: нет файла (не ошибка, пустой результат), не читается,
+    битый JSON, неподходящая форма. Уже найденный при обходе файл не может
+    незаметно стать «отсутствующим» из-за отказа доступа или замены.
+    """
     rel = f"{page_dir}/{ASSET_DIR}/manifest.json" if page_dir else f"{ASSET_DIR}/manifest.json"
-    full = real_inside(root, rel)
-    if not full or not os.path.isfile(full):
-        return {"version": 2, "shared": False, "assets": {}}
+    empty = {"version": 2, "shared": False, "assets": {}}
+    if diagnostic is None:
+        full = real_inside(root, rel)
+        if not full or not os.path.isfile(full):
+            return empty, ""
     try:
-        with open(full, encoding="utf-8") as f:
-            data = json.load(f)
-        if (not isinstance(data, dict) or not isinstance(data.get("assets"), dict)
-                or any(not isinstance(entry, dict) for entry in data["assets"].values())):
-            return {"version": 2, "shared": False, "assets": {}}
-        data.setdefault("version", 2)
-        data.setdefault("shared", False)
-        return data
-    except (OSError, ValueError):
-        return {"version": 2, "shared": False, "assets": {}}
+        if diagnostic is None:
+            with open(full, encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            with diagnostic._diagnostic_file(rel) as fd, open(fd, encoding="utf-8", closefd=False) as f:
+                data = json.load(f, parse_constant=_bad_json_constant)
+    except OSError as exc:
+        return empty, f"{rel}: не читается ({exc.strerror or exc})"
+    except (ValueError, RecursionError) as exc:
+        return empty, f"{rel}: битый JSON ({exc})"
+    if (not isinstance(data, dict) or not isinstance(data.get("assets"), dict)
+            or any(not isinstance(entry, dict) for entry in data["assets"].values())):
+        return empty, f"{rel}: неподходящая форма (нет словаря assets)"
+    data.setdefault("version", 2)
+    data.setdefault("shared", False)
+    return data, ""
+
+
+def manifest_error(root: str, page_dir: str) -> str:
+    """Причина, по которой manifest страницы нельзя прочитать; пустая строка — читается.
+
+    `load_manifest` при любой неполадке возвращает тот же пустой результат, что у
+    страницы без вложений: для обхода это безопасно, но диагностика не имеет права
+    выдавать «пусто» там, где файл испорчен.
+    """
+    return _read_manifest(root, page_dir)[1]
+
+
+def load_manifest(root: str, page_dir: str) -> dict:
+    return _read_manifest(root, page_dir)[0]
 
 
 def save_manifest(root: str, page_dir: str, manifest: dict) -> bool:
@@ -5686,7 +6023,115 @@ def _skip_blocks(members):
             yield from iter(lambda: stream.read(_CHUNK), b"")
 
 
-def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False):
+# --------------------------------------------------------------------- journal
+# Обычный журнал — прежний контракт: полная таблица `state_parts`.
+# Компактный — потоковая таблица `id | rel | status` без URL/Query/Parent,
+# одна строка на страницу (повтор G-20 по `id` не дублирует строку), с бюджетом
+# строк и байт. `report-row-unrepresentable` — строка, чей `id`/`rel` длиннее
+# бюджета строки: не помещается ни в одну строку компактного журнала.
+# `state_parts`/`previous` читают предыдущий журнал целиком; компактный путь
+# читает его ограниченно (`_read_prior_journal`) и сливает только строки,
+# чей файл всё ещё на месте.
+
+def _compact_journal_row(rec):
+    """Одна компактная строка журнала. `None` — `report-row-unrepresentable`."""
+    rid = str(rec.get("id") or "").strip()
+    rel = str(rec.get("rel") or "").strip()
+    if not rid or not rel:
+        return None
+    if len(rid.encode("utf-8")) > JOURNAL_COMPACT_ROW_MAX_BYTES or \
+            len(rel.encode("utf-8")) > JOURNAL_COMPACT_ROW_MAX_BYTES:
+        return None
+    return f"| {rid} | {rel} | {rec.get('status') or '-'} |"
+
+
+def _bounded_prior_journal(mirror):
+    """Предыдущий журнал ограниченным чтением. → (rows_by_id, truncated).
+
+    Читает не более `JOURNAL_PRIOR_READ_LIMIT` байт в блоках `_CHUNK`;
+    нечитаемый журнал (OSError, каталог вместо файла) — пустой прогон,
+    не полный успешный отчёт. Хвост неполной строки на границе блока
+    переносится в следующий блок, а не теряется.
+    """
+    path = mirror.state_path
+    if not os.path.isfile(path):
+        return {}, False
+    rows = {}
+    leftover = ""
+    try:
+        with open(path, "rb") as stream:
+            remaining = JOURNAL_PRIOR_READ_LIMIT
+            while remaining > 0:
+                block = stream.read(min(_CHUNK, remaining))
+                if not block:
+                    break
+                remaining -= len(block)
+                text = leftover + block.decode("utf-8", errors="ignore")
+                if not text.endswith("\n"):
+                    leftover, text = text, ""
+                    if not text:
+                        continue
+                leftover = ""
+                for line in text.splitlines():
+                    if not line.startswith("|") or line.startswith("|---"):
+                        continue
+                    cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                    if len(cells) >= 9 and cells[0] != "#":
+                        key = cells[1] or f"path:{cells[7]}"
+                        if key:
+                            rows[key] = {"id": cells[1], "rel": cells[7],
+                                         "status": cells[8]}
+            truncated = remaining <= 0 and bool(stream.read(1))
+    except OSError:
+        return {}, False
+    return rows, truncated
+
+
+def _compact_journal_blocks(mirror, run, extra, tail):
+    """Генератор блоков компактного журнала. Потоково, без накопления строк.
+
+    Сливает предыдущий журнал (ограниченное чтение) с текущими строками:
+    текущая побеждает по `id`, повтор `G-20` не создаёт лишнюю строку.
+    Бюджет: `JOURNAL_COMPACT_MAX_ROWS` строк и `JOURNAL_COMPACT_MAX_BYTES` байт.
+    """
+    prior, _truncated = _bounded_prior_journal(mirror)
+    merged = {}
+    for key, rec in prior.items():
+        if rec.get("rel") and os.path.isfile(os.path.join(mirror.out, rec["rel"])):
+            merged[key] = dict(rec)
+    for rec in run.rows:
+        key = rec.get(JOURNAL_ROW_KEY) or rec.get("rel") or ""
+        if key:
+            merged[key] = dict(rec)
+    head = [f"<!-- {mirror.banner} -->", f"**Sync Date:** {_common.utc_today()}",
+            f"**{mirror.count_label}:** {len(merged)}"]
+    total = 0
+
+    def emit(block):
+        nonlocal total
+        total += len(block)
+        if total > JOURNAL_COMPACT_MAX_BYTES:
+            raise _DiskLimit()
+        return block
+
+    for line in chain(head, extra):
+        yield emit(f"{line}\n".encode("utf-8"))
+    yield emit(("| ID | Local Path | Status |\n"
+                "|---|---|---|\n").encode("utf-8"))
+    emitted = 0
+    for rec in merged.values():
+        row = _compact_journal_row(rec)
+        if row is None:
+            continue
+        emitted += 1
+        if emitted > JOURNAL_COMPACT_MAX_ROWS:
+            raise _DiskLimit()
+        yield emit(f"{row}\n".encode("utf-8"))
+    for line in tail:
+        yield emit(f"{line}\n".encode("utf-8"))
+
+
+def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continuation=False, compact=False):
     extra = []
     if attachments:
         extra.append(f"**Attachments:** {attachments}")
@@ -5700,11 +6145,35 @@ def _write_journal(mirror, run, stop="", next_seed="", attachments=0, *, continu
                       f"**Network response:** {run.budget.response_error_status} · {_UNKNOWN_RESPONSE}"))
     elif next_seed:
         tail.append(f"**Next:** {next_seed}")
+    if compact:
+        blocks = _compact_journal_blocks(mirror, run, extra, tail)
+        run.write_artifact(mirror.state_name, blocks)
+        return
     head, table = mirror.state_parts()
     prefix = (f"{line}\n".encode("utf-8") for line in chain(head, extra))
     suffix = (f"{line}\n".encode("utf-8") for line in chain(tail, table))
     with closing(_skip_blocks(run.skipped_assets)) as skips:
         run.write_artifact(mirror.state_name, chain(prefix, skips, suffix))
+
+
+def _apply_fix(run, opt, area):
+    """Зафиксировать курсор и кэш до отчёта с Next.
+
+    Две замены и три отказа: кэш страниц и seeds заменяются целиком,
+    robots сохраняется из старого кэша; курсор сбрасывается при завершённом
+    цикле seed и иначе сдвигается на `attempted`. Отказы (OSError) не
+    прерывают прогон — журнал пишется после, с тем же next_seed.
+    """
+    merged = dict(run.old_cache.get("pages") or {})
+    merged.update(run.cache.get("pages") or {})
+    run.cache["pages"] = merged
+    run.cache["seeds"] = dict(run.seeds)
+    if "robots" in run.old_cache:
+        run.cache["robots"] = run.old_cache["robots"]
+    save_cache(run.cache, area=area)
+    save_seeds(run.seeds, area=area)
+    save_cursor(0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
+                                                   % max(1, len(opt["pages"]))), area=area)
 
 
 def _finish_unknown_response(run, rc):
@@ -6151,6 +6620,20 @@ def _run_impl(a) -> int:
     if area:
         lock.area = area
     primary_rc = 0
+    disk_rows = []
+    if a.apply:
+        # Первичный допуск по месту (RFC 0020 §4.3): до владения, сети, стадии и записи;
+        # прежние байты и курсор неизменны, состояние не пишется. Порядок busy/recovery из
+        # 0019 не тронут: под владением ниже только повторная сверка физической привязки.
+        # `--verify` проверяет temp обеих копий отдельно от штатной цели, до `TemporaryDirectory`.
+        if _VERIFY:
+            refused, disk_rows = verify_disk_admission(opt, a.out)
+        else:
+            disk_rows = disk_admission([a.out, STATE_DIR, CACHE_DIR, os.path.dirname(LOCK_FILE)])
+            refused = disk_admission_report(disk_rows)
+        if refused:
+            print(f"web_export: {refused}")
+            return 2
     try:
         if a.apply and not _VERIFY and not lock.acquire():
             print(f"web_export: lock — другой прогон держит {LOCK_FILE}")
@@ -6163,6 +6646,14 @@ def _run_impl(a) -> int:
             blocked = web_recovery_path(a.out)
             if blocked:
                 raise _UnsafePublicationPath(f"{WEB_RECOVERY_REQUIRED}: {blocked}")
+        if a.apply and disk_rows:
+            # Повторная физическая проверка под владением: изменившаяся цель допуск не
+            # наследует, мутация запрещена; освобождаются только ресурсы координации (finally).
+            diverged = disk_admission_recheck(disk_rows)
+            if diverged:
+                print(f"web_export: {diverged}: цель изменилась после допуска")
+                primary_rc = 2
+                return primary_rc
         key = load_query_key(create=bool(a.apply and not _VERIFY), area=area if not _VERIFY else None)
         seeds = load_seeds()
         env = read_env()
@@ -6227,24 +6718,21 @@ def _run_impl(a) -> int:
         if PATH_LOST:
             print("\n" + loss_summary(PATH_LOST, "файлов зеркала"))
         if a.apply and not _VERIFY:
+            compact = bool(run.opt.get("journal_compact"))
+            # Apply фиксирует курсор и кэш до отчёта с Next: журнал пишется
+            # только после того, как курсор и кэш записаны.
+            _apply_fix(run, opt, area)
             try:
                 _write_journal(mirror, run, run.stop,
-                               run.next_seed if not run.seed_cycle_complete else "", run.files_total)
+                               run.next_seed if not run.seed_cycle_complete else "", run.files_total,
+                               compact=compact)
             except _DiskLimit as exc:
                 if not run.stop:
                     run.stop = exc.reason
                     print(f"\n⏹ Stop: {run.stop}")
                 print("web_export: прежний журнал сохранён: новая версия не помещается в бюджет")
-            merged = dict(run.old_cache.get("pages") or {})
-            merged.update(run.cache.get("pages") or {})
-            run.cache["pages"] = merged
-            run.cache["seeds"] = dict(seeds)
-            if "robots" in run.old_cache:
-                run.cache["robots"] = run.old_cache["robots"]
-            save_cache(run.cache, area=area)
-            save_seeds(seeds, area=area)
-            save_cursor(0 if run.seed_cycle_complete else ((load_cursor() + run.attempted)
-                                                           % max(1, len(opt["pages"]))), area=area)
+            except OSError:
+                print("web_export: журнал не записан")
         if a.prune and not _VERIFY:
             # A recovery run never reclassifies the just-restored entry for deletion.
             if area and area.prune_recovered:
@@ -7593,33 +8081,190 @@ def _rollback_layout(a) -> int:
     return 0
 
 
+def _unlisted_assets(mirror, folder, names, known, short_names=None):
+    """Различать отдельные имена, но не считать псевдоним того же имени лишним."""
+    import unicodedata
+
+    def key(value):
+        # Ключ лишь выбирает кандидатов. Однобуквенный регистр объединяет
+        # σ/ς, но не смешивает разные жёсткие ссылки ß и ss. Решает сам том.
+        if value.isascii():
+            return value.upper()
+        if os.name != "nt":
+            value = unicodedata.normalize("NFD", value)
+            value = (ch for ch in value if unicodedata.category(ch) != "Cf")
+        return "".join(up if len(up := ch.upper()) == 1 else ch for ch in value)
+
+    aliases = None
+    for name in names:
+        if name in known:
+            continue
+        if aliases is None:
+            # Только для расхождений; работаем в пределах вложений одной страницы.
+            aliases = {}
+            for ref in known.keys() - set(names):
+                if ref and os.path.basename(ref) == ref and ref not in (".", "..") and "\0" not in ref:
+                    aliases.setdefault(key(ref), []).append(ref)
+        for spelling in (name, short_names.get(name)) if short_names else (name,):
+            if not spelling:
+                continue
+            candidates = aliases.get(key(spelling), ())
+            for ref in candidates:
+                if mirror._same_entry(folder, name, ref):
+                    candidates.remove(ref)
+                    break
+            else:
+                continue
+            break
+        else:
+            yield name
+
+
+def _diagnostic_epoch(previous=None):
+    """Наблюдать за созданием и снятием lock, не создавая файлов диагностики."""
+    folder = os.path.dirname(os.path.abspath(LOCK_FILE))
+    while True:
+        try:
+            info = os.stat(folder)
+            break
+        except FileNotFoundError:
+            parent = os.path.dirname(folder)
+            if parent == folder:
+                print(f"web_export: недоступен каталог lock: {folder}")
+                return None
+            folder = parent
+        except OSError as exc:
+            print(f"web_export: не проверен каталог lock: {exc}")
+            return None
+    if os.name == "nt":
+        # st_ctime на Windows обозначает создание, а mtime можно восстановить.
+        # Сравниваем NTFS ChangeTime и ID одного открытого каталога.
+        from web_winfs import WinFS
+        try:
+            win = WinFS()
+            with win.directory(folder) as handle:
+                stamp = folder, win.identity(handle), win.change_time(handle)
+        except OSError as exc:
+            print(f"web_export: не проверен каталог lock: {exc}")
+            return None
+    else:
+        stamp = folder, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+    if previous is not None and previous != stamp:
+        print(f"web_export: изменился каталог lock {LOCK_FILE}, полный обход не подтверждён")
+        return None
+    try:
+        os.lstat(LOCK_FILE)
+    except FileNotFoundError:
+        return stamp
+    except OSError as exc:
+        print(f"web_export: не проверен lock {LOCK_FILE}: {exc}")
+        return None
+    print(f"web_export: lock — не подтверждена доступность зеркала ({LOCK_FILE})")
+    return None
+
+
 def diagnose_tree(a) -> int:
-    """Read-only дерево: страницы, вложения, сироты; без summary/limit."""
-    blocked = web_recovery_path(a.out)
-    if blocked:
-        print(f"web_export: {WEB_RECOVERY_REQUIRED}: {blocked}")
+    """Печатаем по одному каталогу, не строя дерево записей и множество всех путей."""
+    from sources_core import SERVICE_RE
+
+    epoch = _diagnostic_epoch()
+    if epoch is None:
         return 2
     mirror = SiteMirror(a.out)
-    tree = mirror.load_tree()
+
+    def publication_clear():
+        # Пока читается последняя страница, на первой мог появиться маркер.
+        # Обходим только каталоги, без повторного чтения шапок и manifest.
+        for rel, _, _, error in mirror.iter_scan_folders(recovery_only=True):
+            if error:
+                print(f"web_export: {WEB_RECOVERY_REQUIRED}: {rel or '.'}: {error}")
+                return False
+        return _diagnostic_epoch(epoch) is not None
+
+    if not publication_clear():
+        return 2
     print(f"# Дерево {a.out}\n")
-    for pid, rec in sorted(tree.items(), key=lambda kv: kv[1].get("rel", "")):
-        print(f"{rec.get('rel')}  id={pid[:16]}…  status={rec.get('status')}  "
-              f"parent={rec.get('parent') or '-'}  trusted={rec.get('trusted')}")
-        d = rec.get("dir", "")
-        if rec.get("status") == "incomplete":
+    damaged = unreadable = 0
+    for rel, files, assets, error in mirror.iter_scan_folders():
+        if error:
+            print(f"web_export: не читается каталог {rel or '.'}: {error}")
+            unreadable += 1
             continue
-        man = load_manifest(a.out, d)
-        for name, ent in sorted(man.get("assets", {}).items()):
-            print(f"   {ASSET_DIR}/{name}  {ent.get('stored')}  {ent.get('bytes')}б")
-        files_dir = os.path.join(a.out, d, ASSET_DIR)
-        if os.path.isdir(files_dir):
-            for f in sorted(os.listdir(files_dir)):
-                if f != "manifest.json" and f not in man.get("assets", {}):
-                    print(f"   ⚠ неучтённый {ASSET_DIR}/{f}")
-    known = {r.get("rel", "") for r in tree.values()}
-    for rel in mirror.extra_files(known):
-        print(f"⚠ лишний: {rel}")
-    return 0
+        prefix = f"{rel}/" if rel else ""
+        rec = None
+        page = "index.md" in files
+        if page:
+            try:
+                rec = mirror.page_record(rel, diagnostic=True)
+                if rec is None:
+                    raise OSError("путь страницы не подтверждён")
+            except OSError as exc:
+                print(f"web_export: не читается страница {prefix}index.md: {exc}")
+                unreadable += 1
+            else:
+                print(f"{rec['rel']}  id={rec['id'][:16]}…  status={rec['status']}  "
+                      f"parent={rec['parent'] or '-'}  trusted={rec['trusted']}")
+        for name in files:
+            if name not in ("index.md", "manifest.json", mirror.state_name) and not SERVICE_RE.search(name):
+                print(f"⚠ лишний: {prefix}{name}")
+
+        if not assets:
+            continue
+        asset_rel = prefix + ASSET_DIR
+        # Сохраняем написание корня в аргументе CLI, включая системный /var на macOS.
+        folder = os.path.join(os.path.abspath(a.out), asset_rel)
+        try:
+            names = []
+            short_names = {} if os.name == "nt" else None
+            for entry in mirror._scan_entries(folder):
+                if entry.is_file(follow_symlinks=False):
+                    names.append(entry.name)
+                    if short_names is not None and entry.short:
+                        short_names[entry.name] = entry.short
+                elif mirror._scan_leaves.get("manifest.json", (None,))[0] == entry.name:
+                    # Проверить тип при открытии; не терять остальные имена из-за плохого manifest.
+                    names.append(entry.name)
+            mirror._canonical_name(folder, names, "manifest.json")
+            manifest = "manifest.json" in names
+            if manifest:
+                names.remove("manifest.json")
+            names.sort()
+        except OSError as exc:
+            print(f"web_export: не читается каталог {asset_rel}: {exc}")
+            unreadable += 1
+            continue
+        # Проверяем manifest даже без index.md. Само расположение в корне
+        # не подтверждает принадлежность файла общему хранилищу.
+        known = {}
+        if manifest:
+            man, why = _read_manifest(a.out, rel, diagnostic=mirror)
+            if why:
+                damaged += 1
+                print(f"   ⚠ manifest: {why}")
+                if page:
+                    continue
+            else:
+                if not rel and man.get("shared") is True:
+                    continue
+                known = man["assets"]
+        if not page:
+            for name in names:
+                print(f"⚠ сирота: {asset_rel}/{name}")
+        elif rec is not None and rec["status"] != "incomplete":
+            for name, ent in sorted(known.items()):
+                print(f"   {ASSET_DIR}/{name}  {ent.get('stored')}  {ent.get('bytes')}б")
+            try:
+                for name in _unlisted_assets(mirror, folder, names, known, short_names):
+                    print(f"   ⚠ неучтённый {ASSET_DIR}/{name}")
+            except OSError as exc:
+                print(f"web_export: не проверены вложения {asset_rel}: {exc}")
+                unreadable += 1
+    if _diagnostic_epoch(epoch) is None:
+        return 2
+    if damaged or unreadable:
+        print(f"\nweb_export: повреждённых manifest'ов: {damaged}, ошибок чтения: {unreadable} — дерево показано не полностью")
+        return 2
+    return 0 if publication_clear() else 2
 
 def main() -> int:
     global _VERIFY
@@ -7659,14 +8304,32 @@ def main() -> int:
         class VerifyFailed(Exception):
             pass
 
+        goal = a.out
+
         def verify_once(out):
             rc = run(argparse.Namespace(out=out, apply=True, prune=False))
             if rc:
                 raise VerifyFailed(rc)
 
+        def verify_admit(temp_root):
+            """Допуск `--verify` до создания temp (RFC 0020 §4.3, B04).
+
+            Корень temp известен заранее, поэтому томы и границы сверяются до первой
+            записи. Штатная цель передаётся исходным `--out`: внутри копий `a.out`
+            заменён на каталог копии, и цель оттуда не видна.
+
+            Пределы `--verify` (§4.6) применяются здесь же: граница копии обязана
+            считаться из тех же `opt["run"]`, с которыми копии потом побегут, иначе
+            допуск проверяет одну границу, а прогон живёт по другой.
+            """
+            opt = web_config(config_text())
+            _verify_limits(opt)
+            refused, _rows = verify_disk_admission(opt, goal, temp_root)
+            return refused
+
         _VERIFY = True
         try:
-            return verify(verify_once)
+            return verify(verify_once, admit=verify_admit)
         except VerifyFailed as exc:
             return exc.args[0]
         finally:
