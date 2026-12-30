@@ -1166,7 +1166,7 @@ class SiteMirror(Mirror):
     def _diagnostic_directory(self, folder):
         """Проверяем каждый компонент при входе, не только при перечислении родителя."""
         root = os.path.abspath(self.out)
-        rel = os.path.relpath(folder, root)
+        rel = os.path.relpath(folder, os.path.abspath(self.out))
         parts = [] if rel == "." else rel.split(os.sep)
         if parts and parts[0] == "..":
             raise OSError(f"каталог вне зеркала: {folder}")
