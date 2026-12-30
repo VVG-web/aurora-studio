@@ -13,7 +13,8 @@ import json
 import os
 import sys
 
-from harness import KIT, SCRIPTS, kit_with_mcp, make_project, set_home, test  # noqa: F401
+from harness import (KIT, SCRIPTS, kit_with_mcp, make_project, run_node, set_home,
+                     test)  # noqa: F401
 
 COCKPIT = KIT / "cockpit"
 
@@ -511,3 +512,456 @@ def test_a_second_panel_keeps_the_running_marks_of_a_live_one(tmp: Path):
     finally:
         live.kill()
         ck.RUNNING = saved
+
+
+# ─── 0021 v18: ручной поиск локальных признаков клиентов (фронтенд Установки) ───
+#
+# Карточка 0021 v18, AC `V18-UI` и `V18-SESSION-GATE`. Проверка идёт по настоящему исходнику:
+# из `cockpit/ui/panel.js` вырезаются `el`, `api`, `apiStatus` и `showAuthGate`, из
+# `cockpit/modules/install/view.js` — константы и `inventoryCard`. Подменяется только то, чего
+# в node нет: DOM, `fetch`, хранилище сессии и тосты. Ответы задаёт проверка, поэтому схема
+# здесь — контракт RFC, а не слепок с готового API.
+
+_INVENTORY_JS_HARNESS = r"""
+const out = [];
+const ok = (name, cond, extra) => out.push([name, !!cond, extra === undefined ? null : extra]);
+const eqt = (name, got, want) => out.push([name, got === want, {got, want}]);
+let TOKEN = "tok-live";
+const SESSION_KEY = "aurora-session";
+const store = new Map([[SESSION_KEY, "tok-live"]]);
+const sessionStorage = {getItem: k => store.has(k) ? store.get(k) : null,
+  setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k)};
+const S = {lang: "ru"};
+const toasts = [], remembered = [];
+const toast = (m, k) => toasts.push([m, k]);
+const rememberError = (e, o) => remembered.push([e, o]);
+const esc = s => String(s === undefined || s === null ? "" : s);
+const tick = s => esc(s);
+let reloads = 0;
+const location = {reload: () => { reloads++; }};
+const askNet = async () => null;
+function mkNode(tag){
+  const n = {tag, kids: [], attrs: {}, cls: "", listeners: {}, nodeType: 1, onclick: null};
+  n.setAttribute = (k, v) => { n.attrs[k] = String(v); };
+  n.getAttribute = k => (k in n.attrs ? n.attrs[k] : null);
+  n.addEventListener = (ev, fn) => { n.listeners[ev] = fn; };
+  n.append = (...xs) => { for (const x of xs){ if (x === null || x === undefined) continue;
+    if (x.nodeType === 3) n.attrs["#text"] = (n.attrs["#text"] || "") + x.text;
+    else n.kids.push(x); } };
+  n.remove = () => {};
+  Object.defineProperty(n, "className", {get: () => n.cls, set: v => { n.cls = v; }});
+  Object.defineProperty(n, "innerHTML", {set: v => { if (v === ""){ n.kids = []; delete n.attrs["#text"]; } }});
+  Object.defineProperty(n, "hidden", {get: () => n.attrs.hidden !== undefined,
+    set: v => { if (v) n.attrs.hidden = ""; else delete n.attrs.hidden; }});
+  Object.defineProperty(n, "disabled", {get: () => n.attrs.disabled !== undefined,
+    set: v => { if (v) n.attrs.disabled = ""; else delete n.attrs.disabled; }});
+  Object.defineProperty(n, "textContent", {get: () => {
+    let s = n.attrs["#text"] || "";
+    for (const k of n.kids) s += k.textContent;
+    return s; }, set: v => { n.kids = []; n.attrs["#text"] = String(v); }});
+  return n;
+}
+const document = {createElement: t => mkNode(t),
+  createTextNode: t => ({nodeType: 3, text: String(t)}), body: mkNode("body")};
+function $(sel, root){
+  root = root || document.body;
+  if (typeof sel !== "string") return null;
+  if (sel.charAt(0) === "#"){
+    const want = sel.slice(1);
+    let found = null;
+    const walk = n => { for (const k of n.kids){ if (found) return;
+      if (k.attrs.id === want){ found = k; return; } walk(k); } };
+    walk(root);
+    return found;
+  }
+  return root.tag === sel ? root : null;
+}
+const reqs = [];
+function fetch(url, opts){
+  const rec = {url, opts, settled: false, aborted: false};
+  if (opts && opts.signal) opts.signal.addEventListener("abort", () => { rec.aborted = true; });
+  rec.promise = new Promise((res, rej) => { rec._res = res; rec._rej = rej; });
+  reqs.push(rec);
+  return rec.promise;
+}
+const answer = (rec, status, body, bad) => { if (rec.settled) throw new Error("запрос уже отвечен");
+  rec.settled = true;
+  rec._res({status, json: async () => { if (bad) throw new Error("not json"); return body; }}); };
+const failNet = (rec, msg) => { if (rec.settled) throw new Error("запрос уже отвечен");
+  rec.settled = true; rec._rej(new Error(msg)); };
+const abortFail = rec => { if (rec.settled) throw new Error("запрос уже отвечен");
+  rec.settled = true; const e = new Error("aborted"); e.name = "AbortError"; rec._rej(e); };
+const flush = () => new Promise(r => setImmediate(r));
+const texts = n => { const a = []; const walk = x => { if (x.attrs["#text"]) a.push(x.attrs["#text"]);
+  for (const k of x.kids) walk(k); }; walk(n); return a.join(" | "); };
+const findByClass = (n, cls) => { const want = String(cls).split(" "); const a = [];
+  const walk = x => { const have = String(x.cls || "").split(" ");
+    if (want.every(w => have.includes(w))) a.push(x);
+    for (const k of x.kids) walk(k); }; walk(n); return a; };
+
+@EL@
+@API@
+@GATE@
+@CARD@
+const catalog = CATALOG_JSON;
+const t = k => { if (!(k in catalog)) throw new Error("нет ключа " + k); return catalog[k]; };
+let gateCalls = 0;
+const ctx = {t, el, apiStatus, showAuthGate: () => { gateCalls++; showAuthGate(); }};
+const INVC = ["chatgpt-desktop", "codex", "pi", "opencode", "oh-my-pi", "deepseek-harness"];
+const bodyOf = states => ({schema: 1, clients: INVC.map((id, i) =>
+  ({id, state: Array.isArray(states) ? states[i] : states}))});
+const fresh = () => { reqs.length = 0; toasts.length = 0; remembered.length = 0;
+  document.body.kids = []; gateCalls = 0;
+  TOKEN = "tok-live"; sessionStorage.setItem(SESSION_KEY, "tok-live");
+  return inventoryCard(ctx); };
+const ctl = c => findByClass(c, "btn sm")[0];
+const rowsBox = c => findByClass(c, "inv-rows")[0];
+const errBox = c => findByClass(c, "warnbox")[0];
+const spin = c => findByClass(c, "spin")[0];
+const click = c => ctl(c).onclick();
+const stateOf = (c, id) => {
+  const r = rowsBox(c).kids.find(n => texts(n).includes(catalog["install.inv." + id]));
+  if (!r) return null;
+  const chip = findByClass(r, "chip")[0];
+  return chip ? texts(chip) : null;
+};
+const noRows = (c, m) => ok(m, rowsBox(c).hidden && rowsBox(c).kids.length === 0);
+const isError = (c, m) => ok(m, !errBox(c).hidden && errBox(c).textContent === catalog["install.inv_error"]);
+const isLoading = (c, m) => ok(m, !spin(c).hidden && rowsBox(c).hidden && errBox(c).hidden);
+const gateShown = () => !!$("#authGate");
+const sessionKept = m => ok(m, TOKEN === "tok-live" && sessionStorage.getItem(SESSION_KEY) === "tok-live");
+
+// 1. До нажатия карточка молчит: ни запроса, ни строк, ни ошибки.
+{
+  const c = fresh();
+  ok("idle: ни одного запроса", reqs.length === 0, reqs.length);
+  noRows(c, "idle: строк нет");
+  ok("idle: ошибки нет", errBox(c).hidden);
+  ok("idle: спиннера нет", spin(c).hidden);
+  ok("idle: заголовок и подсказка на месте", texts(c).includes(catalog["install.inv_title"])
+     && texts(c).includes(catalog["install.inv_hint"]));
+}
+
+// 2. Клик: ровно один запрос тем же сессионным заголовком, ответ → шесть строк по порядку.
+{
+  const c = fresh();
+  click(c);
+  ok("клик: ровно один запрос", reqs.length === 1, reqs.length);
+  eqt("клик: адрес", reqs[0].url, "/api/harness-inventory/v1");
+  ok("клик: запрос отменяемый", !!reqs[0].opts.signal);
+  eqt("клик: заголовок сессии", reqs[0].opts.headers["X-Aurora-Token"], "tok-live");
+  isLoading(c, "клик: состояние loading");
+  answer(reqs[0], 200, bodyOf(["found", "not_found", "unknown", "found", "not_found", "unknown"]));
+  await flush();
+  ok("результат: строки показаны", !rowsBox(c).hidden);
+  ok("результат: loading снят", spin(c).hidden && errBox(c).hidden);
+  eqt("результат: шесть строк", rowsBox(c).kids.length, 6);
+  eqt("результат: первый клиент — ChatGPT Desktop",
+      texts(rowsBox(c).kids[0]).indexOf(catalog["install.inv.chatgpt-desktop"]) >= 0, true);
+  eqt("результат: последний клиент — DeepSeek Harness",
+      texts(rowsBox(c).kids[5]).indexOf(catalog["install.inv.deepseek-harness"]) >= 0, true);
+  eqt("результат: found подписан", stateOf(c, "chatgpt-desktop"), catalog["install.inv_found"]);
+  eqt("результат: not_found подписан", stateOf(c, "codex"), catalog["install.inv_not_found"]);
+  eqt("результат: unknown подписан", stateOf(c, "pi"), catalog["install.inv_unknown"]);
+  ok("результат: авто-повтора нет", reqs.length === 1, reqs.length);
+  ok("результат: ни тоста, ни записи ошибки", toasts.length === 0 && remembered.length === 0);
+  sessionKept("результат: сессия не тронута");
+  ok("результат: gate не открыт", !gateShown());
+}
+
+// 3. Локаль EN идёт тем же путём, что у штатного транспорта.
+{
+  S.lang = "en";
+  const c = fresh();
+  click(c);
+  eqt("en: язык в адресе", reqs[0].url, "/api/harness-inventory/v1?lang=en");
+  abortFail(reqs[0]);
+  S.lang = "ru";
+}
+
+// 4. Шесть unknown — валидный результат, а не ошибка.
+{
+  const c = fresh();
+  click(c);
+  answer(reqs[0], 200, bodyOf("unknown"));
+  await flush();
+  ok("unknown: это результат", !rowsBox(c).hidden && errBox(c).hidden);
+  eqt("unknown: шесть строк", rowsBox(c).kids.length, 6);
+}
+
+// 5. Терминальные коды: request_error, строк нет, авто-повтора нет.
+for (const code of [400, 401, 404, 500]) {
+  const c = fresh();
+  click(c);
+  answer(reqs[0], code, {error: "broken"});
+  await flush();
+  isError(c, "код " + code + ": request_error");
+  noRows(c, "код " + code + ": строк нет");
+  ok("код " + code + ": авто-повтора нет", reqs.length === 1, reqs.length);
+  ok("код " + code + ": gate не открыт", !gateShown());
+  sessionKept("код " + code + ": сессия не тронута");
+}
+
+// 6. 403 без code=session — ошибка запроса, gate не открывается.
+{
+  const c = fresh();
+  click(c);
+  answer(reqs[0], 403, {error: "forbidden"});
+  await flush();
+  isError(c, "403 чужой code: request_error");
+  eqt("403 чужой code: gate не вызван", gateCalls, 0);
+  sessionKept("403 чужой code: сессия не тронута");
+}
+
+// 7. Текущий 403 code=session: терминальная ошибка плюс штатный gate ровно один раз.
+{
+  const c = fresh();
+  click(c);
+  answer(reqs[0], 403, {error: "session", code: "session"});
+  await flush();
+  eqt("session: gate ровно один раз", gateCalls, 1);
+  ok("session: окно доступа показано", gateShown());
+  ok("session: сессия снята штатным gate", TOKEN === "" && !sessionStorage.getItem(SESSION_KEY));
+  isError(c, "session: request_error");
+  noRows(c, "session: строк нет");
+  ok("session: авто-повтора нет", reqs.length === 1, reqs.length);
+}
+
+// 8. Сбой сети, не-JSON и abort — терминальная ошибка без самоповтора.
+{
+  const c = fresh();
+  click(c);
+  failNet(reqs[0], "net down");
+  await flush();
+  isError(c, "сеть: request_error");
+  ok("сеть: авто-повтора нет", reqs.length === 1, reqs.length);
+}
+{
+  const c = fresh();
+  click(c);
+  answer(reqs[0], 200, null, true);
+  await flush();
+  isError(c, "не-JSON: request_error");
+  ok("не-JSON: авто-повтора нет", reqs.length === 1, reqs.length);
+}
+{
+  const c = fresh();
+  click(c);
+  abortFail(reqs[0]);
+  await flush();
+  isError(c, "abort: request_error");
+}
+
+// 9. Ручной повтор после отказа работает и показывает свежий результат.
+{
+  const c = fresh();
+  click(c);
+  answer(reqs[0], 500, {error: "boom"});
+  await flush();
+  click(c);
+  ok("повтор: второй запрос есть", reqs.length === 2, reqs.length);
+  answer(reqs[1], 200, bodyOf("found"));
+  await flush();
+  ok("повтор: результат показан", !rowsBox(c).hidden && errBox(c).hidden);
+  eqt("повтор: шесть строк", rowsBox(c).kids.length, 6);
+}
+
+// 10. Матрица схемы: любой чужой ответ — отказ, а не неполный результат.
+const bad = async (name, body, status) => {
+  const c = fresh();
+  click(c);
+  answer(reqs[0], status || 200, body);
+  await flush();
+  isError(c, "схема: " + name);
+  noRows(c, "схема: " + name + " — строк нет");
+};
+await bad("не массив", {schema: 1, clients: {}});
+await bad("нет поля", {schema: 1});
+await bad("чужая схема", {schema: 2, clients: INVC.map(id => ({id, state: "found"}))});
+await bad("лишнее поле", Object.assign(bodyOf("found"), {extra: 1}));
+await bad("пять клиентов", {schema: 1, clients: INVC.slice(0, 5).map(id => ({id, state: "found"}))});
+await bad("семь клиентов", {schema: 1, clients: INVC.concat(["claude-code"]).map(id => ({id, state: "found"}))});
+await bad("дублированный ID", {schema: 1, clients: INVC.map((id, i) =>
+  ({id: i === 4 ? INVC[0] : id, state: "found"}))});
+await bad("чужой ID", {schema: 1, clients: INVC.map((id, i) =>
+  ({id: i === 4 ? "claude-code" : id, state: "found"}))});
+await bad("перестановка", {schema: 1, clients: INVC.slice().reverse().map(id => ({id, state: "found"}))});
+await bad("пустой ID", {schema: 1, clients: INVC.map((id, i) => ({id: i === 2 ? "" : id, state: "found"}))});
+await bad("строка вместо объекта", {schema: 1, clients: INVC.map(() => "found")});
+await bad("лишнее поле в строке", {schema: 1, clients: INVC.map(id =>
+  ({id, state: "found", path: "/Applications"}))});
+await bad("неизвестное состояние", {schema: 1, clients: INVC.map(id => ({id, state: "installed"}))});
+await bad("пустое состояние", {schema: 1, clients: INVC.map(id => ({id, state: ""}))});
+await bad("правильный JSON не-200", bodyOf("found"), 404);
+
+// 11. Поколения: ответ прежнего клика не меняет ни строк, ни состояний, ни сессии.
+{
+  const c = fresh();
+  click(c);
+  const old = reqs[0];
+  click(c);
+  const late = reqs[1];
+  click(c);
+  const cur = reqs[2];
+  ok("поколение: прежний запрос отменён", old.aborted && late.aborted);
+  ok("поколение: новый запрос есть", reqs.length === 3, reqs.length);
+  answer(old, 200, bodyOf("found"));
+  await flush();
+  ok("поколение: просроченный успех проигнорирован", rowsBox(c).hidden && errBox(c).hidden);
+  answer(cur, 200, bodyOf("not_found"));
+  await flush();
+  eqt("поколение: текущий результат показан", stateOf(c, "codex"), catalog["install.inv_not_found"]);
+  answer(late, 403, {error: "session", code: "session"});
+  await flush();
+  eqt("поколение: поздний 403 не открыл gate", gateCalls, 0);
+  ok("поколение: поздний 403 не тронул сессию", TOKEN === "tok-live"
+     && sessionStorage.getItem(SESSION_KEY) === "tok-live");
+  eqt("поколение: поздний 403 не испортил результат", stateOf(c, "codex"),
+      catalog["install.inv_not_found"]);
+}
+{
+  const c = fresh();
+  click(c);
+  const old = reqs[0];
+  click(c);
+  answer(old, 500, {error: "boom"});
+  await flush();
+  ok("поколение: поздний отказ не показал ошибку", errBox(c).hidden);
+  isLoading(c, "поколение: текущий loading не снят");
+  answer(reqs[1], 200, bodyOf("found"));
+  await flush();
+  ok("поколение: текущий результат показан", !rowsBox(c).hidden);
+}
+{
+  // QA M01: запоздалый `403 code=session` приходит, пока новое поколение ещё в `loading`.
+  const c = fresh();
+  click(c);
+  const stale = reqs[0];
+  click(c);
+  const cur = reqs[1];
+  answer(stale, 403, {error: "session", code: "session"});
+  await flush();
+  eqt("loading-сценарий: поздний 403 не открыл gate", gateCalls, 0);
+  ok("loading-сценарий: поздний 403 не тронул сессию", TOKEN === "tok-live"
+     && sessionStorage.getItem(SESSION_KEY) === "tok-live");
+  isLoading(c, "loading-сценарий: текущий loading не снят");
+  answer(cur, 200, bodyOf("found"));
+  await flush();
+  ok("loading-сценарий: текущий результат показан", !rowsBox(c).hidden && errBox(c).hidden);
+}
+
+// 12. Статусный транспорт не имеет побочных эффектов штатного api.
+{
+  const p = apiStatus("/api/harness-inventory/v1", {});
+  answer(reqs[reqs.length - 1], 200, bodyOf("found"));
+  const r = await p;
+  eqt("транспорт: статус возвращён", r.status, 200);
+  eqt("транспорт: тело возвращено", JSON.stringify(r.data), JSON.stringify(bodyOf("found")));
+  ok("транспорт: ни тоста, ни ленты ошибок", toasts.length === 0 && remembered.length === 0);
+  ok("транспорт: gate не открыт", !gateShown());
+}
+{
+  const p = apiStatus("/api/whatever", {});
+  answer(reqs[reqs.length - 1], 403, {error: "session", code: "session"});
+  const r = await p;
+  eqt("транспорт: 403 без эффектов", r.status, 403);
+  ok("транспорт: 403 не открыл gate", !gateShown());
+  sessionKept("транспорт: 403 не тронул сессию");
+}
+{
+  const p = apiStatus("/api/whatever", {});
+  answer(reqs[reqs.length - 1], 200, {error: "что-то сломано"});
+  const r = await p;
+  ok("транспорт: error-тело не показывает тост", toasts.length === 0 && remembered.length === 0);
+  eqt("транспорт: error-тело возвращено", r.data.error, "что-то сломано");
+}
+
+// 13. Штатный api не испорчен: свой 403 session по-прежнему открывает gate.
+{
+  document.body.kids = [];
+  TOKEN = "tok-live";
+  sessionStorage.setItem(SESSION_KEY, "tok-live");
+  const p = api("/api/health", {});
+  answer(reqs[reqs.length - 1], 403, {error: "session", code: "session"});
+  await p;
+  ok("api: gate по-прежнему штатный", gateShown());
+  ok("api: сессия снята", TOKEN === "" && !sessionStorage.getItem(SESSION_KEY));
+}
+
+out.push(["__done", out.every(x => x[1]), out.filter(x => !x[1]).map(x => x[0])]);
+console.log(JSON.stringify(out));
+"""
+
+
+def _inventory_js_slice(text: str, start: str, end: str) -> str:
+    """Вырезать кусок настоящего исходника по границам комментариев. → строка.
+
+    Срез, а не копия: проверка обязана видеть ту же логику транспорта и карточки, что
+    исполняется в панели. Если граница в файле пропала, `index` падает громко, и проверка
+    не превращается в молчаливый пропуск.
+    """
+    i = text.index(start)
+    return text[i:text.index(end, i)]
+
+
+def _inventory_frontend_js() -> str:
+    """Собрать Node/DOM-проверку карточки из живых исходников кита. → исходник .mjs."""
+    panel = (KIT / "cockpit" / "ui" / "panel.js").read_text(encoding="utf-8")
+    view = (KIT / "cockpit" / "modules" / "install" / "view.js").read_text(encoding="utf-8")
+    catalog = json.loads((KIT / "cockpit" / "modules" / "install" / "i18n" / "ru.json")
+                         .read_text(encoding="utf-8"))
+    # Окно «нет доступа» говорит строками верхнего каталога панели — без них gate не построить.
+    for key, val in json.loads((KIT / "cockpit" / "i18n" / "ru.json")
+                               .read_text(encoding="utf-8")).items():
+        if key.startswith("auth."):
+            catalog[key] = val
+    return (_INVENTORY_JS_HARNESS
+            .replace("@EL@", _inventory_js_slice(panel, "const el = (tag,", "// Подсказка к кнопке"))
+            .replace("@API@", _inventory_js_slice(panel, "const api = async (path",
+                                                 "/* Статусный транспорт")
+                     + "\n" + _inventory_js_slice(panel, "const apiStatus = async (path",
+                                                   "// Окно «нет доступа»"))
+            .replace("@GATE@", _inventory_js_slice(panel, "function showAuthGate()",
+                                                  "// Войти: код из адреса"))
+            .replace("@CARD@", _inventory_js_slice(view, "const INV_CLIENTS =",
+                                                  "function inventoryCard(ctx){")
+                     + _inventory_js_slice(view, "function inventoryCard(ctx){", "// Жизнь раздела"))
+            .replace("CATALOG_JSON", json.dumps(catalog, ensure_ascii=False)))
+
+
+# Что обязано прозвучать в проверке: без этих имён она считается пустой, а не зелёной.
+_INVENTORY_JS_REQUIRED = (
+    "idle: ни одного запроса",
+    "клик: адрес",
+    "session: gate ровно один раз",
+    "session: окно доступа показано",
+    "поколение: поздний 403 не открыл gate",
+    "поколение: поздний 403 не тронул сессию",
+    "поколение: поздний отказ не показал ошибку",
+    "403 чужой code: gate не вызван",
+    "транспорт: 403 не открыл gate",
+    "api: gate по-прежнему штатный",
+    "loading-сценарий: поздний 403 не открыл gate",
+)
+
+
+@test
+def test_inventory_v18_frontend(tmp: Path):
+    """Ручной поиск локальных признаков (0021 v18): только клик, терминальный отказ,
+    строгая схема и поколений отсечка запоздалых ответов, включая session gate.
+
+    Node обязателен: без него проверка падает, а не пропускается — иначе зелёным стал бы
+    пропуск, а не поведение.
+    """
+    cp = run_node(tmp, _inventory_frontend_js(), name="inventory_v18_frontend.mjs")
+    assert cp is not None, "node не найден: проверка транспорта не может считаться пройденной"
+    assert cp.returncode == 0, f"node упал: {cp.stderr[-2000:]}"
+    rows = json.loads(cp.stdout.strip().splitlines()[-1])
+    checks = [r for r in rows if r[0] != "__done"]
+    failed = [r[0] for r in checks if not r[1]]
+    assert len(checks) >= 100, f"проверка усохла до {len(checks)} утверждений"
+    names = {r[0] for r in checks}
+    missing = [n for n in _INVENTORY_JS_REQUIRED if n not in names]
+    assert not missing, f"не прозвучали обязательные утверждения: {missing}"
+    detail = "; ".join(f"{r[0]} → {r[2]}" for r in checks if not r[1])[:2000]
+    assert not failed, f"не прошло {len(failed)} из {len(checks)}: {detail}"

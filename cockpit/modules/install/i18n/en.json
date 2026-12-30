@@ -270,5 +270,19 @@
   "install.rt_candidate_hint": "Use this Python as the base: Aurora creates or reuses ~/.aurora/venv.",
   "install.rt_candidate_venv_hint": "Use this ready environment directly: its packages are kept and new installs go into it. Choose only an environment meant for Aurora.",
   "install.ex_settings_python": "Effective Python: {path}",
-  "install.ex_settings_blocked": "Pydantic AI is unavailable: {why}. Tool and MCP calls are not accepted over plain HTTP — fix the installation."
+  "install.ex_settings_blocked": "Pydantic AI is unavailable: {why}. Tool and MCP calls are not accepted over plain HTTP — fix the installation.",
+  "install.inv_title": "Local client traces",
+  "install.inv_about": "The panel looks once into two fixed macOS folders — Applications and usr/local/bin — and looks for six known clients there. This is a hint, not proof that a client is installed, absent, genuine or able to start.",
+  "install.inv_hint": "The search starts only when you press the button and runs once.",
+  "install.inv_find": "Find local clients",
+  "install.inv_error": "The request did not complete: there is no answer or it is not what was expected. Repeat the search while the panel session is active.",
+  "install.inv_found": "Trace found",
+  "install.inv_not_found": "Not found in the checked folder",
+  "install.inv_unknown": "Could not determine",
+  "install.inv.chatgpt-desktop": "ChatGPT Desktop",
+  "install.inv.codex": "Codex",
+  "install.inv.pi": "Pi",
+  "install.inv.opencode": "OpenCode",
+  "install.inv.oh-my-pi": "oh-my-pi",
+  "install.inv.deepseek-harness": "DeepSeek Harness"
 }

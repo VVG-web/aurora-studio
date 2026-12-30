@@ -270,5 +270,19 @@
   "install.rt_candidate_hint": "Использовать этот Python как базу: Аврора создаст или переиспользует ~/.aurora/venv.",
   "install.rt_candidate_venv_hint": "Использовать это готовое окружение напрямую: его пакеты сохранятся, новые установки пойдут в него. Выбирайте только окружение, предназначенное для Авроры.",
   "install.ex_settings_python": "Рабочий Python: {path}",
-  "install.ex_settings_blocked": "Pydantic AI недоступен: {why}. Вызовы с инструментами и MCP прямым HTTP не принимаются — исправьте установку."
+  "install.ex_settings_blocked": "Pydantic AI недоступен: {why}. Вызовы с инструментами и MCP прямым HTTP не принимаются — исправьте установку.",
+  "install.inv_title": "Локальные признаки клиентов",
+  "install.inv_about": "Панель один раз смотрит две закреплённые папки macOS — «Applications» и «usr/local/bin» — и ищет в них шесть известных клиентов. Это подсказка, а не доказательство установки, отсутствия, подлинности или того, что клиент запустится.",
+  "install.inv_hint": "Поиск начинается только по кнопке и выполняется один раз.",
+  "install.inv_find": "Найти локальные клиенты",
+  "install.inv_error": "Запрос не выполнен: ответа нет или он не похож на ожидаемый. Повторите поиск, когда сессия панели активна.",
+  "install.inv_found": "Признак найден",
+  "install.inv_not_found": "В проверенной папке не найден",
+  "install.inv_unknown": "Не удалось определить",
+  "install.inv.chatgpt-desktop": "ChatGPT Desktop",
+  "install.inv.codex": "Codex",
+  "install.inv.pi": "Pi",
+  "install.inv.opencode": "OpenCode",
+  "install.inv.oh-my-pi": "oh-my-pi",
+  "install.inv.deepseek-harness": "DeepSeek Harness"
 }

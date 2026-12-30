@@ -452,7 +452,7 @@ const api = NOOP, openLink = NOOP, runStep = NOOP, runWatched = NOOP, busyElsewh
   tick = NOOP, md = NOOP, mdLite = NOOP, rtime = NOOP, howLong = NOOP, fmtWorkWait = NOOP, timingTip = NOOP, metricCard = NOOP, metric = NOOP, goRoute = NOOP,
   goCmd = NOOP, kindChip = NOOP, timingChip = NOOP, skillLine = NOOP, copyButton = NOOP, engineWord = NOOP, markdownEditor = NOOP, hasPart = NOOP,
   waitMark = NOOP, healthAt = NOOP, stampText = NOOP, kbInfo = NOOP, templatesHint = NOOP, templatesState = NOOP, rebuildHint = NOOP, openIssue = NOOP, issueUrl = NOOP, pickPath = NOOP, pathField = NOOP, pathMeta = NOOP, openPath = NOOP, taskBlock = NOOP,
-  isEngineCmd = NOOP, hideDev = NOOP, openProject = NOOP, lastRun = NOOP, rcMark = NOOP, auraWhy = NOOP;
+  isEngineCmd = NOOP, hideDev = NOOP, openProject = NOOP, lastRun = NOOP, rcMark = NOOP, auraWhy = NOOP, apiStatus = NOOP, showAuthGate = NOOP;
 const applyI18n = NOOP, confirmLeave = () => true, devOnlyView = () => false, devSectionsOn = () => false, profileHidden = () => false;
 const renderOverview = NOOP, renderProjBadge = NOOP, drawBridgeStamp = NOOP, navBadges = NOOP;
 const requestAnimationFrame = (f) => { setTimeout(f, 0); return 1; };

@@ -262,7 +262,8 @@ function cards(ctx){
   if (!CARDS || CARDS.lang !== ctx.lang)
     CARDS = {lang: ctx.lang, project: projectKey(ctx), runtime: runtimeCard(ctx),
              access: accessCard(ctx), extras: extrasCard(ctx),
-             gitmods: gitModsCard(ctx), mcp: mcpCard(ctx), harness: harnessCard(ctx)};
+             gitmods: gitModsCard(ctx), mcp: mcpCard(ctx), harness: harnessCard(ctx),
+             inventory: inventoryCard(ctx)};
   // Другой проект — другая копия движка, которой пойдёт прогон: «для вас» проверяется заново.
   if (CARDS.project !== projectKey(ctx))
     Object.assign(CARDS, {project: projectKey(ctx), runtime: runtimeCard(ctx),
@@ -322,7 +323,7 @@ export async function refresh(ctx){
   // Постоянные блоки вынимаем до очистки: `innerHTML = ""` у родителя их не губит, но
   // так явно видно, что они переезжают, а не строятся заново.
   const keep = cards(ctx);
-  [keep.runtime, keep.access, keep.extras, keep.gitmods, keep.mcp, keep.harness]
+  [keep.runtime, keep.access, keep.extras, keep.gitmods, keep.mcp, keep.harness, keep.inventory]
     .forEach(n => n.remove());
   box.innerHTML = "";
   const e = ctx.state.env;
@@ -362,7 +363,7 @@ export async function refresh(ctx){
         onclick: ev => pipInstall(ctx, i, ev.target)}, t("install.do_install")) : null));
   });
   box.append(card);
-  box.append(keep.extras, keep.gitmods, keep.mcp, keep.harness);
+  box.append(keep.extras, keep.gitmods, keep.mcp, keep.harness, keep.inventory);
 
   if (!ctx.project) return;
   const p = ctx.project;
@@ -1126,6 +1127,90 @@ function harnessRow(ctx, group, redraw){
           ev.target.disabled = false;
           redraw();
         }}, t("install.hs_both")) : null)));
+}
+
+/* Ручной поиск локальных признаков клиентов (0021 v18). Подсказка, не доказательство:
+   сервер смотрит ровно две закреплённые папки macOS и возвращает шесть состояний. Без
+   автостарта, автоповтора и запасного пути: строки появляются только после клика, а любой
+   отказ терминальный `request_error`, а не молчаливое «не найдено». Поколение отсечает
+   запоздалые ответы прежнего клика: они не меняют ни строк, ни состояния, ни окна доступа. */
+const INV_CLIENTS = ["chatgpt-desktop", "codex", "pi", "opencode", "oh-my-pi", "deepseek-harness"];
+// Состояние → ключ строки и вид метки: найден — зелёный, не найден — тревожный,
+// «не удалось определить» — нейтральный: это не находка и не отсутствие.
+const INV_STATES = {found: ["install.inv_found", "ok"],
+                    not_found: ["install.inv_not_found", "warn"],
+                    unknown: ["install.inv_unknown", ""]};
+
+// Ответ принят, только если он ровно про шесть известных признаков в известном порядке и
+// ничего лишнего. Пустой ID, дубль, пропуск, перестановка, лишнее поле или неизвестное
+// состояние — отказ: честная ошибка запроса лучше строки не про тот клиент.
+function inventoryValid(d){
+  if (!d || Object.keys(d).length !== 2 || d.schema !== 1 || !Array.isArray(d.clients)
+      || d.clients.length !== INV_CLIENTS.length) return false;
+  for (let i = 0; i < INV_CLIENTS.length; i++){
+    const row = d.clients[i];
+    if (!row || Object.keys(row).length !== 2) return false;
+    if (row.id !== INV_CLIENTS[i]
+        || !Object.prototype.hasOwnProperty.call(INV_STATES, row.state)) return false;
+  }
+  return true;
+}
+
+function inventoryCard(ctx){
+  const {t, el} = ctx;
+  const wrap = el("div", {style:"margin-top:18px"});
+  wrap.append(el("h2", {}, t("install.inv_title")),
+    el("p", {class:"muted", style:"font-size:13px;margin:0 0 10px"}, t("install.inv_about")));
+  const rows = el("div", {class:"inv-rows", hidden:""});
+  const spin = el("span", {class:"spin", hidden:""});
+  const err = el("div", {class:"warnbox", style:"font-size:12.5px", hidden:""});
+  const btn = el("button", {class:"btn sm", style:"flex:none"}, t("install.inv_find"));
+  const body = el("div", {class:"card"},
+    el("div", {class:"row", style:"gap:8px;align-items:center;flex-wrap:wrap"},
+      el("span", {class:"muted", style:"flex:1;font-size:12.5px"}, t("install.inv_hint")), btn),
+    spin, err, rows);
+  wrap.append(body);
+
+  let gen = 0;             // номер последнего принятого вручную клика
+  let controller = null;   // отмена прежнего запроса при новом клике
+  const showState = state => {
+    rows.hidden = state !== "result";
+    spin.hidden = state !== "loading";
+    err.hidden = state !== "request_error";
+  };
+  const draw = list => {
+    rows.innerHTML = "";
+    list.forEach(row => rows.append(el("div", {class:"list-item"},
+      el("span", {class:"chip " + row.cls, style:"flex:none"}, row.text),
+      el("div", {style:"flex:1;min-width:0"},
+        el("div", {style:"font-weight:600"}, t("install.inv." + row.id))))));
+  };
+  const fail = () => { err.textContent = t("install.inv_error"); showState("request_error"); };
+
+  btn.onclick = async () => {
+    gen++;
+    const mine = gen;
+    if (controller) controller.abort();
+    controller = new AbortController();
+    draw([]);                       // прежние строки больше не текущие
+    showState("loading");
+    let res;
+    try {
+      res = await ctx.apiStatus("/api/harness-inventory/v1", {signal: controller.signal});
+    } catch (e) {
+      if (mine === gen) fail();     // сетевой отказ или abort текущего клика
+      return;
+    }
+    if (mine !== gen) return;       // ответ устаревшего клика: ни строк, ни состояний
+    controller = null;
+    if (res.status === 403 && res.data && res.data.code === "session") ctx.showAuthGate();
+    if (res.status !== 200 || !inventoryValid(res.data)) { fail(); return; }
+    draw(res.data.clients.map(row => ({id: row.id, cls: INV_STATES[row.state][1],
+                                        text: t(INV_STATES[row.state][0])})));
+    showState("result");
+  };
+  showState("idle");
+  return wrap;
 }
 
 // Жизнь раздела (cockpit/modules/README.md): скрытая «Установка» не перерисовывается на каждое
