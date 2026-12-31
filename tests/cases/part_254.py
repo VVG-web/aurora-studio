@@ -307,8 +307,8 @@ def test_web_run_phase_span_and_verify_silence(tmp: Path):
     with _server() as (port, _state), _run_dir(run_dir):
         saved_cfg, saved_pause = W.config_text, W.PAUSE
         W.config_text = lambda: (
-            f"web:\n  allow_private: [127.0.0.1]\n  pages:\n"
-            f"    - url: http://127.0.0.1:{port}/ok\n      trusted: true\n")
+            f"web:\n  schema: 2\n  allow_private: [127.0.0.1]\n  max_disk_mb: 64\n  pages:\n"
+            f"    - url: http://127.0.0.1:{port}/ok\n      trusted: true\n      max_disk_mb: 64\n")
         W.PAUSE = 0
         try:
             assert W.run(args) == 0

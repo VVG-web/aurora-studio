@@ -67,7 +67,7 @@ def test_web_zero_limits_not_confused_with_unset(tmp):
         raise AssertionError("nonzero max_pages did not stop at its limit")
     left, _ = budget.byte_room()
     assert left == 10 * 1024**2, left
-    assert budget.deadlines()[0][0] - budget.t0 == 5 * 60
+    assert abs(budget.deadlines()[0][0] - budget.t0 - 5 * 60) < 1e-6
 
 
 @test

@@ -1419,7 +1419,10 @@ class SiteMirror(Mirror):
                         # Как в web_recovery_path: никакой классификации
                         # страниц и вложений. Даже index.md может стать
                         # каталогом после основного прохода.
-                        if (not name.startswith(".") and name != ASSET_DIR_NAME
+                        linked = (entry.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                                  if os.name == "nt" else entry.is_symlink())
+                        if (not linked and not name.startswith(".")
+                                and name != ASSET_DIR_NAME
                                 and entry.is_dir(follow_symlinks=False)):
                             children.append((name, self._listed_directory(folder, entry)))
                     elif self._scan_leaves.get("index.md", (None,))[0] == name:

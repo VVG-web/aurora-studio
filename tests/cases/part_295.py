@@ -18,6 +18,7 @@ from functools import cache
 import io
 import json
 import math
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -301,7 +302,7 @@ def _web_export():
 
 def _overflow_record() -> dict:
     """Запись переполнения: те же значения, что в контроле `g20_overflow` (§5)."""
-    return {"id": "f" * 64, "url": "https://a.test/p/00/slug", "query": "0123456789abcdef",
+    return {"id": "f" * 64, "url": "https://example.com/p/00/slug", "query": "0123456789abcdef",
             "trusted": True, "depth": 2, "parent": "f" * 64,
             "rel": "p/00/slug/index.md", "status": "kept"}
 
@@ -479,13 +480,14 @@ def test_web_gate_rss_sources_fail_closed(_t):
                 pass
         assert meter.rss is None, (start, finish, meter.rss)
 
-    # Отказ источника POSIX (ru_maxrss отрицательный): явная неполнота, а не исключение.
-    fake_resource = type("_R", (), {
-        "RUSAGE_SELF": 0,
-        "getrusage": staticmethod(lambda _which: type("_U", (), {"ru_maxrss": -7})()),
-    })
-    with patch.dict(sys.modules, {"resource": fake_resource}):
-        assert G.rss_bytes() is None
+    if os.name != "nt":
+        # Отказ источника POSIX (ru_maxrss отрицательный): явная неполнота, а не исключение.
+        fake_resource = type("_R", (), {
+            "RUSAGE_SELF": 0,
+            "getrusage": staticmethod(lambda _which: type("_U", (), {"ru_maxrss": -7})()),
+        })
+        with patch.dict(sys.modules, {"resource": fake_resource}):
+            assert G.rss_bytes() is None
 
     # Отказ источника Windows: OSError из WinAPI — тоже явная неполнота.
     with patch.object(G, "windows_peak", side_effect=OSError("psapi отказал")), \
@@ -522,7 +524,7 @@ def test_web_gate_g20_exact_form_sizes_at_overflow(_t):
         assert exact.add(rec) == "", f"ровно порог строк отказал (compact={compact})"
         over = W.ReportBudget(mirror, compact=compact, rows_max=1)
         over.add(rec)
-        assert over.add({"id": "e" * 64, "url": "https://a.test/p/01/other", "query": "-",
+        assert over.add({"id": "e" * 64, "url": "https://example.com/p/01/other", "query": "-",
                          "trusted": False, "depth": 1, "parent": "-",
                          "rel": "p/01/other/index.md", "status": "new"}) == "report-too-large", \
             f"порог строк плюс одна не отказал (compact={compact})"

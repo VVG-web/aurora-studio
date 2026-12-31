@@ -6733,6 +6733,8 @@ def _run_impl(a) -> int:
                 print("web_export: прежний журнал сохранён: новая версия не помещается в бюджет")
             except OSError:
                 print("web_export: журнал не записан")
+                primary_rc = 2
+                return primary_rc
         if a.prune and not _VERIFY:
             # A recovery run never reclassifies the just-restored entry for deletion.
             if area and area.prune_recovered:

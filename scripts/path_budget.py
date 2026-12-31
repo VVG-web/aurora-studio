@@ -1150,7 +1150,7 @@ def _assess_project(root, models, current, full_site, original, anchor):
     check_root()
     report = Report([], models, resources=len(res), current=current, full_site_admitted=full_site)
     left, scans = [SCAN_FILES_MAX], {}
-    deadline = time.monotonic() + SCAN_SECONDS
+    deadline = float("-inf") if SCAN_SECONDS <= 0 else time.monotonic() + SCAN_SECONDS
     # Полный проход web-дерева (ADR-073 п. 12): у web-папок свой счётчик без предела, без срока
     # и без предела глубины. Счётчик и срок интерактивной проверки при этом общие на все прочие
     # папки — не заново на каждый корень (тот же пункт).

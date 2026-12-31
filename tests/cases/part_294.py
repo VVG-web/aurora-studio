@@ -452,15 +452,16 @@ def test_web_volume_available_dispatches_by_platform(tmp: Path):
         assert W.volume_available(target) is None
     assert calls == [target], calls
 
-    # POSIX: меряется удержанный объект (fd), а не имя. Неверный fd — «не измерено».
-    fd = os.open(str(tmp), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        usage = os.fstatvfs(fd)
-        block = usage.f_frsize or usage.f_bsize
-        assert W.volume_available(fd) == int(usage.f_bavail) * int(block)
-    finally:
-        os.close(fd)
-    assert W.volume_available(-1) is None
+    if os.name != "nt":
+        # POSIX: меряется удержанный объект (fd), а не имя. Неверный fd — «не измерено».
+        fd = os.open(str(tmp), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            usage = os.fstatvfs(fd)
+            block = usage.f_frsize or usage.f_bsize
+            assert W.volume_available(fd) == int(usage.f_bavail) * int(block)
+        finally:
+            os.close(fd)
+        assert W.volume_available(-1) is None
 
 
 @test

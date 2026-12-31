@@ -3692,7 +3692,8 @@ def test_web_fuses_deadline_truncated_body_memory_tracks_received_bytes(_tmp):
             patch.object(W._common, "EGRESS_PROXIES", {}), patch.object(W, "RETRIES", 1), \
             patch.object(W, "io", SimpleNamespace(BytesIO=storage)):
         def fetch(path, confirmed):
-            budget = W.Budget({}, {})
+            budget = W.Budget({"max_total_mb": 100, "max_minutes": 60},
+                              {"max_total_mb": 100, "max_minutes": 60})
             op = W._NetworkOperation(budget, 30)
             data, _, err = W._call_get(origin + path, "", 30, max_bytes=50 * mib, context=op)
             assert not data and "incomplete" in err, (path, err)
@@ -4061,7 +4062,8 @@ def test_web_fuses_deadline_body_reuses_socket_timeout_without_weakening_cutoff(
     response = SimpleNamespace(headers=Message(), length=6, read1=read,
         _aurora_socket=SimpleNamespace(gettimeout=lambda: applied[0], settimeout=settimeout))
     with patch.object(W, "_now", lambda: clock[0]), patch.object(W, "_CHUNK", 1):
-        budget = W.Budget({"max_total_mb": 1}, {"max_total_mb": 1})
+        budget = W.Budget({"max_total_mb": 1, "max_minutes": 60},
+                          {"max_total_mb": 1, "max_minutes": 60})
         op = W._NetworkOperation(budget, 30)
         with patch.object(budget, "byte_room", wraps=budget.byte_room) as room:
             try:
@@ -4689,8 +4691,8 @@ def test_web_fuses_deadline_trace_rejects_late_304_payload_and_eof(_tmp):
             spans.clear()
             closed.clear()
             requests.clear()
-            budget = W.Budget({"max_minutes": int(stop == "run-time")},
-                              {"max_minutes": int(stop == "source-time")})
+            budget = W.Budget({"max_minutes": 1 if stop == "run-time" else 60},
+                              {"max_minutes": 1 if stop == "source-time" else 60})
             op = W._NetworkOperation(budget, 30)
             advance = op.deadline + offset
             meta = {"etag": "old"}
@@ -4757,7 +4759,7 @@ def test_web_fuses_deadline_rechecks_after_real_trace_emit(tmp):
                 requests.clear()
                 observed.clear()
                 trace = AdvanceOnEmit(str(run_dir))
-                budget = W.Budget({}, {})
+                budget = W.Budget({"max_minutes": 60}, {"max_minutes": 60})
                 op = W._NetworkOperation(budget, 30)
                 meta = {"etag": "old-etag"}
                 with patch.object(W, "_TRACER", trace), patch.object(W, "_RUN_STATS", {}):
@@ -8304,6 +8306,7 @@ def test_web_symlink_and_boundaries(tmp: Path):
 
     # `--verify` не оставляет состояния в зеркале
     vcase = tmp / "verify"
-    rc, out, text = _run(vcase, _cfg(0, 0), routes, argv=("--apply", "--verify"))
+    verify_cfg = _cfg(0, 0, extra="      max_disk_mb: 64\n  max_disk_mb: 64\n")
+    rc, out, text = _run(vcase, verify_cfg, routes, argv=("--apply", "--verify"))
     assert rc == 0, text
     assert not list(out.rglob("*.part")) and not list(out.rglob("*.json.tmp"))

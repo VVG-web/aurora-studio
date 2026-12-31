@@ -39,7 +39,7 @@ def _web_project(tmp: Path, pages: int = 4, extra_files: int = 0, depth: int = 0
     cfg = root / "aurora.config.yaml"
     cfg.write_text(cfg.read_text(encoding="utf-8")
                    + "\nsources:\n  - id: Web\n    module: web\n    path: Sources/Web\n"
-                     "web:\n  pages:\n    - url: https://a.test/\n      depth: 1\n", encoding="utf-8")
+                     "web:\n  pages:\n    - url: https://example.com/\n      depth: 1\n", encoding="utf-8")
     web = root / "Sources" / "Web"
     for n in range(pages):
         page = web / f"p{n:03d}"
@@ -254,7 +254,10 @@ def test_full_site_never_certifies_a_tree_without_identity(tmp: Path):
         value = os.fsdecode(os.fspath(path))
         if os.name == "nt" and value.startswith("\\\\?\\"):
             value = value[4:]
-        return os.path.normcase(os.path.abspath(value))
+        value = os.path.realpath(os.path.abspath(value))
+        if os.name == "nt" and value.startswith("\\\\?\\"):
+            value = value[4:]
+        return os.path.normcase(value)
 
     web_path = normalized(web)
     missing = []

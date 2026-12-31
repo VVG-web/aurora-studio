@@ -55,10 +55,10 @@ SCRIPTS = KIT / "scripts"
 PROFILES = {"1k": (1_000, 5), "10k": (10_000, 5), "100k": (100_000, 5)}
 
 # Геометрия G-20 (RFC 0020 §5): 1 000 корней `p000`…`p999`, по 99 двухсимвольных
-# дочерних slug из base36, `https://a.test` без query.
+# дочерних slug из base36, `https://example.com` без query.
 G20_ROOTS = 1_000
 G20_WIDTH = 99
-G20_HOST = "https://a.test"
+G20_HOST = "https://example.com"
 BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 # Верхняя оценка из RFC для сравнения с фактом без подгонки: 1000×125 + 99000×194 +
@@ -311,7 +311,7 @@ def slug_pairs() -> list:
 
 def page_id(url: str) -> str:
     """Тот же id страницы, что считает журнал: sha256 нормализованного конечного URL."""
-    if re.fullmatch(r"https://a\.test/[a-z0-9/]+", url):
+    if re.fullmatch(r"https://example\.com/[a-z0-9/]+", url):
         return hashlib.sha256(url.encode("utf-8")).hexdigest()
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
