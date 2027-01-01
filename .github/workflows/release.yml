@@ -42,7 +42,7 @@ jobs:
       branch: ${{ steps.evidence.outputs.branch }}
       publication_attempt: ${{ steps.evidence.outputs.publication_attempt }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           # github.sha is the trusted default-branch revision for workflow_run.
           ref: ${{ github.sha }}
@@ -72,7 +72,7 @@ jobs:
             echo "::error::CI evidence must be checked again; rerun all jobs of the original release workflow"
             exit 1
           fi
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.admission.outputs.sha }}
           fetch-depth: 0
